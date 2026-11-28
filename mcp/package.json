@@ -1,6 +1,6 @@
 {
   "name": "logcat-mcp",
-  "version": "",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "logcat MCP server shell: stdio transport, contract envelope, self-description tool",
@@ -22,6 +22,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
+    "koffi": "3.3.8",
     "zod": "4.6.7"
   },
   "devDependencies": {

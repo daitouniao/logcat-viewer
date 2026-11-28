@@ -101,7 +101,12 @@ jobs:
   # 故单开一个作业——Node 装好就能跑，不必等 .NET 那一摊。
   mcp:
     runs-on: windows-latest
-    timeout-minutes: 10
+    # 引擎数据面（log access e2e / open cancel e2e）需要真实 logcore.dll：
+    # 冷建大样本 + 引擎装载计入作业时长，预算高于纯 Node 作业。
+    timeout-minutes: 20
+    env:
+      # dll 发现链的第一优先级是环境变量（开发树回退只在本地命中）。
+      LOGCAT_LOGCORE_DLL: ${{ github.workspace }}\logcore\target\debug\logcore.dll
     defaults:
       run:
         working-directory: mcp
@@ -115,6 +120,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 数据面端到端需要真实引擎：只建 cdylib 一个 crate（debug 档，快）。
+      # 工具链由仓库根 rust-toolchain.toml 钉住，runner 自带 rustup 自动安装；
+      # target 目录由根 .cargo/config.toml 固定到 logcore/target。
+      - name: Build logcore (engine dll for e2e)
+        run: cargo build -p logcore
 
       # SDK 本身要求 Node ≥ 20；本工程的开发/测试流程要求 ≥ 22.6（测试运行器的 glob 支持）。
       - name: Setup Node

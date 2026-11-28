@@ -1,0 +1,109 @@
+/**
+ * 引擎专用 worker 线程入口。
+ *
+ * 全部 FFI 调用都在本线程同步执行（最近失败记录是引擎的线程本地存储，
+ * 必须与失败调用同线程才能取到；见 binding.ts 头注）。主线程经消息传递
+ * 请求操作，句柄留在本线程的槽位表内，宿主侧只见槽位号。
+ */
+import { parentPort } from 'node:worker_threads';
+
+import { EngineOpError, EngineUnavailableError, LogcoreBinding, type SlotId } from './binding.js';
+
+interface RequestMessage {
+  id: number;
+  op: string;
+  args?: Record<string, unknown>;
+}
+
+interface ResponseError {
+  kind: 'unavailable' | 'engine' | 'internal';
+  code?: string;
+  message: string;
+  engineCode?: number;
+}
+
+type ResponseMessage = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: ResponseError };
+
+let binding: LogcoreBinding | null = null;
+
+function dispatch(op: string, args: Record<string, unknown> | undefined): unknown {
+  if (op === 'load') {
+    if (binding === null) {
+      binding = LogcoreBinding.load(args?.['dllPath'] as string | undefined);
+    }
+    return null;
+  }
+  if (binding === null) {
+    throw new EngineUnavailableError('Logcore engine is not loaded');
+  }
+
+  const a = args ?? {};
+  switch (op) {
+    case 'plan':
+      return binding.plan(a['requestJson'] as string);
+    case 'commit':
+      binding.commit(a['slot'] as SlotId);
+      return null;
+    case 'closeAndFree':
+      binding.closeAndFree(a['slot'] as SlotId);
+      return null;
+    case 'cancelAndFree':
+      binding.cancelAndFree(a['slot'] as SlotId);
+      return null;
+    case 'pollEvents':
+      return binding.pollEvents(a['slot'] as SlotId);
+    case 'getProgress':
+      return binding.getProgress(a['slot'] as SlotId);
+    case 'getDescriptor':
+      return binding.getDescriptor(a['slot'] as SlotId);
+    case 'rowCount':
+      return binding.rowCount(a['slot'] as SlotId);
+    case 'page':
+      return binding.page(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
+    case 'openQuery':
+      return binding.openQuery(a['slot'] as SlotId, a['filterJson'] as string);
+    case 'queryRowCount':
+      return binding.queryRowCount(a['querySlot'] as SlotId);
+    case 'queryPage':
+      return binding.queryPage(a['querySlot'] as SlotId, a['start'] as number, a['count'] as number);
+    case 'freeQuery':
+      binding.freeQuery(a['querySlot'] as SlotId);
+      return null;
+    case 'disposeAll':
+      binding.disposeAll();
+      return null;
+    case 'shutdown':
+      binding.shutdown();
+      return null;
+    default:
+      throw new Error(`Unknown engine op: ${op}`);
+  }
+}
+
+function fail(error: unknown): ResponseError {
+  if (error instanceof EngineUnavailableError) {
+    return { kind: 'unavailable', message: error.message };
+  }
+  if (error instanceof EngineOpError) {
+    return {
+      kind: 'engine',
+      code: error.mapped.code,
+      message: error.mapped.message,
+      engineCode: error.engineCode,
+    };
+  }
+  return {
+    kind: 'internal',
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+parentPort?.on('message', (message: RequestMessage) => {
+  let response: ResponseMessage;
+  try {
+    response = { id: message.id, ok: true, value: dispatch(message.op, message.args) };
+  } catch (error) {
+    response = { id: message.id, ok: false, error: fail(error) };
+  }
+  parentPort?.postMessage(response);
+});

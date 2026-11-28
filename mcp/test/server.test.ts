@@ -63,9 +63,11 @@ describe('工具注册与列举', () => {
     const response = await client.request('tools/list');
     const tools = (response.result as { tools: Array<Record<string, unknown>> }).tools;
 
-    assert.equal(tools.length, 1);
-    const tool = tools[0];
-    assert.equal(tool?.name, 'info');
+    assert.deepEqual(
+      tools.map((tool) => tool?.name).sort(),
+      ['info', 'list', 'rows', 'search'],
+    );
+    const tool = tools.find((candidate) => candidate?.name === 'info');
     assert.equal(typeof tool?.title, 'string');
     assert.ok((tool?.title as string).length > 0);
     assert.equal(typeof tool?.description, 'string');
@@ -75,7 +77,11 @@ describe('工具注册与列举', () => {
   });
 
   it('零工具注册时列举返回空数组而非错误', async () => {
-    const server = createServer({ serverVersion: '0.0.0-test', includeInfoTool: false });
+    const server = createServer({
+      serverVersion: '0.0.0-test',
+      includeInfoTool: false,
+      includeDataTools: false,
+    });
     const client = await RawClient.connect(server);
     await client.initialize();
 

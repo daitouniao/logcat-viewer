@@ -1,0 +1,150 @@
+/**
+ * 引擎门面（主线程侧）。
+ *
+ * 惰性拉起专用 worker（design D1：壳层启动不触碰引擎，首次数据访问才加载），
+ * 把主线程调用翻译成消息往返。worker 内操作天然串行——这同时实现了 D8 的
+ * 保守回退形态：FFI 层无并发，引擎错误 TLS 与句柄槽位表都是单线程事实。
+ */
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+import { ToolError } from '../tool-error.js';
+import { ToolErrorCode } from '../contract.js';
+
+interface PendingRequest {
+  resolve(value: unknown): void;
+  reject(error: ToolError): void;
+}
+
+export interface EngineFailure {
+  kind: 'unavailable' | 'engine' | 'internal';
+  code?: string;
+  message: string;
+  engineCode?: number;
+}
+
+/** 把 worker 失败翻译成带码的 ToolError（引擎映射已在 worker 内完成）。 */
+function toToolError(failure: EngineFailure): ToolError {
+  switch (failure.kind) {
+    case 'unavailable':
+      return new ToolError(ToolErrorCode.EngineUnavailable, failure.message);
+    case 'engine':
+      return new ToolError((failure.code ?? ToolErrorCode.Failed) as ToolError['code'], failure.message);
+    default:
+      return new ToolError(ToolErrorCode.Failed, `Engine worker failure: ${failure.message}`);
+  }
+}
+
+/** dll 全局收尾是进程级一次性的：多个引擎实例共享同一 dll，只能收一次。 */
+let globalShutdownIssued = false;
+
+export class LogcoreEngine {
+  private worker: Worker | null = null;
+  private nextRequestId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  /** worker 就绪状态；unavailable 时后续调用直接失败，不重复拉起。 */
+  private availability: 'idle' | 'starting' | 'available' | 'unavailable' = 'idle';
+
+  /** 首次访问时拉起 worker 并加载 dll；不可用抛 `TOOL_ENGINE_UNAVAILABLE`。 */
+  private async ensureWorker(): Promise<void> {
+    if (this.availability === 'available') return;
+    if (this.availability === 'unavailable') {
+      throw new ToolError(
+        ToolErrorCode.EngineUnavailable,
+        'Logcore engine is not available in this environment',
+      );
+    }
+
+    if (this.availability === 'idle') {
+      const workerScript = join(
+        dirname(fileURLToPath(import.meta.url)),
+        'engine-worker.js',
+      );
+      const worker = new Worker(workerScript);
+      // 不阻止进程自然退出：会话收尾经 dispose 显式终止。
+      worker.unref();
+      worker.on('exit', () => {
+        // worker 意外退出：所有未决请求以引擎不可用收场。
+        this.availability = 'unavailable';
+        for (const pending of this.pending.values()) {
+          pending.reject(
+            new ToolError(ToolErrorCode.EngineUnavailable, 'Logcore engine worker exited unexpectedly'),
+          );
+        }
+        this.pending.clear();
+        this.worker = null;
+      });
+      this.worker = worker;
+      // 请求/响应直接走 worker 自身的 parentPort 通道：worker 侧监听
+      // parentPort（见 engine-worker.ts），无需额外 MessageChannel。
+      worker.on('message', (message: { id: number; ok: boolean; value?: unknown; error?: EngineFailure }) => {
+        const pending = this.pending.get(message.id);
+        if (pending === undefined) return;
+        this.pending.delete(message.id);
+        if (message.ok) {
+          pending.resolve(message.value);
+        } else {
+          pending.reject(toToolError(message.error ?? { kind: 'internal', message: 'Unknown engine failure' }));
+        }
+      });
+      this.availability = 'starting';
+    }
+
+    await this.rawCall('load', {});
+    this.availability = 'available';
+  }
+
+  private rawCall(op: string, args: Record<string, unknown>): Promise<unknown> {
+    const id = this.nextRequestId++;
+    const worker = this.worker;
+    if (worker === null) {
+      return Promise.reject(new ToolError(ToolErrorCode.Failed, 'Engine worker is not running'));
+    }
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ id, op, args });
+    });
+  }
+
+  /** 执行引擎操作；失败已是带码 ToolError（映射在 worker 内完成）。 */
+  async call<T>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+    await this.ensureWorker();
+    return (await this.rawCall(op, args)) as T;
+  }
+
+  /** 引擎是否可用（只探测一次，结果缓存）。 */
+  async isAvailable(): Promise<boolean> {
+    try {
+      await this.ensureWorker();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 会话收尾：释放全部槽位、引擎全局收尾，再终止 worker。 */
+  async dispose(): Promise<void> {
+    if (this.worker !== null) {
+      try {
+        await this.rawCall('disposeAll', {});
+      } catch {
+        // 收尾尽力而为。
+      }
+      try {
+        // dll 全局收尾：终结引擎自有的后台线程，避免 worker 终止后
+        // 进程退出阶段在 dll 拆卸路径上段错误（实测 5M 行取消场景复现）。
+        // 收尾对整个 dll 全局生效且不可重入，进程内只发一次。
+        if (!globalShutdownIssued) {
+          await this.rawCall('shutdown', {});
+          globalShutdownIssued = true;
+        }
+      } catch {
+        // 同上。
+      }
+    }
+    this.worker?.terminate();
+    this.worker = null;
+    this.availability = 'unavailable';
+  }
+}

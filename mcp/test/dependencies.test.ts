@@ -28,7 +28,7 @@ function listSourceFiles(dir: string): string[] {
   return files;
 }
 
-describe('依赖清单不含日志引擎', () => {
+describe('依赖清单的绑定面收敛', () => {
   const manifest = JSON.parse(
     fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8'),
   ) as {
@@ -36,13 +36,14 @@ describe('依赖清单不含日志引擎', () => {
     devDependencies?: Record<string, string>;
   };
 
-  it('依赖与开发依赖均不含引擎绑定', () => {
+  it('FFI 绑定只有 koffi，且按精确版本锁定', () => {
     const all = { ...(manifest.dependencies ?? {}), ...(manifest.devDependencies ?? {}) };
-    const suspicious = Object.keys(all).filter((name) =>
-      /logcat|logcore|log-|engine|ffi|koffi|native|rust/i.test(name),
+    const bindings = Object.keys(all).filter((name) =>
+      /logcat\.exe|logcore|ffi|koffi|native|rust|node-pty|ref-napi/i.test(name),
     );
 
-    assert.deepEqual(suspicious, []);
+    assert.deepEqual(bindings, ['koffi'], '引擎 FFI 绑定只允许 koffi');
+    assert.equal(all['koffi'], '3.3.8');
   });
 
   it('SDK 与模式校验库按精确版本锁定', () => {
@@ -64,37 +65,59 @@ describe('依赖清单不含日志引擎', () => {
   });
 });
 
-describe('源码不含引擎调用', () => {
-  it('文件系统访问只出现在版本读取处，且只读工程清单', () => {
+describe('源码的引擎与文件系统访问收敛', () => {
+  /**
+   * 文件系统访问白名单（相对 src/）：
+   * - version.ts：只读工程自身清单的版本字段；
+   * - logcore/discovery.ts：解析 logcore.dll 的落点（显式路径/环境变量/vendor/开发树）；
+   * - docs/manager.ts：源文件 stat（size/mtimeMs 身份比对，只读）。
+   * 其余源码不得触碰文件系统——IO 一律经引擎或上述入口。
+   */
+  const fsAllowlist = new Set(['version.ts', 'logcore/discovery.ts', 'docs/manager.ts']);
+
+  it('文件系统访问只出现在白名单入口', () => {
     const files = listSourceFiles(srcRoot);
     assert.ok(files.length > 0);
 
-    for (const file of files) {
+    for ( const file of files) {
       const text = fs.readFileSync(file, 'utf8');
+      const relative = path.relative(srcRoot, file).replace(/\\/g, '/');
       const usesFs = /from ['"]node:(fs|fs\/promises)['"]/.test(text);
 
       if (!usesFs) {
         continue;
       }
-      // 允许的唯一文件系统访问是读取工程自身清单的版本字段。
-      assert.equal(path.basename(file), 'version.ts');
-      assert.doesNotMatch(text, /koffi|ffi|dlopen/i);
-      assert.match(text, /'package\.json'/);
-      // 不得出现除工程清单以外的数据文件字面量。
-      const literals = [...text.matchAll(/'([^']*\.[A-Za-z0-9]+)'/g)].map((m) => m[1] ?? '');
-      for (const literal of literals) {
-        assert.equal(literal, 'package.json');
-      }
+      assert.ok(
+        fsAllowlist.has(relative),
+        `${relative} 引用了 node:fs，但不在白名单内（IO 必须收敛到引擎或白名单入口）`,
+      );
     }
   });
 
-  it('源码不引用日志引擎的可执行名或库名', () => {
+  it('版本读取处仍然只读工程清单', () => {
+    const text = fs.readFileSync(path.join(srcRoot, 'version.ts'), 'utf8');
+    assert.doesNotMatch(text, /koffi|ffi|dlopen/i);
+    assert.match(text, /'package\.json'/);
+    const literals = [...text.matchAll(/'([^']*\.[A-Za-z0-9]+)'/g)].map((m) => m[1] ?? '');
+    for (const literal of literals) {
+      assert.equal(literal, 'package.json');
+    }
+  });
+
+  it('koffi 与 dll 引用只出现在 logcore 模块内', () => {
     for (const file of listSourceFiles(srcRoot)) {
+      const relative = path.relative(srcRoot, file).replace(/\\/g, '/');
       const text = fs.readFileSync(file, 'utf8');
+      const inLogcoreModule = relative.startsWith('logcore/');
+
+      if (inLogcoreModule) {
+        continue;
+      }
+      // logcore 模块之外不得直接触碰 FFI 或引擎 dll；引擎交互只经 facade。
       assert.doesNotMatch(
         text,
-        /logcat\.exe|logcore|adb\s+logcat/i,
-        `${path.basename(file)} 不应引用日志引擎`,
+        /\bkoffi\b|dlopen|logcore\.dll|LoadLibrary/i,
+        `${relative} 不应直接引用 FFI 绑定（引擎访问须经 src/logcore facade）`,
       );
     }
   });
