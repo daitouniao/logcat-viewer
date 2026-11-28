@@ -26,7 +26,7 @@
 
 - [x] 5.1 Rust 全量：`cargo build` + `cargo test` 相对基线 490 条无新增失败；新增用例数同步 `docs/TESTING.md`；验证：构建与测试输出全绿，文档数字与实测一致
 - [x] 5.2 C# 全量：`dotnet test` 与 `bash scripts/run-tests-en-us.sh` 双语各跑一遍，相对基线 923 条无新增失败；README 测试数字如变化同批更新；验证：两次输出全绿，文档数字与实测一致
-- [ ] 5.3 wt 合入目标分支：把 `wt/rust-core-marks` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交
+- [x] 5.3 wt 合入目标分支：把 `wt/rust-core-marks` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交
 
 ## Workflow follow-up
 
