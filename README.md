@@ -1,10 +1,10 @@
 # logcat viewer
 
-[![Version: V0.1.9-pre1](https://img.shields.io/badge/version-V0.1.9--pre1-green)](logcat-viewer/logcat.csproj)
+[![Version: V0.1.9](https://img.shields.io/badge/version-V0.1.9-green)](logcat-viewer/logcat.csproj)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey)](#requirements)
 [![CI](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml)
-[![Tests: 923 passing](https://img.shields.io/badge/tests-923%20passing-green)](docs/TESTING.md)
+[![Tests: 930 passing](https://img.shields.io/badge/tests-930%20passing-green)](docs/TESTING.md)
 [![Coverage: 94.26% lines](https://img.shields.io/badge/coverage-94.26%25%20lines-blue)](docs/TESTING.md)
 
 A Windows desktop pair for Android logs (`logcat`). Built with WinForms on .NET 10, it ships **two exes from one repo**: `logcat.exe`, the log viewer, opens and scrolls through **tens of millions of log lines** smoothly using memory-mapped files and a columnar index and drives live capture over ADB; `logcat-andtools.exe`, the Android toolbox, gathers the device tools — screenshots, screen recording, two-pane file transfer, APK install/uninstall and a command window — behind one tabbed window. The viewer launches the toolbox from its "Device operations" entry, and each runs standalone: you can use the toolbox without ever opening the viewer.
@@ -19,7 +19,7 @@ Repositories:
 
 > Mirrors (GitHub / GitCode) lag behind the primary — pushes are synced there with a delay, so the latest commits and releases always land on Gitee first.
 
-> Current version **V0.1.9-pre1**. The single source of truth is `<Version>` in [Directory.Build.props](Directory.Build.props) — both exes and the shared library inherit it, and the window title, the about dialog and the exe's file properties all read from it.
+> Current version **V0.1.9**. The single source of truth is `<Version>` in [Directory.Build.props](Directory.Build.props) — both exes and the shared library inherit it, and the window title, the about dialog and the exe's file properties all read from it.
 >
 > The UI speaks **both Chinese and English** and switches at runtime — `Help → Language`, no restart. First launch follows your system locale; the choice is remembered in `language.json`.
 
@@ -194,7 +194,7 @@ dotnet test tests/logcat.Tests/logcat.Tests.csproj --collect:"XPlat Code Coverag
 python tests/coverage-report.py     # writes tests/coverage-report.html
 ```
 
-Current status: **923 tests** (full-suite results and known environment flakes tracked in [docs/TESTING.md](docs/TESTING.md)); **94.26%** line coverage (2,677 / 2,840 lines), **88.64%** branch coverage.
+Current status: **930 tests** (full-suite results and known environment flakes tracked in [docs/TESTING.md](docs/TESTING.md)); **94.26%** line coverage (2,677 / 2,840 lines), **88.64%** branch coverage.
 
 The scope is defined in `tests/logcat.Tests/coverlet.runsettings` and excludes two groups:
 
@@ -310,7 +310,7 @@ logcat-viewer/           Viewer exe (`logcat.exe`)
     Logcore/               Rust core binding (P/Invoke + JSON contracts; new files only, not yet wired to the UI chain)
 tests/
   coverage-report.py     Coverage report generation (coverlet cobertura XML → readable HTML)
-  logcat.Tests/          xUnit test project (923 tests: log parsing / columnar index / filter engine / crash extraction / persistence / localization / settings split / device selection / Rust core binding + FFI integration)
+  logcat.Tests/          xUnit test project (930 tests: log parsing / columnar index / filter engine / crash extraction / persistence / localization / settings split / device selection / status-bar diagnostics probe / Rust core binding + FFI integration)
     coverlet.runsettings Coverage scope (Include / Exclude rules)
 docs/
   BUILDING.md            How to build and publish — the per-package `dotnet publish` pairs, artifact verification, smoke checklist, pitfall table
