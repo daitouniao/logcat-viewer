@@ -21,6 +21,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     object?[] _statusArgs = [];
     ulong _totalRows;
     CancellationTokenSource? _loadCts;
+    readonly LocalizationService _loc;
+    long _generation;
+    LoadProgressView? _progress;
+    string? _progressPath;
+
+    /// <summary>本地化服务可注入（design D10）：缺省取全局实例，测试注入独立实例。</summary>
+    public MainViewModel(LocalizationService? localization = null) =>
+        _loc = localization ?? LocalizationService.Instance;
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -41,7 +49,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get
         {
-            var text = LocalizationService.Instance[_statusKey];
+            // 装载中优先呈现进度（design D5）：阶段存键不存译文，语言切换时随本属性重建
+            if (_progress is { } progress && _progressPath is { } path)
+            {
+                var stage = _loc[progress.StageKey];
+                var template = _loc[progress.Percent is null ? "Status.LoadingStage" : "Status.LoadingProgress"];
+                try
+                {
+                    return progress.Percent is { } percent
+                        ? string.Format(template, path, stage, percent)
+                        : string.Format(template, path, stage);
+                }
+                catch (FormatException)
+                {
+                    return template;
+                }
+            }
+            var text = _loc[_statusKey];
             try
             {
                 return _statusArgs.Length == 0 ? text : string.Format(text, _statusArgs);
@@ -62,7 +86,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             new Avalonia.Platform.Storage.FilePickerOpenOptions
             {
                 AllowMultiple = false,
-                Title = LocalizationService.Instance["Menu.Open"],
+                Title = _loc["Menu.Open"],
             });
         if (files.Count == 0 || files[0].Path is not { } path)
         {
@@ -75,20 +99,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public async Task LoadFileAsync(string path)
     {
         var cts = new CancellationTokenSource();
+        long generation = 0;
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
             _loadCts?.Cancel();
             _loadCts = cts;
             Provider = null;
             TotalRows = 0;
-            SetStatus("Status.Loading", path);
+            generation = BeginLoad(path);
         });
 
         var token = cts.Token;
+        var progress = new Progress<LogcoreProgress>(p => ApplyProgress(generation, path, p));
         try
         {
             // 装载成功才回调记录最近文件（含 0 行文件）；失败 / 取消不记录（design D4）
-            var outcome = await LogFileLoader.LoadAsync(path, AppStorage.Roots, AppStorage.Settings.AddRecentFile, token);
+            var outcome = await LogFileLoader.LoadAsync(
+                path, AppStorage.Roots, AppStorage.Settings.AddRecentFile, token, progress);
             var old = _source;
             _source = outcome.Source;
             _ = Task.Run(() => old?.Dispose());
@@ -134,8 +161,35 @@ public sealed class MainViewModel : INotifyPropertyChanged
         await Dispatcher.UIThread.InvokeAsync(() => SetStatus(key, args));
     }
 
+    /// <summary>装载开始：递增代次、清空进度并回到通用加载文案（design D8/D9）。</summary>
+    internal long BeginLoad(string path)
+    {
+        _generation++;
+        SetStatus("Status.Loading", path);
+        return _generation;
+    }
+
+    /// <summary>进度回调：只接受当前代次；阶段与百分比都未变化时不刷新（design D9）。</summary>
+    internal void ApplyProgress(long generation, string path, LogcoreProgress snapshot)
+    {
+        if (generation != _generation)
+        {
+            return;
+        }
+        var view = LoadProgressView.From(snapshot);
+        if (_progress == view && _progressPath == path)
+        {
+            return;
+        }
+        _progress = view;
+        _progressPath = path;
+        Raise(nameof(StatusText));
+    }
+
     void SetStatus(string key, params object?[] args)
     {
+        _progress = null;
+        _progressPath = null;
         _statusKey = key;
         _statusArgs = args;
         Raise(nameof(StatusText));

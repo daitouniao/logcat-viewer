@@ -18,12 +18,15 @@ public static class LogFileLoader
         string path,
         StorageRoots roots,
         Action<string>? onLoaded,
-        CancellationToken token)
+        CancellationToken token,
+        IProgress<LogcoreProgress>? progress = null)
     {
         var source = LogcoreSource.Plan(BuildRequest(path, roots));
         try
         {
             source.Commit();
+            var throttle = new LoadProgressThrottle();
+            ReportProgress(source, progress, throttle);   // 受理后立即上报首个快照（design D2）
 
             while (true)
             {
@@ -43,12 +46,41 @@ public static class LogFileLoader
                         return new LogLoadOutcome(source, rows);
                     }
                 }
+                ReportProgress(source, progress, throttle);   // 每轮轮询后再读一次快照
             }
         }
         catch
         {
             source.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// 读一次进度快照并按变化上报（design D3/D4/D7）：进度是增强信息，
+    /// core 业务错误只忽略本次读取，不影响装载结果。
+    /// </summary>
+    static void ReportProgress(
+        LogcoreSource source,
+        IProgress<LogcoreProgress>? progress,
+        LoadProgressThrottle throttle)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+        LogcoreProgress snapshot;
+        try
+        {
+            snapshot = source.GetProgress();
+        }
+        catch (LogcoreException)
+        {
+            return;
+        }
+        if (throttle.TryNext(snapshot, out _))
+        {
+            progress.Report(snapshot);
         }
     }
 

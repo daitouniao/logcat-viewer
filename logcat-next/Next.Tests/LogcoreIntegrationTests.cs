@@ -1,6 +1,7 @@
 ﻿using Xunit;
 using System.Text.Json.Nodes;
 using Next.App.Services;
+using Next.App.Storage;
 using Next.Interop;
 
 namespace Next.Tests;
@@ -91,6 +92,49 @@ public class LogcoreIntegrationTests
         {
             TryDelete(path);
         }
+    }
+
+    /// <summary>装载流程上报进度（design D2）：受理后立即有首个快照，完成前行数正确。</summary>
+    [Fact]
+    public async Task LoadReportsProgressBeforeDone()
+    {
+        var path = await WriteSampleAsync(2000);
+        var root = Path.Combine(Path.GetTempPath(), $"next-lp-{Guid.NewGuid():N}");
+        var snapshots = new List<LogcoreProgress>();
+        try
+        {
+            var roots = new StorageRoots(root, Path.Combine(root, "temp"));
+            var progress = new CollectingProgress(snapshots.Add);
+            var outcome = await LogFileLoader.LoadAsync(path, roots, null, CancellationToken.None, progress);
+            try
+            {
+                Assert.NotEmpty(snapshots);
+                Assert.Equal(2000ul, outcome.Rows);
+            }
+            finally
+            {
+                outcome.Source.Dispose();
+            }
+        }
+        finally
+        {
+            TryDelete(path);
+            try
+            {
+                if (Directory.Exists(root))
+                {
+                    Directory.Delete(root, true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    sealed class CollectingProgress(Action<LogcoreProgress> onReport) : IProgress<LogcoreProgress>
+    {
+        public void Report(LogcoreProgress value) => onReport(value);
     }
 
     // ── 装载流程 ──
