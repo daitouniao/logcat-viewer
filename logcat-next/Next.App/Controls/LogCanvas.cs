@@ -23,12 +23,11 @@ public class LogCanvas : Control
     const double PadTop = 2;
     const double FontSize = 12;
 
-    // 列起点：# / Time / PID / TID / Lv / Tag / Message（列名与旧查看器一致，域常量不走本地化）
-    // 表头与自绘共用这一份常量；Tag 列加宽到 200，避免常见长 TAG 溢出。
-    public static readonly double[] ColumnStarts = { 0, 62, 190, 258, 326, 356, 556 };
-
     /// <summary>文字左内边距；表头定位也用它，保证与数据列同起点。</summary>
     public const double TextPadding = 8;
+
+    /// <summary>未注入布局时的兜底：全部默认列宽（起点仍是同一份布局）。</summary>
+    static readonly ColumnLayout DefaultLayout = new();
 
     public static readonly StyledProperty<LogPageProvider?> ProviderProperty =
         AvaloniaProperty.Register<LogCanvas, LogPageProvider?>(nameof(Provider));
@@ -41,6 +40,10 @@ public class LogCanvas : Control
 
     public static readonly StyledProperty<IRowSelection?> SelectionProperty =
         AvaloniaProperty.Register<LogCanvas, IRowSelection?>(nameof(Selection));
+
+    /// <summary>列宽布局（design D1）：表头与自绘共用的唯一列起点来源。</summary>
+    public static readonly StyledProperty<ColumnLayout?> LayoutProperty =
+        AvaloniaProperty.Register<LogCanvas, ColumnLayout?>(nameof(Layout));
 
     public LogPageProvider? Provider
     {
@@ -67,8 +70,16 @@ public class LogCanvas : Control
         set => SetValue(SelectionProperty, value);
     }
 
+    /// <summary>列宽布局（design D1）：拖动生效时经 Changed 重绘。</summary>
+    public ColumnLayout? Layout
+    {
+        get => GetValue(LayoutProperty);
+        set => SetValue(LayoutProperty, value);
+    }
+
     readonly Action _providerDataChanged;
     readonly Action _selectionChanged;
+    readonly EventHandler _layoutChanged;
 
     public LogCanvas()
     {
@@ -76,8 +87,23 @@ public class LogCanvas : Control
         ActualThemeVariantChanged += (_, _) => InvalidateVisual();
         _providerDataChanged = () => InvalidateVisual();
         _selectionChanged = () => InvalidateVisual();
+        _layoutChanged = (_, _) => InvalidateVisual();
         ProviderProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleProviderChanged(e));
         SelectionProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleSelectionChanged(e));
+        LayoutProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleLayoutChanged(e));
+    }
+
+    void HandleLayoutChanged(AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.GetOldValue<ColumnLayout?>() is { } old)
+        {
+            old.Changed -= _layoutChanged;
+        }
+        if (e.GetNewValue<ColumnLayout?>() is { } fresh)
+        {
+            fresh.Changed += _layoutChanged;
+        }
+        InvalidateVisual();
     }
 
     void HandleSelectionChanged(AvaloniaPropertyChangedEventArgs e)
@@ -141,6 +167,7 @@ public class LogCanvas : Control
         var primary = TryBrush("Text.Primary") ?? muted;
         var selectionBrush = TryBrush("Surface.Selection");
         var selection = Selection;
+        var layout = Layout ?? DefaultLayout;
         var firstRow = Math.Max(0, (long)(OffsetY / RowHeight));
         var visible = (int)(ViewportHeight / RowHeight) + 2;
         var total = (long)provider.TotalRows;
@@ -162,36 +189,36 @@ public class LogCanvas : Control
             if (row is null)
             {
                 // 页未就绪：画占位行号，数据到达后经 Changed 重绘
-                DrawCell(context, 0, y, (index + 1).ToString(), muted);
+                DrawCell(context, layout, 0, y, (index + 1).ToString(), muted);
                 continue;
             }
 
-            DrawCell(context, 0, y, (row.Ord + 1).ToString(), muted);
-            DrawCell(context, 1, y, row.Time, primary);
-            DrawCell(context, 2, y, row.Pid.ToString(), muted);
-            DrawCell(context, 3, y, row.Tid.ToString(), muted);
+            DrawCell(context, layout, 0, y, (row.Ord + 1).ToString(), muted);
+            DrawCell(context, layout, 1, y, row.Time, primary);
+            DrawCell(context, layout, 2, y, row.Pid.ToString(), muted);
+            DrawCell(context, layout, 3, y, row.Tid.ToString(), muted);
             var levelBrush = TryBrush("Level." + LevelName(row.Level)) ?? muted;
-            DrawCell(context, 4, y, LevelLetter(row.Level), levelBrush);
-            DrawCell(context, 5, y, row.Tag ?? "", primary);
-            DrawCell(context, 6, y, row.Message, primary);
+            DrawCell(context, layout, 4, y, LevelLetter(row.Level), levelBrush);
+            DrawCell(context, layout, 5, y, row.Tag ?? "", primary);
+            DrawCell(context, layout, 6, y, row.Message, primary);
         }
     }
 
     /// <summary>按列裁剪后绘制：超宽 TAG 截断在列内，不再覆盖 Message。</summary>
-    void DrawCell(DrawingContext context, int column, double y, string text, IBrush? brush)
+    void DrawCell(DrawingContext context, ColumnLayout layout, int column, double y, string text, IBrush? brush)
     {
-        using (context.PushClip(CellRect(column, y)))
+        using (context.PushClip(CellRect(layout, column, y)))
         {
-            Draw(context, text, ColumnStarts[column], y, brush);
+            Draw(context, text, layout.Start(column), y, brush);
         }
     }
 
     /// <summary>列裁剪矩形；最后一列到控件右边界为止。</summary>
-    Rect CellRect(int column, double y)
+    Rect CellRect(ColumnLayout layout, int column, double y)
     {
-        var start = ColumnStarts[column];
-        var end = column + 1 < ColumnStarts.Length
-            ? ColumnStarts[column + 1]
+        var start = layout.Start(column);
+        var end = column + 1 < ColumnLayout.ColumnCount
+            ? layout.Start(column + 1)
             : Math.Max(Bounds.Width, start);
         return new Rect(start, y, Math.Max(0, end - start), RowHeight);
     }

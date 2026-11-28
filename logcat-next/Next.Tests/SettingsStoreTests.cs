@@ -1,4 +1,5 @@
 using Xunit;
+using Next.App.Services;
 using Next.App.Storage;
 
 namespace Next.Tests;
@@ -205,5 +206,130 @@ public class SettingsStoreTests
         var text = File.ReadAllText(path);
         Assert.DoesNotContain("FutureKey", text);
         Assert.Contains("\"Lang\"", text);
+    }
+
+    // ── 列宽键（spec next/app-storage 列宽设置的容错读取）──
+
+    [Fact]
+    public void RoundTripsColumnWidths()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var store = new JsonNextSettingsStore(path);
+        double[] widths = [70, 130, 70, 70, 30, 200];
+
+        store.Save(new NextSettings { Lang = "en", ColumnWidths = widths });
+        var loaded = store.Load();
+
+        Assert.Equal(widths, loaded!.ColumnWidths!);
+    }
+
+    [Fact]
+    public void SavePreservesLanguageThemeRecentFiles()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var store = new JsonNextSettingsStore(path);
+
+        store.Save(new NextSettings
+        {
+            Lang = "zh-CN",
+            Theme = "dark",
+            RecentFiles = [@"C:\logs\a.log"],
+            ColumnWidths = [62, 128, 68, 68, 30, 200],
+        });
+        var loaded = store.Load();
+
+        Assert.Equal("zh-CN", loaded!.Lang);
+        Assert.Equal("dark", loaded.Theme);
+        Assert.Equal<IEnumerable<string>>([@"C:\logs\a.log"], loaded.RecentFiles!);
+        Assert.Equal(new double[] { 62, 128, 68, 68, 30, 200 }, loaded.ColumnWidths!);
+    }
+
+    [Fact]
+    public void MissingColumnWidthsYieldsDefaults()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path, """{ "SchemaVersion": 1, "Lang": "en", "Theme": "dark" }""");
+
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal("en", service.Lang);
+        Assert.Null(service.Value.ColumnWidths);
+    }
+
+    [Fact]
+    public void WrongColumnWidthCountYieldsDefaults()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path, """{ "SchemaVersion": 1, "Lang": "en", "ColumnWidths": [62, 128, 68] }""");
+
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal("en", service.Lang);
+    }
+
+    [Fact]
+    public void NonPositiveColumnWidthYieldsDefaults()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path,
+            """{ "SchemaVersion": 1, "Lang": "en", "ColumnWidths": [62, 128, 68, 68, 30, 0] }""");
+
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal("en", service.Lang);
+    }
+
+    [Fact]
+    public void ColumnWidthsTypeMismatchKeepsOtherSettings()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path,
+            """{ "SchemaVersion": 1, "Lang": "en", "Theme": "dark", "ColumnWidths": ["62", 128, 68, 68, 30, 200] }""");
+
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal("en", service.Lang);
+        Assert.Equal("dark", service.Theme);
+    }
+
+    [Fact]
+    public void SettingsClampsBelowMinWidths()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path,
+            """{ "SchemaVersion": 1, "ColumnWidths": [1, 1, 1, 1, 1, 1] }""");
+
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        Assert.Equal(ColumnLayout.MinWidths, service.Layout.Widths);
+    }
+
+    [Fact]
+    public void SetColumnWidthsPersists()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        service.SetColumnWidths([80, 140, 70, 70, 30, 220]);
+
+        var reloaded = new NextSettingsService(new JsonNextSettingsStore(path));
+        Assert.Equal(new double[] { 80, 140, 70, 70, 30, 220 }, reloaded.Layout.Widths);
+    }
+
+    [Fact]
+    public void FirstAdjustmentWritesColumnWidths()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+
+        service.SetTheme("dark");
+        Assert.DoesNotContain("ColumnWidths", File.ReadAllText(path));
+
+        service.SetColumnWidths([70, 130, 70, 70, 30, 200]);
+        Assert.Contains("ColumnWidths", File.ReadAllText(path));
     }
 }

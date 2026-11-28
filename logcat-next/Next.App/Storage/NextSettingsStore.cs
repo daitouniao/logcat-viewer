@@ -12,6 +12,21 @@ public sealed class NextSettings
 
     /// <summary>最近打开的文件路径，最近在前；缺失或为空按空列表处理。</summary>
     public List<string>? RecentFiles { get; set; }
+
+    /// <summary>
+    /// 固定列宽度（DIP，6 个整数）；null 表示从未调整，保存时不写该键（design D4）。
+    /// </summary>
+    public double[]? ColumnWidths { get; set; }
+}
+
+/// <summary>设置文件读取用 DTO：列宽保留原始 JSON，字段级校验交给服务层（design D4）。</summary>
+sealed class SettingsFile
+{
+    public int? SchemaVersion { get; set; }
+    public string? Lang { get; set; }
+    public string? Theme { get; set; }
+    public List<string>? RecentFiles { get; set; }
+    public JsonElement? ColumnWidths { get; set; }
 }
 
 public interface INextSettingsStore
@@ -47,13 +62,19 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 return null;
             }
 
-            var settings = JsonSerializer.Deserialize<NextSettings>(File.ReadAllText(_path), SerializerOptions);
-            if (settings?.SchemaVersion != CurrentSchemaVersion)
+            var file = JsonSerializer.Deserialize<SettingsFile>(File.ReadAllText(_path), SerializerOptions);
+            if (file?.SchemaVersion != CurrentSchemaVersion)
             {
                 return null;
             }
-            settings.RecentFiles = RecentFilesList.Normalize(settings.RecentFiles);
-            return settings;
+            return new NextSettings
+            {
+                SchemaVersion = file.SchemaVersion,
+                Lang = file.Lang,
+                Theme = file.Theme,
+                RecentFiles = RecentFilesList.Normalize(file.RecentFiles),
+                ColumnWidths = ReadColumnWidths(file.ColumnWidths),
+            };
         }
         catch (Exception)
         {
@@ -63,13 +84,20 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
 
     public void Save(NextSettings settings)
     {
-        var toWrite = new NextSettings
+        var toWrite = new Dictionary<string, object?>
         {
-            SchemaVersion = CurrentSchemaVersion,
-            Lang = settings.Lang,
-            Theme = settings.Theme,
-            RecentFiles = RecentFilesList.Normalize(settings.RecentFiles),
+            ["SchemaVersion"] = CurrentSchemaVersion,
+            ["Lang"] = settings.Lang,
+            ["Theme"] = settings.Theme,
+            ["RecentFiles"] = RecentFilesList.Normalize(settings.RecentFiles),
         };
+        // 首次调整列宽前不写该键（design D4）
+        if (settings.ColumnWidths is { Length: > 0 } widths)
+        {
+            toWrite["ColumnWidths"] = widths
+                .Select(w => (int)Math.Round(w, MidpointRounding.AwayFromZero))
+                .ToArray();
+        }
         var temp = _path + ".tmp";
         try
         {
@@ -87,6 +115,27 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             TryDelete(temp);
             StartupLog.Write("ERROR", $"设置保存失败：{_path}", error);
         }
+    }
+
+    /// <summary>列宽按原始 JSON 读：非数组或含非数值时整组作废，不拖垮其他设置（design D4）。</summary>
+    static double[]? ReadColumnWidths(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Array } array)
+        {
+            return null;
+        }
+
+        var widths = new double[array.GetArrayLength()];
+        var i = 0;
+        foreach (var item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Number || !item.TryGetDouble(out var value))
+            {
+                return null;
+            }
+            widths[i++] = value;
+        }
+        return widths;
     }
 
     static void TryDelete(string path)
