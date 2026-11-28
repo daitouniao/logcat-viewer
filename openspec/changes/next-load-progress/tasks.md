@@ -16,7 +16,7 @@
 - [x] 3.1 装载流程上报进度：`LogFileLoader.LoadAsync` 增加可选进度回调，`Commit` 受理后立即读一次快照上报，之后每轮事件轮询再读一次，经去重后上报；读取失败只忽略 core 业务错误码，不改变装载结果与句柄释放路径；验证：新增 `LogcoreIntegrationTests.LoadReportsProgressBeforeDone`（真实 logcore.dll，断言首个快照早于 `done` 且最终行数正确），既有 `PlanCommitAndReadFirstPage` 仍通过
 - [x] 3.2 状态栏进度视图与可测入口：`MainViewModel` 增加可选本地化服务注入（缺省全局实例），保存进度视图（路径、阶段键、整数百分比），`StatusText` 在该状态下按当前语言重建文案，装载开始 / 完成 / 失败 / 顶替时清空；未知或零总量走 `Status.LoadingStage`，已知总量走 `Status.LoadingProgress`；验证：新增 `LoadProgressTests.VmShowsProgressWithPercent`、`VmShowsStageWhenTotalMissing`、`VmClearsProgressOnLoadStart`、`VmReformatsProgressAfterLanguageSwitch`（注入独立本地化实例，断言 `StatusText`）
 - [x] 3.3 装载代次守卫：`MainViewModel` 每次装载递增代次，进度回调只在代次仍为当前值时更新状态栏；验证：新增 `LoadProgressTests.LateProgressDoesNotOverrideNewLoad`（旧代次回调不改变新装载的 `StatusText`）
-- [ ] 3.4 接线复核：`MainWindow` 状态栏仍绑定 `StatusText`，不新增控件；验证：手工打开大文件（建议 100 MB 级），确认装载期间状态栏持续刷新阶段与百分比，完成后显示行数，失败时显示既有错误说明；另在装载中途再打开另一个文件，确认旧进度不再出现
+- [x] 3.4 接线复核：`MainWindow` 状态栏仍绑定 `StatusText`，不新增控件；验证：手工打开大文件（建议 100 MB 级），确认装载期间状态栏持续刷新阶段与百分比，完成后显示行数，失败时显示既有错误说明；另在装载中途再打开另一个文件，确认旧进度不再出现
 
 ## 4. 集成验证与合入
 
