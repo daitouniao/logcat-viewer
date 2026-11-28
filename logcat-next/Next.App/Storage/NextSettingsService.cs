@@ -1,3 +1,5 @@
+using Next.App.Services;
+
 namespace Next.App.Storage;
 
 /// <summary>语言设置消费者需要的最小接口，便于本地化测试注入假实现。</summary>
@@ -20,9 +22,16 @@ public sealed class NextSettingsService : ISettingsService
         _store = store;
         Value = store.Load() ?? new NextSettings { SchemaVersion = JsonNextSettingsStore.CurrentSchemaVersion };
         Value.RecentFiles ??= new List<string>();
+        // 列宽记录字段级归一化：不可用只影响列宽，语言 / 主题 / 最近文件保留（design D4）
+        var normalized = ColumnLayout.NormalizeStored(Value.ColumnWidths);
+        Layout = new ColumnLayout(normalized);
+        Value.ColumnWidths = normalized;
     }
 
     public NextSettings Value { get; }
+
+    /// <summary>列宽布局（唯一列宽来源）：表头、分隔线与画布共用。</summary>
+    public ColumnLayout Layout { get; }
 
     public string? Lang => Value.Lang;
 
@@ -47,6 +56,15 @@ public sealed class NextSettingsService : ISettingsService
     public void SetTheme(string theme)
     {
         Value.Theme = theme;
+        Persist();
+    }
+
+    /// <summary>记录一次列宽调整并落盘（拖拽结束 / 捕获丢失时调用，拖动过程不写盘）。</summary>
+    public void SetColumnWidths(IReadOnlyList<double> widths)
+    {
+        Value.ColumnWidths = widths
+            .Select(w => Math.Round(w, MidpointRounding.AwayFromZero))
+            .ToArray();
         Persist();
     }
 
@@ -100,5 +118,6 @@ public sealed class NextSettingsService : ISettingsService
         Lang = Value.Lang,
         Theme = Value.Theme,
         RecentFiles = Value.RecentFiles,
+        ColumnWidths = Value.ColumnWidths,
     });
 }

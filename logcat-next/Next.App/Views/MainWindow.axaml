@@ -26,10 +26,11 @@
       </MenuItem>
     </Menu>
 
-    <!-- 列标题：与画布列起点一致的域常量（不走本地化，与旧查看器同口径） -->
+    <!-- 列标题：位置由 ColumnLayout 统一给出（与画布列起点同源，不走本地化，与旧查看器同口径）；
+         分隔线命中区由代码按列边界生成（design D5） -->
     <Border DockPanel.Dock="Top" Background="{DynamicResource Surface.HeaderRow}"
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1">
-      <Canvas Height="22">
+      <Canvas x:Name="HeaderCanvas" Height="22">
         <TextBlock x:Name="HeaderNum" Canvas.Top="4" Text="#" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderTime" Canvas.Top="4" Text="Time" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderPid" Canvas.Top="4" Text="PID" Foreground="{DynamicResource Text.Muted}" />
