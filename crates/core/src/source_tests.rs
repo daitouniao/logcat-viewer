@@ -2873,6 +2873,145 @@ fn page_capture_running_rejected() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// ── 4.6 会话内标记 ──
+
+#[test]
+fn mark_requires_loaded() {
+    let dir = temp_dir("mark-gate");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.hold_loader();
+    h.commit().unwrap();
+    assert_eq!(h.mark(0).unwrap_err().code, INVALID_STATE);
+    assert_eq!(h.mark_count().unwrap_err().code, INVALID_STATE);
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    h.mark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    h.unmark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 0);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mark_state_beats_arg_error() {
+    let dir = temp_dir("mark-precedence");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.hold_loader();
+    h.commit().unwrap();
+    let out_of_range = h.mark(u32::MAX).unwrap_err();
+    assert_eq!(out_of_range.code, INVALID_STATE, "状态门禁先于行号校验");
+    let bad_args = h.mark_bits(-1, -1, &mut []).unwrap_err();
+    assert_eq!(bad_args.code, INVALID_STATE, "状态门禁先于参数校验");
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mark_ops_closed() {
+    let dir = temp_dir("mark-closed");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    assert_eq!(h.mark(0).unwrap_err().code, CLOSED);
+    assert_eq!(h.unmark(0).unwrap_err().code, CLOSED);
+    assert_eq!(h.clear_marks().unwrap_err().code, CLOSED);
+    assert_eq!(h.mark_count().unwrap_err().code, CLOSED);
+    assert_eq!(h.next_mark(-1).unwrap_err().code, CLOSED);
+    assert_eq!(h.prev_mark(-1).unwrap_err().code, CLOSED);
+    assert_eq!(h.mark_bits(0, 1, &mut [0u8; 1]).unwrap_err().code, CLOSED);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mark_row_out_of_range() {
+    let dir = temp_dir("mark-range");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let rows = PAGE_LINES.len() as u32;
+    for row in [rows, rows + 10] {
+        let mark = h.mark(row).unwrap_err();
+        assert_eq!(mark.code, INVALID_ARG);
+        assert_eq!(mark.params["field"], "row");
+        let unmark = h.unmark(row).unwrap_err();
+        assert_eq!(unmark.code, INVALID_ARG);
+        assert_eq!(unmark.params["field"], "row");
+    }
+    assert_eq!(h.mark_count().unwrap(), 0, "越界行不改集合");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_isolated_per_source() {
+    let dir_one = temp_dir("mark-iso-one");
+    let dir_two = temp_dir("mark-iso-two");
+    let (one, _file) = local_plan(&dir_one, &PAGE_LINES);
+    let (two, _file_two) = local_plan(&dir_two, &PAGE_LINES);
+    one.commit().unwrap();
+    two.commit().unwrap();
+    wait_state(&one, State::Loaded);
+    wait_state(&two, State::Loaded);
+    one.mark(1).unwrap();
+    assert_eq!(one.mark_count().unwrap(), 1);
+    assert_eq!(two.mark_count().unwrap(), 0, "不同源集合互不共享");
+    assert_eq!(two.next_mark(-1).unwrap(), None);
+    one.close().unwrap();
+    two.close().unwrap();
+    drop(one);
+    drop(two);
+    let _ = fs::remove_dir_all(&dir_one);
+    let _ = fs::remove_dir_all(&dir_two);
+}
+
+#[test]
+fn mark_bits_argument_errors() {
+    let dir = temp_dir("mark-bits-args");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    h.mark(1).unwrap();
+    h.mark(2).unwrap();
+
+    let neg_start = h.mark_bits(-1, 1, &mut [0u8; 1]).unwrap_err();
+    assert_eq!(neg_start.code, INVALID_ARG);
+    assert_eq!(neg_start.params["field"], "start");
+
+    let neg_count = h.mark_bits(0, -1, &mut [0u8; 1]).unwrap_err();
+    assert_eq!(neg_count.code, INVALID_ARG);
+    assert_eq!(neg_count.params["field"], "count");
+
+    let over = crate::page::MAX_PAGE_ROWS as i64 + 1;
+    let too_many = h.mark_bits(0, over, &mut [0u8; 1]).unwrap_err();
+    assert_eq!(too_many.code, INVALID_ARG);
+    assert_eq!(too_many.params["field"], "count");
+
+    let short_cap = h.mark_bits(0, 3, &mut [0u8; 2]).unwrap_err();
+    assert_eq!(short_cap.code, INVALID_ARG);
+    assert_eq!(short_cap.params["field"], "cap");
+
+    assert_eq!(h.mark_bits(0, 0, &mut []).unwrap(), 0, "count == 0 不读集合");
+    assert_eq!(h.mark_bits(3, 2, &mut []).unwrap(), 0, "起点越界得 0");
+    assert_eq!(h.mark_bits(i64::MAX, 1, &mut []).unwrap(), 0, "超 usize 起点得 0");
+
+    let mut out = [7u8; 2];
+    assert_eq!(h.mark_bits(1, 10, &mut out).unwrap(), 2, "尾段按剩余行截断");
+    assert_eq!(out, [1, 1]);
+
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn page_rejects_count_over_max() {
     let dir = temp_dir("page-count-max");

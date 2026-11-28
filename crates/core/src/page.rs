@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 
 use crate::error::{io_error, CoreResult};
+use crate::marks::Marks;
 use crate::result::ResultSet;
 use crate::sidecar::{CrashEntry, Payload};
 
@@ -29,6 +30,8 @@ pub struct PageRow {
     pub crash_kind: Option<u8>,
     pub exc: Option<String>,
     pub pkg: Option<String>,
+    /// 页装配开始时读取的标记状态（D2）；与崩溃位互不影响。
+    pub marked: bool,
 }
 
 /// 低层原语：取结果集 `[ord_start, ord_start + count)` 的连续一段。
@@ -36,6 +39,7 @@ pub struct PageRow {
 pub fn page_rows_for(
     result: &ResultSet,
     payload: &Payload,
+    marks: Option<&Marks>,
     ord_start: usize,
     count: usize,
 ) -> Vec<PageRow> {
@@ -45,22 +49,24 @@ pub fn page_rows_for(
     }
     let end = ord_start.saturating_add(count).min(len);
     let doc_rows: Vec<u32> = (ord_start..end).map(|ord| result.doc_row(ord)).collect();
-    rows_for_doc_rows(&doc_rows, payload)
+    rows_for_doc_rows(&doc_rows, payload, marks)
 }
 
 /// 取结果集 `[ord_start, ord_start + count)` 一页并编码（布局 v1）。
 /// 行原文按装载快照回读；任一行失败即整页 `IO_ERROR`，不产出部分页。
+/// 标记位在页装配开始时一次快照，文件 IO 与编码期间不持标记锁。
 pub fn read_page_bytes(
     result: &ResultSet,
     payload: &Payload,
     file: &File,
     display: &str,
+    marks: &Marks,
     ord_start: usize,
     count: usize,
 ) -> CoreResult<Vec<u8>> {
     debug_assert!(payload.row_count() <= u32::MAX as usize, "文档行数超出 u32");
     let mut entries = Vec::new();
-    for row in page_rows_for(result, payload, ord_start, count) {
+    for row in page_rows_for(result, payload, Some(marks), ord_start, count) {
         let i = row.doc_row as usize;
         let off = payload.offs[i].max(0) as u64;
         let len = payload.lens[i].max(0) as usize;
@@ -73,12 +79,16 @@ pub fn read_page_bytes(
 }
 
 /// 内核：按文档行号装配行内容；`doc_rows` 必须升序且小于文档行数。
-fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload) -> Vec<PageRow> {
+fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload, marks: Option<&Marks>) -> Vec<PageRow> {
     debug_assert!(doc_rows.windows(2).all(|w| w[0] < w[1]), "doc_rows 必须升序");
     let crash_by_row = crash_rows_for(doc_rows, payload);
+    let marked = marks
+        .map(|marks| marks.snapshot_rows(doc_rows))
+        .unwrap_or_else(|| vec![false; doc_rows.len()]);
     doc_rows
         .iter()
-        .map(|&doc_row| {
+        .zip(marked)
+        .map(|(&doc_row, marked)| {
             let i = doc_row as usize;
             let crash = crash_by_row.get(&(doc_row as i32)).copied();
             PageRow {
@@ -91,6 +101,7 @@ fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload) -> Vec<PageRow> {
                 crash_kind: crash.map(|c| c.kind),
                 exc: crash.and_then(|c| dict_get(&payload.exc_types, c.exc_id)),
                 pkg: crash.and_then(|c| dict_get(&payload.pkgs, c.pkg_id)),
+                marked,
             }
         })
         .collect()
@@ -174,7 +185,7 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
     for (entry, (tag_ref, exc_ref, pkg_ref)) in entries.iter().zip(&refs) {
         put_u32(&mut out, entry.row.doc_row);
         out.push(entry.row.level);
-        out.push(u8::from(entry.row.crash_kind.is_some()));
+        out.push(u8::from(entry.row.crash_kind.is_some()) | (u8::from(entry.row.marked) << 1));
         out.push(entry.row.crash_kind.unwrap_or(0));
         out.push(0);
         put_i32(&mut out, entry.row.pid);
@@ -287,7 +298,7 @@ mod tests {
     fn page_rows_for_identity_contiguous() {
         let payload = parse_bytes(&sample());
         let set = ResultSet::identity(payload.row_count() as u32);
-        let rows = page_rows_for(&set, &payload, 2, 4);
+        let rows = page_rows_for(&set, &payload, None, 2, 4);
         assert_eq!(rows.len(), 4);
         for (k, row) in rows.iter().enumerate() {
             let i = 2 + k;
@@ -304,15 +315,15 @@ mod tests {
     fn page_rows_for_start_beyond_empty() {
         let payload = parse_bytes(&sample());
         let set = ResultSet::identity(payload.row_count() as u32);
-        assert!(page_rows_for(&set, &payload, payload.row_count(), 10).is_empty());
-        assert!(page_rows_for(&set, &payload, payload.row_count() + 5, 10).is_empty());
+        assert!(page_rows_for(&set, &payload, None, payload.row_count(), 10).is_empty());
+        assert!(page_rows_for(&set, &payload, None, payload.row_count() + 5, 10).is_empty());
     }
 
     #[test]
     fn page_rows_for_tail_short_page() {
         let payload = parse_bytes(&sample());
         let set = ResultSet::identity(payload.row_count() as u32);
-        let rows = page_rows_for(&set, &payload, payload.row_count() - 1, 16);
+        let rows = page_rows_for(&set, &payload, None, payload.row_count() - 1, 16);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].doc_row as usize, payload.row_count() - 1);
     }
@@ -346,6 +357,7 @@ mod tests {
                 crash_kind: Some(0),
                 exc: None,
                 pkg: None,
+                marked: false,
             },
             text: b"abc".to_vec(),
             time_start: 2,
@@ -382,7 +394,7 @@ mod tests {
         let data = sample();
         let payload = parse_bytes(&data);
         let set = ResultSet::from_rows(vec![2, 5], 10);
-        let rows = page_rows_for(&set, &payload, 0, 2);
+        let rows = page_rows_for(&set, &payload, None, 0, 2);
         let entries = bind(&payload, rows, &data);
         let buf = encode_page(&entries, 1);
         assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 1, "页头写首行 ord");
@@ -405,6 +417,7 @@ mod tests {
                 crash_kind: None,
                 exc: None,
                 pkg: None,
+                marked: false,
             },
             text: Vec::new(),
             time_start: 0,
@@ -437,6 +450,7 @@ mod tests {
                 crash_kind: None,
                 exc: None,
                 pkg: None,
+                marked: false,
             },
             text: text.to_vec(),
             time_start: 0,
@@ -461,7 +475,7 @@ mod tests {
     fn page_rows_for_identity_crash_fields() {
         let payload = parse_bytes(crash_sample());
         let set = ResultSet::identity(payload.row_count() as u32);
-        let rows = page_rows_for(&set, &payload, 0, 8);
+        let rows = page_rows_for(&set, &payload, None, 0, 8);
         assert_eq!(rows.len(), 8);
 
         assert_eq!(rows[0].crash_kind, Some(crate::crash::KIND_JAVA));
@@ -483,7 +497,7 @@ mod tests {
         let data = sample();
         let payload = parse_bytes(&data);
         let set = ResultSet::from_rows(vec![0, 2, 5], 10);
-        let rows = page_rows_for(&set, &payload, 0, 3);
+        let rows = page_rows_for(&set, &payload, None, 0, 3);
         assert_eq!(
             rows.iter().map(|r| r.doc_row).collect::<Vec<_>>(),
             vec![0, 2, 5]
@@ -508,7 +522,7 @@ mod tests {
     fn page_rows_for_result_crash_fields_follow_doc_row() {
         let payload = parse_bytes(crash_sample());
         let set = ResultSet::from_rows(vec![0, 4, 7], 8);
-        let rows = page_rows_for(&set, &payload, 0, 3);
+        let rows = page_rows_for(&set, &payload, None, 0, 3);
         assert_eq!(
             rows.iter().map(|r| r.doc_row).collect::<Vec<_>>(),
             vec![0, 4, 7]
@@ -524,5 +538,53 @@ mod tests {
 
         assert_eq!(rows[2].crash_kind, None);
         assert_eq!((&rows[2].exc, &rows[2].pkg), (&None, &None));
+    }
+
+    fn entry_with(doc_row: u32, marked: bool, crash: bool) -> PageEntry {
+        PageEntry {
+            row: PageRow {
+                doc_row,
+                level: 3,
+                pid: 1,
+                tid: 1,
+                moff: 0,
+                tag: None,
+                crash_kind: crash.then_some(0),
+                exc: None,
+                pkg: None,
+                marked,
+            },
+            text: b"x".to_vec(),
+            time_start: 0,
+            time_len: 0,
+        }
+    }
+
+    #[test]
+    fn page_flags_mark_bit() {
+        let buf = encode_page(&[entry_with(0, true, false), entry_with(1, false, false)], 0);
+        assert_eq!(buf[HEADER_BYTES + 5], 0b10, "已标记行 flags bit 1");
+        assert_eq!(buf[HEADER_BYTES + ROW_RECORD_BYTES + 5], 0, "未标记行为 0");
+    }
+
+    #[test]
+    fn page_flags_crash_and_mark() {
+        let buf = encode_page(&[entry_with(0, true, true)], 0);
+        assert_eq!(buf[HEADER_BYTES + 5], 0b11, "崩溃位与标记位可同时置位");
+    }
+
+    #[test]
+    fn page_flags_no_mark_unchanged() {
+        let plain = encode_page(&[entry_with(0, false, false)], 0);
+        assert_eq!(plain[HEADER_BYTES + 5], 0);
+        let crash = encode_page(&[entry_with(0, false, true)], 0);
+        assert_eq!(crash[HEADER_BYTES + 5], 1, "未标记时 flags 仍只有崩溃位");
+    }
+
+    #[test]
+    fn page_empty_header_unchanged() {
+        let buf = encode_page(&[], 0);
+        assert_eq!(buf.len(), HEADER_BYTES);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
     }
 }

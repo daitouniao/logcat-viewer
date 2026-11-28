@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
@@ -139,9 +140,87 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher
         finally { _gate.Release(); }
     }
 
-    /// <summary>关闭：释放源资源；句柄保留至 <see cref="Free"/>。</summary>
-    public void Close()
+    // 标记方法直接调 native、不进 _gate：页读取/解码慢路径不阻塞打标与重绘。
+    // 线程契约（design D7）：标记方法与 Dispose / Free 由宿主同一线程串行调用，
+    // 本类不提供标记方法与释放并发的保护。
+
+    /// <summary>标记一行：幂等；越界抛参数错误。</summary>
+    public void Mark(uint row) => ThrowIfError(_native, _native.Mark(Handle, row));
+
+    /// <summary>取消一行标记：幂等；越界抛参数错误。</summary>
+    public void Unmark(uint row) => ThrowIfError(_native, _native.Unmark(Handle, row));
+
+    /// <summary>清空全部标记：空集同样成功。</summary>
+    public void ClearMarks() => ThrowIfError(_native, _native.ClearMarks(Handle));
+
+    /// <summary>当前标记总数。</summary>
+    public ulong MarkCount()
     {
+        var code = _native.MarkCount(Handle, out var count);
+        ThrowIfError(_native, code);
+        return count;
+    }
+
+    /// <summary>下一个标记（严格排他）；无结果返回 false 并置 row = -1。</summary>
+    public bool TryNextMark(long anchor, out long row)
+    {
+        var code = _native.NextMark(Handle, anchor, out row);
+        ThrowIfError(_native, code);
+        return row >= 0;
+    }
+
+    /// <summary>上一个标记（严格排他）；无结果返回 false 并置 row = -1。</summary>
+    public bool TryPrevMark(long anchor, out long row)
+    {
+        var code = _native.PrevMark(Handle, anchor, out row);
+        ThrowIfError(_native, code);
+        return row >= 0;
+    }
+
+    // 空 Span 没有可固定的数组；用非空哨兵走 native 的 count == 0 校验。
+    static readonly IntPtr EmptySpanSentinel = (IntPtr)1;
+
+    /// <summary>
+    /// 批量读取逐行标记状态：一字节一行（0/1），<c>destination.Length</c> 同时作为
+    /// 请求条数与容量，返回实际写入行数（不超过自起点起的剩余行数）。
+    /// 内部经池租借缓冲交 native 写入后按返回行数拷回，任意 Span（含 <c>stackalloc</c>）均可。
+    /// </summary>
+    public int GetMarkBits(long start, Span<byte> destination)
+    {
+        var handle = Handle;
+        if (destination.IsEmpty)
+        {
+            var empty = _native.MarkBits(handle, start, 0, EmptySpanSentinel, UIntPtr.Zero, out var zero);
+            ThrowIfError(_native, empty);
+            return checked((int)(ulong)zero);
+        }
+
+        var count = destination.Length;
+        var scratch = ArrayPool<byte>.Shared.Rent(count);
+        var pinned = GCHandle.Alloc(scratch, GCHandleType.Pinned);
+        try
+        {
+            var code = _native.MarkBits(
+                handle,
+                start,
+                count,
+                pinned.AddrOfPinnedObject(),
+                (UIntPtr)(uint)count,
+                out var written);
+            ThrowIfError(_native, code);
+            var rows = checked((int)(ulong)written);
+            scratch.AsSpan(0, rows).CopyTo(destination);
+            return rows;
+        }
+        finally
+        {
+            pinned.Free();
+            ArrayPool<byte>.Shared.Return(scratch);
+        }
+    }
+
+    /// <summary>关闭：释放源资源；句柄保留至 <see cref="Free"/>。</summary>
+    public void Close()    {
         _gate.Wait();
         try { ThrowIfError(_native, _native.Close(Handle)); }
         finally { _gate.Release(); }

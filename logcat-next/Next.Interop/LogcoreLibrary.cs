@@ -16,6 +16,16 @@ public static class LogcoreLibrary
     public delegate int JsonOutFn(IntPtr handle, out IntPtr json);
     public delegate int RowCountFn(IntPtr handle, out ulong rows);
     public delegate int PageFn(IntPtr handle, long start, long count, out IntPtr buffer, out UIntPtr length);
+    public delegate int MarkFn(IntPtr handle, uint row);
+    public delegate int MarkCountFn(IntPtr handle, out ulong count);
+    public delegate int MarkStepFn(IntPtr handle, long anchor, out long row);
+    public delegate int MarkBitsFn(
+        IntPtr handle,
+        long start,
+        long count,
+        IntPtr output,
+        UIntPtr cap,
+        out UIntPtr written);
     public delegate void FreePageFn(IntPtr buffer, UIntPtr length);
     public delegate void FreeStringFn(IntPtr text);
     public delegate int TakeErrorFn(out IntPtr json);
@@ -141,6 +151,13 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.JsonOutFn GetDescriptor { get; }
     public LogcoreLibrary.RowCountFn RowCount { get; }
     public LogcoreLibrary.PageFn Page { get; }
+    public LogcoreLibrary.MarkFn Mark { get; }
+    public LogcoreLibrary.MarkFn Unmark { get; }
+    public LogcoreLibrary.HandleFn ClearMarks { get; }
+    public LogcoreLibrary.MarkCountFn MarkCount { get; }
+    public LogcoreLibrary.MarkStepFn NextMark { get; }
+    public LogcoreLibrary.MarkStepFn PrevMark { get; }
+    public LogcoreLibrary.MarkBitsFn MarkBits { get; }
     public LogcoreLibrary.FreePageFn FreePage { get; }
     public LogcoreLibrary.HandleFn FreeHandle { get; }
     public LogcoreLibrary.FreeStringFn FreeString { get; }
@@ -160,6 +177,13 @@ public sealed class Exports : IDisposable
             GetDescriptor = Bind<LogcoreLibrary.JsonOutFn>("logcore_get_descriptor");
             RowCount = Bind<LogcoreLibrary.RowCountFn>("logcore_row_count");
             Page = Bind<LogcoreLibrary.PageFn>("logcore_page");
+            Mark = Bind<LogcoreLibrary.MarkFn>("logcore_mark");
+            Unmark = Bind<LogcoreLibrary.MarkFn>("logcore_unmark");
+            ClearMarks = Bind<LogcoreLibrary.HandleFn>("logcore_clear_marks");
+            MarkCount = Bind<LogcoreLibrary.MarkCountFn>("logcore_mark_count");
+            NextMark = Bind<LogcoreLibrary.MarkStepFn>("logcore_next_mark");
+            PrevMark = Bind<LogcoreLibrary.MarkStepFn>("logcore_prev_mark");
+            MarkBits = Bind<LogcoreLibrary.MarkBitsFn>("logcore_mark_bits");
             FreePage = Bind<LogcoreLibrary.FreePageFn>("logcore_free_page");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");

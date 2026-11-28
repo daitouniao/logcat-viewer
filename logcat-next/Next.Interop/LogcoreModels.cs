@@ -95,4 +95,5 @@ public sealed class LogcorePageRow
     public byte[] Raw { get; init; } = Array.Empty<byte>();
     public string Time { get; init; } = "";
     public string Message { get; init; } = "";
+    public bool IsMarked { get; init; }
 }

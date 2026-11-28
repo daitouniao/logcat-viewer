@@ -70,6 +70,7 @@ public static class LogcorePageDecoder
             {
                 Ord = BinaryPrimitives.ReadUInt32LittleEndian(rec),
                 Level = rec[4],
+                IsMarked = (rec[5] & 0x02) != 0,
                 Pid = BinaryPrimitives.ReadInt32LittleEndian(rec[8..]),
                 Tid = BinaryPrimitives.ReadInt32LittleEndian(rec[12..]),
                 Tag = Ref(tags, BinaryPrimitives.ReadUInt32LittleEndian(rec[40..])),
