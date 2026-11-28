@@ -1,0 +1,99 @@
+import { ToolErrorCode } from '../contract.js';
+import type { ToolErrorCodeValue } from '../contract.js';
+
+/**
+ * 引擎错误码数值表（`crates/core/src/error.rs`，码值一经发布不改）。
+ * 本表只收绑定层用到的码；宿主侧不再自造第二套数值。
+ */
+export const EngineCode = {
+  OK: 0,
+  Busy: 1,
+  Stopped: 2,
+  Failed: 3,
+  Closed: 4,
+  InvalidState: 5,
+  InvalidArg: 6,
+  Internal: 7,
+  ProxyLaunchTimeout: 10,
+  ProxyDisconnect: 11,
+  DirectOpenFailed: 12,
+  NotFound: 13,
+  UnsupportedFormat: 14,
+  IoError: 15,
+  ProxyLaunchFailed: 16,
+  RegexInvalid: 17,
+  SubstrInvalid: 18,
+} as const;
+
+/** 引擎码名（排障与消息构造用）。 */
+export function engineCodeName(code: number): string {
+  for (const [name, value] of Object.entries(EngineCode)) {
+    if (value === code) return name;
+  }
+  return 'UNKNOWN';
+}
+
+/** 引擎最后一次失败的 JSON 形状：`{code, params}`。 */
+export interface EngineErrorInfo {
+  code: number;
+  params: Record<string, unknown>;
+}
+
+/**
+ * 引擎错误映射（design D5）：码归一、原文保留。
+ *
+ * - 文件系统与格式类映射到 spec 冻结的专用码，描述保留引擎给的 path/format。
+ * - 句柄类（状态错、已关闭、内部 panic）归 `TOOL_ENGINE_HANDLE_INVALID`：
+ *   句柄不可再信任，文档需重新打开。
+ * - 其余（未知码、参数类、正则/子串拒绝、代理类）一律归 `TOOL_FAILED`。
+ */
+export function mapEngineError(info: EngineErrorInfo | null): {
+  code: ToolErrorCodeValue;
+  message: string;
+} {
+  if (info === null) {
+    return {
+      code: ToolErrorCode.Failed,
+      message: 'Logcore operation failed (no error detail available)',
+    };
+  }
+
+  const params = info.params ?? {};
+  const path = typeof params.path === 'string' ? params.path : '';
+  const codeName = engineCodeName(info.code);
+
+  switch (info.code) {
+    case EngineCode.NotFound:
+      return {
+        code: ToolErrorCode.FileNotFound,
+        message: `Log file not found: ${path || '(unknown path)'}`,
+      };
+    case EngineCode.IoError:
+    case EngineCode.DirectOpenFailed: {
+      const osError = typeof params.osError === 'string' ? params.osError : 'unknown error';
+      return {
+        code: ToolErrorCode.FileUnreadable,
+        message: `Log file is not readable: ${path || '(unknown path)'} (${osError})`,
+      };
+    }
+    case EngineCode.UnsupportedFormat: {
+      const format = typeof params.format === 'string' ? params.format : 'unknown';
+      return {
+        code: ToolErrorCode.FormatUnsupported,
+        message: `Input is not a supported text log (format: ${format})`,
+      };
+    }
+    case EngineCode.InvalidState:
+    case EngineCode.Closed:
+    case EngineCode.Internal:
+      return {
+        code: ToolErrorCode.EngineHandleInvalid,
+        message: `Logcore handle is no longer usable (engine code ${info.code} ${codeName}); reopen the document`,
+      };
+    default: {
+      const reason =
+        typeof params.reason === 'string' ? `: ${params.reason}` : ` (engine code ${info.code} ${codeName})`;
+      return { code: ToolErrorCode.Failed, message: `Logcore operation failed${reason}` };
+    }
+  }
+}

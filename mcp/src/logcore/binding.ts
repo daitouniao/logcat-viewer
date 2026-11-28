@@ -1,0 +1,335 @@
+/**
+ * 引擎 FFI 绑定（design D1/D2/D5）。
+ *
+ * 本模块只在专用 worker 线程内使用：引擎的最近失败记录是线程本地存储
+ * （`logcore_take_last_error`），koffi 的 async 调用跑在 libuv 线程池上，
+ * 跨线程取错误必空——所以全部 FFI 调用收敛到单线程执行，错误查询与失败
+ * 调用天然同线程。这也让句柄槽位表成为可能：句柄是不透明指针，不能跨
+ * worker 边界传递，宿主侧以槽位号引用。
+ *
+ * 调用约定全部经真实 dll 冒烟验证：出参用单元素数组 + `_Out_` 原型注解；
+ * 引擎堆分配的字符串经 disposable 类型挂 `logcore_free_string` 释放
+ * （Rust 分配不能用 libc free）。
+ */
+import koffi from 'koffi';
+
+import { mapEngineError } from './codes.js';
+import { resolveDllPath } from './discovery.js';
+import { decodePage } from './layout.js';
+
+/** 句柄槽位号：宿主侧引用引擎句柄的唯一凭据。 */
+export type SlotId = number;
+
+/** koffi 库句柄与导出函数类型：koffi 未导出这两个类名，按返回值推断。 */
+type LogcoreLib = ReturnType<typeof koffi.load>;
+type KoffiFn = ReturnType<LogcoreLib['func']>;
+
+/** 引擎操作失败：映射后的对外错误码与描述。 */
+export class EngineOpError extends Error {
+  readonly engineCode: number;
+  readonly mapped: { code: string; message: string };
+
+  constructor(engineCode: number, mapped: { code: string; message: string }) {
+    super(mapped.message);
+    this.name = 'EngineOpError';
+    this.engineCode = engineCode;
+    this.mapped = mapped;
+  }
+}
+
+/** 引擎不可用（dll 缺失或加载失败）。 */
+export class EngineUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EngineUnavailableError';
+  }
+}
+
+interface Slot {
+  kind: 'source' | 'query';
+  handle: unknown;
+}
+
+/** 绑定实例：持 dll 与句柄槽位表。单线程使用，不做内部加锁。 */
+export class LogcoreBinding {
+  private readonly slots = new Map<SlotId, Slot>();
+  private nextSlot = 1;
+  private readonly lib: LogcoreLib;
+  private readonly fns: Record<string, KoffiFn>;
+
+  private constructor(lib: LogcoreLib) {
+    this.lib = lib;
+
+    // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> 裸指针。
+    const SourceHandle = koffi.pointer('SourceHandle', koffi.opaque());
+    const QueryHandle = koffi.pointer('QueryHandle', koffi.opaque());
+    // 引擎堆分配字符串：转换后自动经 logcore_free_string 释放。
+    const freeString = lib.func('void logcore_free_string(void *ptr)');
+    const LogcoreStr = koffi.disposable('LogcoreStr', 'str', (ptr: unknown) => freeString(ptr));
+
+    this.fns = {
+      plan: lib.func(
+        'int32_t logcore_plan(const char *request, _Out_ SourceHandle *out_handle, _Out_ LogcoreStr *out_plan)',
+      ),
+      commit: lib.func('int32_t logcore_commit(SourceHandle *handle)'),
+      close: lib.func('int32_t logcore_close(SourceHandle *handle)'),
+      cancel: lib.func('int32_t logcore_cancel(SourceHandle *handle)'),
+      pollEvents: lib.func('int32_t logcore_poll_events(SourceHandle *handle, _Out_ LogcoreStr *out_json)'),
+      getProgress: lib.func('int32_t logcore_get_progress(SourceHandle *handle, _Out_ LogcoreStr *out_json)'),
+      getDescriptor: lib.func(
+        'int32_t logcore_get_descriptor(SourceHandle *handle, _Out_ LogcoreStr *out_json)',
+      ),
+      rowCount: lib.func('int32_t logcore_row_count(SourceHandle *handle, _Out_ uint64_t *out_rows)'),
+      page: lib.func(
+        'int32_t logcore_page(SourceHandle *handle, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
+      ),
+      freePage: lib.func('void logcore_free_page(void *ptr, size_t len)'),
+      openQuery: lib.func(
+        'int32_t logcore_open_query(SourceHandle *handle, const char *filter_json, _Out_ QueryHandle *out_query)',
+      ),
+      queryRowCount: lib.func('int32_t logcore_query_row_count(QueryHandle *query, _Out_ uint64_t *out_rows)'),
+      queryPage: lib.func(
+        'int32_t logcore_query_page(QueryHandle *query, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
+      ),
+      freeQuery: lib.func('int32_t logcore_free_query(QueryHandle *query)'),
+      freeHandle: lib.func('int32_t logcore_free_handle(SourceHandle *handle)'),
+      takeLastError: lib.func('int32_t logcore_take_last_error(_Out_ LogcoreStr *out_json)'),
+      shutdown: lib.func('int32_t logcore_shutdown()'),
+    };
+  }
+
+  /**
+   * 加载 dll 并构造绑定。路径解析失败或 koffi.load 失败一律抛
+   * `EngineUnavailableError`，由上层决定降级。
+   */
+  static load(explicitPath?: string): LogcoreBinding {
+    const resolution = resolveDllPath(explicitPath);
+    if (resolution.path === null) {
+      throw new EngineUnavailableError(
+        'Logcore engine library not found (checked explicit path, LOGCAT_LOGCORE_DLL, vendor/, dev tree)',
+      );
+    }
+    try {
+      const lib = koffi.load(resolution.path);
+      return new LogcoreBinding(lib);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new EngineUnavailableError(`Failed to load logcore library (${resolution.path}): ${detail}`);
+    }
+  }
+
+  /** 取导出函数（索引访问在 noUncheckedIndexedAccess 下可空，此处集中判定）。 */
+  private fn(name: string): KoffiFn {
+    const fn = this.fns[name];
+    if (fn === undefined) throw new Error(`Missing logcore export: ${name}`);
+    return fn;
+  }
+
+  /** 取走线程本地的最近失败并映射；引擎未记录时返回 null。 */
+  private takeError(): { engineCode: number; mapped: { code: string; message: string } } | null {
+    const out = [null];
+    const rc = this.fn('takeLastError')(out);
+    if (rc !== 0) return null;
+    const raw = out[0];
+    if (typeof raw !== 'string' || raw === '' || raw === 'null') return null;
+    try {
+      const parsed = JSON.parse(raw) as { code?: number; params?: Record<string, unknown> };
+      if (typeof parsed.code !== 'number') return null;
+      return { engineCode: parsed.code, mapped: mapEngineError({ code: parsed.code, params: parsed.params ?? {} }) };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 统一的调用收口：rc 非 0 即取错误并抛映射后的 `EngineOpError`。 */
+  private invoke(name: string, ...args: unknown[]): void {
+    const rc = this.fn(name)(...args) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      const engineCode = taken?.engineCode ?? rc;
+      const mapped = taken?.mapped ?? mapEngineError(null);
+      throw new EngineOpError(engineCode, mapped);
+    }
+  }
+
+  private slotHandle(slot: SlotId, kind: Slot['kind']): unknown {
+    const entry = this.slots.get(slot);
+    if (entry === undefined || entry.kind !== kind) {
+      throw new EngineOpError(-1, {
+        code: 'TOOL_ENGINE_HANDLE_INVALID',
+        message: `Engine ${kind} slot ${slot} does not exist`,
+      });
+    }
+    return entry.handle;
+  }
+
+  // ── 句柄生命周期 ──
+
+  /** plan：返回新句柄槽位与计划 JSON。失败抛映射错误。 */
+  plan(requestJson: string): { slot: SlotId; planJson: unknown } {
+    const outHandle = [null];
+    const outPlan = [null];
+    this.invoke('plan', requestJson, outHandle, outPlan);
+    const slot = this.nextSlot++;
+    this.slots.set(slot, { kind: 'source', handle: outHandle[0] });
+    return { slot, planJson: JSON.parse(String(outPlan[0])) };
+  }
+
+  commit(slot: SlotId): void {
+    this.invoke('commit', this.slotHandle(slot, 'source'));
+  }
+
+  /** close + free：句柄槽位收回；幂等（槽位不存在时静默）。 */
+  closeAndFree(slot: SlotId): void {
+    const entry = this.slots.get(slot);
+    if (entry === undefined || entry.kind !== 'source') return;
+    this.slots.delete(slot);
+    try {
+      this.fn('close')(entry.handle);
+    } catch {
+      // close 失败不阻断释放：句柄终将被 free，进程退出时 OS 兜底。
+    }
+    try {
+      this.fn('freeHandle')(entry.handle);
+    } catch {
+      // 同上。
+    }
+  }
+
+  /** 打开中途取消：阻塞直至引擎装载线程退出，随后收回句柄槽位。 */
+  cancelAndFree(slot: SlotId): void {
+    const entry = this.slots.get(slot);
+    if (entry === undefined || entry.kind !== 'source') return;
+    try {
+      this.fn('cancel')(entry.handle);
+    } catch {
+      // 已不在可取消状态（如已装载完成）：按关闭处理。
+    }
+    this.closeAndFree(slot);
+  }
+
+  // ── 装载观察 ──
+
+  /** poll_events：返回本引擎事件数组（空数组表示暂无新事件）。 */
+  pollEvents(slot: SlotId): Array<Record<string, unknown>> {
+    const out = [null];
+    this.invoke('pollEvents', this.slotHandle(slot, 'source'), out);
+    const parsed: unknown = JSON.parse(String(out[0]));
+    return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+  }
+
+  /** get_progress：`{stage, value, total}` 快照。 */
+  getProgress(slot: SlotId): { stage: string; value: number; total: number | null } {
+    const out = [null];
+    this.invoke('getProgress', this.slotHandle(slot, 'source'), out);
+    return JSON.parse(String(out[0]));
+  }
+
+  /** get_descriptor：引擎描述符 JSON。仅在 Loaded 后可用。 */
+  getDescriptor(slot: SlotId): Record<string, unknown> {
+    const out = [null];
+    this.invoke('getDescriptor', this.slotHandle(slot, 'source'), out);
+    return JSON.parse(String(out[0]));
+  }
+
+  /** row_count：仅在 Loaded 后可用；未就绪抛引擎错误（调用方判定重试）。 */
+  rowCount(slot: SlotId): number {
+    const out = [0n];
+    this.invoke('rowCount', this.slotHandle(slot, 'source'), out);
+    return Number(out[0]);
+  }
+
+  // ── 数据面 ──
+
+  /**
+   * page：解码后的行记录数组（布局 v1 解码在本层完成，缓冲取回即释放）。
+   * `start` / `count` 由调用方完成校验（引擎侧另有上限，越界按引擎语义返回空）。
+   */
+  page(slot: SlotId, start: number, count: number): ReturnType<typeof decodePage> {
+    const outPtr = [null];
+    const outLen = [0n];
+    this.invoke('page', this.slotHandle(slot, 'source'), BigInt(start), BigInt(count), outPtr, outLen);
+    const length = Number(outLen[0]);
+    try {
+      if (outPtr[0] === null || length === 0) return [];
+      const view = koffi.view(outPtr[0], length);
+      return decodePage(new Uint8Array(view));
+    } finally {
+      this.fn('freePage')(outPtr[0], BigInt(length));
+    }
+  }
+
+  /** open_query：同步扫描完成后返回查询槽位。 */
+  openQuery(slot: SlotId, filterJson: string): SlotId {
+    const outQuery = [null];
+    this.invoke('openQuery', this.slotHandle(slot, 'source'), filterJson, outQuery);
+    const querySlot = this.nextSlot++;
+    this.slots.set(querySlot, { kind: 'query', handle: outQuery[0] });
+    return querySlot;
+  }
+
+  queryRowCount(querySlot: SlotId): number {
+    const out = [0n];
+    this.invoke('queryRowCount', this.slotHandle(querySlot, 'query'), out);
+    return Number(out[0]);
+  }
+
+  queryPage(querySlot: SlotId, start: number, count: number): ReturnType<typeof decodePage> {
+    const outPtr = [null];
+    const outLen = [0n];
+    this.invoke(
+      'queryPage',
+      this.slotHandle(querySlot, 'query'),
+      BigInt(start),
+      BigInt(count),
+      outPtr,
+      outLen,
+    );
+    const length = Number(outLen[0]);
+    try {
+      if (outPtr[0] === null || length === 0) return [];
+      const view = koffi.view(outPtr[0], length);
+      return decodePage(new Uint8Array(view));
+    } finally {
+      this.fn('freePage')(outPtr[0], BigInt(length));
+    }
+  }
+
+  /** free_query：查询槽位收回；幂等。 */
+  freeQuery(querySlot: SlotId): void {
+    const entry = this.slots.get(querySlot);
+    if (entry === undefined || entry.kind !== 'query') return;
+    this.slots.delete(querySlot);
+    try {
+      this.fn('freeQuery')(entry.handle);
+    } catch {
+      // 引擎侧已不可释放时忽略，槽位不再复用。
+    }
+  }
+
+  /** 引擎全局收尾（进程退出前调用；引擎是否仍有活动句柄均可安全调用）。 */
+  shutdown(): void {
+    try {
+      this.fn('shutdown')();
+    } catch {
+      // 收尾失败不再上抛：进程即将退出。
+    }
+  }
+
+  /** 释放全部残余槽位（会话收尾兜底）。 */
+  disposeAll(): void {
+    for (const [slot, entry] of [...this.slots.entries()]) {
+      try {
+        if (entry.kind === 'source') {
+          this.fn('close')(entry.handle);
+          this.fn('freeHandle')(entry.handle);
+        } else {
+          this.fn('freeQuery')(entry.handle);
+        }
+      } catch {
+        // 逐槽清理，单个失败不影响其余。
+      }
+      this.slots.delete(slot);
+    }
+  }
+}

@@ -1,0 +1,81 @@
+/**
+ * 错误码映射表测试（`binding error map` 系列，design D5 / spec 错误通道）。
+ *
+ * 纯契约层用例（无 dll 必跑）：每个 spec 冻结码的触发路径、fallback
+ * 与「码归一、原文保留」在这里钉死。
+ */
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { ToolErrorCode } from '../src/contract.js';
+import { EngineCode, mapEngineError } from '../src/logcore/codes.js';
+
+describe('binding error map', () => {
+  it('文件缺失映射 TOOL_FILE_NOT_FOUND，描述回显路径', () => {
+    const mapped = mapEngineError({ code: EngineCode.NotFound, params: { path: 'C:\\logs\\a.log' } });
+    assert.equal(mapped.code, ToolErrorCode.FileNotFound);
+    assert.match(mapped.message, /C:\\logs\\a\.log/);
+  });
+
+  it('IO 错误映射 TOOL_FILE_UNREADABLE，保留 osError', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.IoError,
+      params: { path: 'C:\\logs\\a.log', osError: 'Access is denied. (os error 5)' },
+    });
+    assert.equal(mapped.code, ToolErrorCode.FileUnreadable);
+    assert.match(mapped.message, /Access is denied/);
+    assert.match(mapped.message, /C:\\logs\\a\.log/);
+  });
+
+  it('直开失败与 IO 错误同归 TOOL_FILE_UNREADABLE', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.DirectOpenFailed,
+      params: { path: 'C:\\logs\\a.log', osError: 'os error 2' },
+    });
+    assert.equal(mapped.code, ToolErrorCode.FileUnreadable);
+  });
+
+  it('格式不支持映射 TOOL_FORMAT_UNSUPPORTED，保留 format', () => {
+    const mapped = mapEngineError({ code: EngineCode.UnsupportedFormat, params: { format: 'binary' } });
+    assert.equal(mapped.code, ToolErrorCode.FormatUnsupported);
+    assert.match(mapped.message, /binary/);
+  });
+
+  it('句柄类（状态错、已关闭、内部 panic）归 TOOL_ENGINE_HANDLE_INVALID', () => {
+    for (const code of [EngineCode.InvalidState, EngineCode.Closed, EngineCode.Internal]) {
+      const mapped = mapEngineError({ code, params: {} });
+      assert.equal(mapped.code, ToolErrorCode.EngineHandleInvalid, `engine code ${code}`);
+    }
+  });
+
+  it('参数类与过滤拒绝归 TOOL_FAILED 并保留 reason', () => {
+    for (const code of [EngineCode.InvalidArg, EngineCode.Busy, EngineCode.Failed, EngineCode.Stopped]) {
+      const mapped = mapEngineError({ code, params: {} });
+      assert.equal(mapped.code, ToolErrorCode.Failed, `engine code ${code}`);
+    }
+    const regex = mapEngineError({ code: EngineCode.RegexInvalid, params: { reason: 'bad pattern' } });
+    assert.equal(regex.code, ToolErrorCode.Failed);
+    assert.match(regex.message, /bad pattern/);
+    const substr = mapEngineError({ code: EngineCode.SubstrInvalid, params: { reason: 'empty value' } });
+    assert.equal(substr.code, ToolErrorCode.Failed);
+    assert.match(substr.message, /empty value/);
+  });
+
+  it('未知码走 fallback 归 TOOL_FAILED', () => {
+    const mapped = mapEngineError({ code: 999, params: {} });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /UNKNOWN/);
+  });
+
+  it('无错误详情（take_last_error 为空）归 TOOL_FAILED', () => {
+    const mapped = mapEngineError(null);
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+  });
+
+  it('代理类失败不可达于本地文件路径，仍归 TOOL_FAILED', () => {
+    for (const code of [EngineCode.ProxyLaunchTimeout, EngineCode.ProxyDisconnect, EngineCode.ProxyLaunchFailed]) {
+      const mapped = mapEngineError({ code, params: {} });
+      assert.equal(mapped.code, ToolErrorCode.Failed, `engine code ${code}`);
+    }
+  });
+});

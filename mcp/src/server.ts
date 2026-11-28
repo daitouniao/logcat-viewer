@@ -1,7 +1,13 @@
 import { Server } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { failureResult, successResult, ToolErrorCode } from './contract.js';
+import { DocumentManager } from './docs/manager.js';
+import { LogcoreEngine } from './logcore/engine.js';
+import { ToolError } from './tool-error.js';
+import type { ToolContext } from './tool-context.js';
 import {
   buildInfoOutput,
   infoInputSchema,
@@ -9,6 +15,9 @@ import {
   infoToolDescription,
   infoToolTitle,
 } from './tools/info.js';
+import { createListTool } from './tools/list.js';
+import { createSearchTool } from './tools/search.js';
+import { createRowsTool } from './tools/rows.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
 export const SERVER_NAME = 'logcat-mcp';
@@ -25,7 +34,7 @@ export interface ToolDefinition {
   readonly description: string;
   readonly inputSchema: z.ZodType;
   readonly outputSchema: z.ZodType;
-  handle(args: Record<string, unknown>): Promise<unknown> | unknown;
+  handle(args: Record<string, unknown>, ctx?: ToolContext): Promise<unknown> | unknown;
 }
 
 export interface ServerOptions {
@@ -38,6 +47,21 @@ export interface ServerOptions {
    * 为空数组而非错误」这一注册机制的一般性。
    */
   includeInfoTool?: boolean;
+  /**
+   * 是否注册日志数据工具（list / search / rows）。
+   *
+   * 默认注册。测试可用 false 得到纯壳层服务端（引擎完全不被触碰）。
+   */
+  includeDataTools?: boolean;
+}
+
+/** 存储根（镜像 C# StorageRootResolver 口径，独立于 GUI 的 logcat-next 目录）。 */
+export function resolveStorageRoots(): { tempDir: string; cacheDir: string } {
+  const appData = process.env['LOCALAPPDATA'] ?? tmpdir();
+  return {
+    tempDir: join(tmpdir(), 'logcat-mcp'),
+    cacheDir: join(appData, 'logcat-mcp', 'cache'),
+  };
 }
 
 /** 构造自述工具：产出需要读到协商后的协议版本与已声明的能力集，故持有 server 引用。 */
@@ -115,7 +139,7 @@ export function createServerWithTools(
     })),
   }));
 
-  server.setRequestHandler('tools/call', async (request) => {
+  server.setRequestHandler('tools/call', async (request, extra) => {
     requireInitialized(server);
 
     const { name, arguments: args } = request.params;
@@ -129,10 +153,50 @@ export function createServerWithTools(
       return failureResult(ToolErrorCode.Failed, `Invalid arguments for tool: ${name}`);
     }
 
+    // 进度令牌门禁：客户端请求携带令牌才提供进度回调（协议要求）。
+    // 取消信号：SDK 2.4 把每请求的 AbortController 挂在 extra.mcpReq.signal
+    // 上（notifications/cancelled 触发 abort），不在 extra 顶层。
+    const progressToken = (request.params._meta as { progressToken?: unknown } | undefined)
+      ?.progressToken;
+    const reqSignal =
+      (extra as { mcpReq?: { signal?: AbortSignal } }).mcpReq?.signal ??
+      new AbortController().signal;
+    const throttle = { lastSent: 0 };
+    const ctx: ToolContext = {
+      signal: reqSignal,
+      ...(progressToken !== undefined
+        ? {
+            progress: (stage: string, value: number, total: number | null) => {
+              // 节流归并：装载循环的进度事件可能按块密集产生，逐条转发会
+              // 洪泛协议流（design D9）；间隔实施定，取 150ms。
+              const now = Date.now();
+              if (now - throttle.lastSent < 150) return;
+              throttle.lastSent = now;
+              void server
+                .notification({
+                  method: 'notifications/progress',
+                  params: {
+                    progressToken,
+                    progress: value,
+                    ...(total !== null ? { total } : {}),
+                    ...(stage !== '' ? { message: stage } : {}),
+                  },
+                })
+                .catch(() => undefined);
+            },
+          }
+        : {}),
+    };
+
     let output: unknown;
     try {
-      output = await tool.handle(parsed.data as Record<string, unknown>);
-    } catch {
+      output = await tool.handle(parsed.data as Record<string, unknown>, ctx);
+    } catch (error) {
+      // 带码失败（ToolError）原样进错误信封；其余异常归泛 TOOL_FAILED，
+      // 不向外泄漏服务端内部细节。
+      if (error instanceof ToolError) {
+        return failureResult(error.code, error.message);
+      }
       return failureResult(ToolErrorCode.Failed, `Tool failed: ${name}`);
     }
 
@@ -151,17 +215,38 @@ export function createServerWithTools(
 }
 
 /**
- * 创建服务端。
+ * 创建带生命周期收口的服务端（入口脚本用）。
  *
- * 默认只注册自述工具；`includeInfoTool` 置 false 可得到一个零工具的服务端，
- * 用于验证「零工具注册时列举结果为空数组而非错误」这一注册机制的一般性。
+ * 默认注册自述工具与日志数据工具（list / search / rows）；数据工具经
+ * 惰性引擎加载（design D1：壳层启动不触碰引擎），引擎不可用时数据工具
+ * 返回 `TOOL_ENGINE_UNAVAILABLE`，自述工具与会话不受影响。`dispose`
+ * 释放会话打开的全部文档与句柄（spec 生命周期语义）。
  */
+export interface AppServer {
+  server: Server;
+  dispose(): Promise<void>;
+}
+
+export function createAppServer(options: ServerOptions): AppServer {
+  let dispose: () => Promise<void> = async () => {};
+  const server = createServerWithTools((srv) => {
+    const tools: ToolDefinition[] = [];
+    if (options.includeInfoTool !== false) {
+      tools.push(createInfoTool(srv, options.serverVersion));
+    }
+    if (options.includeDataTools !== false) {
+      const roots = resolveStorageRoots();
+      const engine = new LogcoreEngine();
+      const manager = new DocumentManager(engine, roots.tempDir, roots.cacheDir);
+      dispose = () => manager.dispose();
+      tools.push(createListTool(manager), createSearchTool(manager), createRowsTool(manager));
+    }
+    return tools;
+  }, options);
+  return { server, dispose };
+}
+
+/** 创建服务端（测试用；不暴露收口句柄）。 */
 export function createServer(options: ServerOptions): Server {
-  return createServerWithTools(
-    (server) =>
-      options.includeInfoTool === false
-        ? []
-        : [createInfoTool(server, options.serverVersion)],
-    { serverVersion: options.serverVersion },
-  );
+  return createAppServer(options).server;
 }

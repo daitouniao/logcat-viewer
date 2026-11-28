@@ -8,19 +8,25 @@
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 
 import { CONTRACT_VERSION } from './contract.js';
-import { createServer } from './server.js';
+import { createAppServer } from './server.js';
 import { installShutdownHandlers } from './shutdown.js';
 import { readServerVersion } from './version.js';
 
-const server = createServer({ serverVersion: readServerVersion() });
+const app = createAppServer({ serverVersion: readServerVersion() });
+const server = app.server;
 const transport = new StdioServerTransport();
 
 // 启动诊断走标准错误：标准输出只留给协议消息。
 console.error(`[logcat-mcp] starting, contract version ${CONTRACT_VERSION}`);
 
-// 客户端断开（标准输入 EOF）时结束进程。传输层关闭自身并触发 onclose。
+// 客户端断开（标准输入 EOF）时先释放会话文档与句柄，再结束进程。
 transport.onclose = () => {
-  process.exit(0);
+  void app
+    .dispose()
+    .catch(() => undefined)
+    .finally(() => {
+      process.exit(0);
+    });
 };
 
 // 终止信号：先收尾再退出，且此后不再向标准输出写入任何内容。

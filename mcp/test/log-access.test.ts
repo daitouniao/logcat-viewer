@@ -1,0 +1,639 @@
+/**
+ * 日志数据工具（list / search / rows）的契约测试与端到端。
+ *
+ * 契约部分（`list tool` / `search count tool` / `rows tool` /
+ * `engine unavailable degradation` / `doc session lifecycle`）不依赖引擎：
+ * 入参校验与拒绝路径必须先于任何引擎触碰，错误码即契约（spec「错误语义」）。
+ * 端到端部分（`log access e2e` / `open progress cancel` / `open cancel e2e`）
+ * 需要真实 logcore.dll：找不到 dll 时跳过并计数——CI 的 mcp 作业先构建引擎
+ * 并注入 LOGCAT_LOGCORE_DLL，本地开发树命中回退查找时自动启用。
+ *
+ * 过滤 JSON 语义以 `crates/core/src/filter.rs` 为准：`case: true` 为大小写
+ * 敏感（原样比较），缺省 `false` 折叠不敏感；`exclude: true` 为列级取反。
+ */
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, appendFileSync, statSync, rmSync, writeFileSync, closeSync, openSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, describe, it } from 'node:test';
+
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
+
+import { request, startServer, type ServerProcess } from './helpers/server-process.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+/** 供测试解析 dll 的查找链：环境变量 → 自工程根向上的开发树回退。 */
+function resolveDllForTests(): string | null {
+  const fromEnv = process.env.LOGCAT_LOGCORE_DLL;
+  if (fromEnv !== undefined && fromEnv !== '') {
+    return existsSync(fromEnv) ? fromEnv : null;
+  }
+  let dir = path.resolve(here, '..', '..');
+  for (let depth = 0; depth < 8; depth += 1) {
+    for (const profile of ['release', 'debug']) {
+      const candidate = path.join(dir, 'logcore', 'target', profile, 'logcore.dll');
+      if (existsSync(candidate)) return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
+}
+
+const DLL_PATH = resolveDllForTests();
+const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e requires the library' } : {};
+
+// ── 夹具 ──
+
+const FIXTURE_ROW_COUNT = 40;
+/** 命中 "ANR" 的行号（1 基）：断言与夹具同步。 */
+const ANR_LINES = [5, 12, 19, 26, 33, 37];
+const FIXTURE_LONG_LINE = 21;
+const FIXTURE_CHINESE_LINE = 8;
+
+function logLine(n: number): string {
+  const seq = n;
+  const stamp = `10-08 00:00:${String(Math.floor(seq / 10)).padStart(2, '0')}.${String((seq % 10) * 111).padStart(3, '0')}`;
+  const pid = 1000 + (seq % 7);
+  const tid = 2000 + (seq % 5);
+  const level = ['D', 'I', 'W', 'E', 'A'][seq % 5];
+  const tag = ['ActivityManager', 'SurfaceFlinger', 'DownloadManager', 'BatteryService', 'VerboseTag'][seq % 5];
+  if (seq === FIXTURE_LONG_LINE) {
+    return `${stamp} ${pid} ${tid} I VerboseTag: ${'x'.repeat(3000)}`;
+  }
+  if (seq === FIXTURE_CHINESE_LINE) {
+    return `${stamp} ${pid} ${tid} D SurfaceFlinger: 加载完成，用时 9994ms`;
+  }
+  const message = ANR_LINES.includes(n)
+    ? `ANR in com.example.app${n} (event dispatch timed out)`
+    : `routine event ${n} processed`;
+  return `${stamp} ${pid} ${tid} ${level} ${tag}: ${message}`;
+}
+
+let fixtureDir: string;
+let fixturePath: string;
+let bigPath: string;
+
+const bigLineCount = 5_000_000;
+
+before(() => {
+  fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-test-'));
+  fixturePath = path.join(fixtureDir, 'fixture.log');
+  const lines: string[] = [];
+  for (let n = 1; n <= FIXTURE_ROW_COUNT; n += 1) {
+    lines.push(logLine(n));
+  }
+  appendFileSync(fixturePath, `${lines.join('\n')}\n`, 'utf8');
+
+  // 大样本（打开取消/进度用）：约 1.2M 行，装载耗时以秒计，给取消留窗口。
+  bigPath = path.join(fixtureDir, 'big.log');
+  const handle = openSync(bigPath, 'w');
+  const chunk: string[] = [];
+  for (let n = 1; n <= bigLineCount; n += 1) {
+    chunk.push(
+      `10-08 ${String(Math.floor(n / 60000) % 24).padStart(2, '0')}:${String(Math.floor(n / 1000) % 60).padStart(2, '0')}.${String(n % 1000).padStart(3, '0')} ${1000 + (n % 7)} ${2000 + (n % 5)} D ChunkTag: fill line ${n} padding padding padding`,
+    );
+    if (chunk.length >= 50_000) {
+      appendFileSync(handle, `${chunk.join('\n')}\n`, 'utf8');
+      chunk.length = 0;
+    }
+  }
+  if (chunk.length > 0) appendFileSync(handle, `${chunk.join('\n')}\n`, 'utf8');
+  closeSync(handle);
+});
+
+after(() => {
+  rmSync(fixtureDir, { recursive: true, force: true });
+});
+
+// ── 会话辅助 ──
+
+async function initialize(server: ServerProcess, id: number): Promise<void> {
+  server.send(
+    request(id, 'initialize', {
+      protocolVersion: LATEST_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: 'log-access-test-client', version: '0.0.0' },
+    }),
+  );
+  await server.waitForResponse(id);
+  server.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+}
+
+interface ToolResult {
+  isError?: boolean;
+  content?: Array<{ type: string; text: string }>;
+  structuredContent: Record<string, unknown>;
+}
+
+/** 调用工具并返回结果信封（断言 content 与 structuredContent 同源）。 */
+async function callTool(
+  server: ServerProcess,
+  id: number,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  server.send(request(id, 'tools/call', { name, arguments: args }));
+  const response = await server.waitForResponse(id);
+  const result = (response.result ?? {}) as ToolResult;
+  const text = result.content?.[0]?.text ?? '';
+  if (text !== '') {
+    assert.deepEqual(JSON.parse(text), result.structuredContent, '两个载体的内容必须同源');
+  }
+  return result;
+}
+
+/** 断言错误信封：错误标记置位且错误码匹配。 */
+function assertFailure(result: ToolResult, code: string): void {
+  assert.equal(result.isError, true, '失败必须以错误信封返回');
+  const error = (result.structuredContent as { error?: { code?: string; message?: string } }).error;
+  assert.equal(error?.code, code);
+  assert.ok((error?.message ?? '').length > 0);
+}
+
+function assertSuccess(result: ToolResult): Record<string, unknown> {
+  assert.notEqual(result.isError, true, `期望成功，实际：${JSON.stringify(result.structuredContent)}`);
+  return result.structuredContent;
+}
+
+/** 等待携带指定进度令牌的进度通知。 */
+async function waitForProgress(server: ServerProcess, token: string, timeoutMs = 30000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const found = server.stdoutLines.some((line) => {
+      try {
+        const parsed = JSON.parse(line) as { method?: string; params?: { progressToken?: unknown } };
+        return parsed.method === 'notifications/progress' && parsed.params?.progressToken === token;
+      } catch {
+        return false;
+      }
+    });
+    if (found) return;
+    if (Date.now() > deadline) {
+      throw new Error('Timed out waiting for progress notification');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+// ── list tool（契约 + 降级前置） ──
+
+describe('list tool', () => {
+  it('缺少路径返回 TOOL_PATH_REQUIRED，不触碰引擎', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'list', { path: '' });
+      assertFailure(result, 'TOOL_PATH_REQUIRED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('指向不存在的文件返回 TOOL_FILE_NOT_FOUND', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const missing = path.join(fixtureDir, 'missing.log');
+      const result = await callTool(server, 2, 'list', { path: missing });
+      assertFailure(result, 'TOOL_FILE_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('指向目录返回 TOOL_FORMAT_UNSUPPORTED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'list', { path: fixtureDir });
+      assertFailure(result, 'TOOL_FORMAT_UNSUPPORTED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('无驻留文档时返回空数组', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = assertSuccess(await callTool(server, 2, 'list', {}));
+      assert.deepEqual(result.docs, []);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── search count tool（契约） ──
+
+describe('search count tool', () => {
+  it('空条件返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', { mode: 'count', query: {} });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('条件列 values 全空同样返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'count',
+        query: { msg: { values: [] } },
+      });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'count',
+        doc: 'doc-999',
+        query: { msg: { values: ['ANR'] } },
+      });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── rows tool（契约） ──
+
+describe('rows tool', () => {
+  it('start 为 0 返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { start: 0, count: 10 });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('页大小超上限返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { count: 2001 });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { doc: 'doc-999', count: 10 });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── engine unavailable degradation（降级） ──
+
+describe('engine unavailable degradation', () => {
+  it('引擎不可用时打开失败，会话存活、info 正常、无文档驻留', async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: path.join(fixtureDir, 'no-such-dll.dll') });
+    try {
+      await initialize(server, 1);
+      const open = await callTool(server, 2, 'list', { path: fixturePath });
+      assertFailure(open, 'TOOL_ENGINE_UNAVAILABLE');
+
+      const info = assertSuccess(await callTool(server, 3, 'info', {}));
+      assert.ok(Object.keys(info).length > 0);
+
+      const resident = assertSuccess(await callTool(server, 4, 'list', {}));
+      assert.deepEqual(resident.docs, []);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── doc session lifecycle（文档复用与失效） ──
+
+describe('doc session lifecycle', () => {
+  it('重复打开同一文件复用文档（docId 不变）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const first = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const second = assertSuccess(await callTool(server, 3, 'list', { path: fixturePath }));
+      const a = (first.docs as Array<Record<string, unknown>>)[0];
+      const b = (second.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(a?.docId, b?.docId);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('打开新路径失败保留驻留文档', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const docId = ((opened.docs as Array<Record<string, unknown>>)[0] as { docId: string }).docId;
+
+      const missing = path.join(fixtureDir, 'missing.log');
+      const failed = await callTool(server, 3, 'list', { path: missing });
+      assertFailure(failed, 'TOOL_FILE_NOT_FOUND');
+
+      const resident = assertSuccess(await callTool(server, 4, 'list', {}));
+      const doc = (resident.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.docId, docId, '失败后原驻留文档必须保留');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('源文件变化后查询触发重建：行数更新且文档标识保留', dllGate, async () => {
+    // 重建用例在副本上进行，不污染其他用例共享的夹具。
+    const copyPath = path.join(fixtureDir, 'freshness-copy.log');
+    const lines: string[] = [];
+    for (let n = 1; n <= FIXTURE_ROW_COUNT; n += 1) lines.push(logLine(n));
+    writeFileSync(copyPath, `${lines.join('\n')}\n`, 'utf8');
+
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const first = assertSuccess(await callTool(server, 2, 'list', { path: copyPath }));
+      const docId = ((first.docs as Array<Record<string, unknown>>)[0] as { docId: string }).docId;
+
+      appendFileSync(copyPath, '10-08 00:01:00.000 1000 1001 I ActivityManager: appended tail line\n', 'utf8');
+
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: -1 }));
+      assert.equal(page.returned, 1);
+      const row = (page.rows as Array<Record<string, unknown>>)[0];
+      assert.equal(row?.line, FIXTURE_ROW_COUNT + 1);
+      assert.match(String(row?.text), /appended tail line/);
+
+      const refreshed = assertSuccess(await callTool(server, 4, 'list', {}));
+      const doc = (refreshed.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.docId, docId, '重建必须保留文档标识');
+      assert.equal(doc?.rowCount, FIXTURE_ROW_COUNT + 1);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('会话退出先关文档再走既有退出路径（stdin 关闭后以 0 退出）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      server.closeStdin();
+      const outcome = await server.waitForExit(10000);
+      assert.equal(outcome.code, 0);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── log access e2e（真实引擎全链） ──
+
+describe('log access e2e', () => {
+  it('打开夹具并返回元信息（行数与编码）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const doc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.rowCount, FIXTURE_ROW_COUNT);
+      assert.equal(doc?.encoding, 'Utf8');
+      assert.match(String(doc?.docId), /^doc-\d+$/);
+      const identity = doc?.identity as { size: number; mtimeMs: number };
+      assert.ok(identity.size > 0);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('子串计数：大小写不敏感（缺省）、敏感与排除三口径', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const insensitive = assertSuccess(
+        await callTool(server, 3, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['anr'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(insensitive.count, ANR_LINES.length, '缺省 case=false 折叠大小写');
+      assert.equal(insensitive.scannedRows, FIXTURE_ROW_COUNT);
+
+      const sensitive = assertSuccess(
+        await callTool(server, 4, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['anr'], mode: 'substring', case: true } },
+        }),
+      );
+      assert.equal(sensitive.count, 0, 'case=true 严格区分大小写');
+
+      const excluded = assertSuccess(
+        await callTool(server, 5, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['ANR'], mode: 'substring', exclude: true } },
+        }),
+      );
+      assert.equal(excluded.count, FIXTURE_ROW_COUNT - ANR_LINES.length, 'exclude 为列级取反');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('分页读行：缺省页 / 正向偏移 / 负起始尾读', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const full = assertSuccess(await callTool(server, 3, 'rows', {}));
+      assert.equal(full.returned, FIXTURE_ROW_COUNT);
+      assert.equal(full.start, 1);
+      assert.equal(full.hitCount, null);
+      const rows = full.rows as Array<Record<string, unknown>>;
+      assert.equal(rows.length, FIXTURE_ROW_COUNT);
+      const first = rows[0];
+      assert.equal(first?.line, 1);
+      assert.ok(typeof first?.pid === 'number');
+      assert.ok(typeof first?.tid === 'number');
+      assert.ok(typeof first?.level === 'number');
+      assert.match(String(first?.text), /routine event|ANR in|加载完成/);
+
+      const tail = assertSuccess(await callTool(server, 4, 'rows', { start: 31, count: 20 }));
+      assert.equal(tail.returned, 10);
+      assert.equal(tail.start, 31);
+      const tailRows = tail.rows as Array<Record<string, unknown>>;
+      assert.equal((tailRows[0] as { line: number }).line, 31);
+      assert.equal((tailRows[9] as { line: number }).line, 40);
+
+      const last = assertSuccess(await callTool(server, 5, 'rows', { start: -10 }));
+      assert.equal(last.returned, 10);
+      assert.equal(last.start, FIXTURE_ROW_COUNT - 10 + 1);
+      const lastRows = last.rows as Array<Record<string, unknown>>;
+      assert.equal((lastRows[0] as { line: number }).line, 31);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('命中集分页按行号锚点翻完，总行数与计数一致；查询前后文件不变', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const before = statSync(fixturePath);
+      const count = assertSuccess(
+        await callTool(server, 3, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['ANR'], mode: 'substring' } },
+        }),
+      );
+
+      // 按行号锚点翻页直至取完命中行。
+      const collected: number[] = [];
+      let anchor = 1;
+      let callId = 4;
+      for (;;) {
+        const page = assertSuccess(
+          await callTool(server, callId, 'rows', {
+            start: anchor,
+            count: 2,
+            filter: { msg: { values: ['ANR'], mode: 'substring' } },
+          }),
+        );
+        callId += 1;
+        assert.equal(page.hitCount, count.count, 'hitCount 与 search 计数一致');
+        const rows = page.rows as Array<Record<string, unknown>>;
+        for (const row of rows) {
+          collected.push(row.line as number);
+          assert.match(String(row.text), /ANR in/);
+        }
+        assert.ok(rows.length <= 2);
+        if (collected.length === count.count) {
+          assert.equal(page.returned, rows.length, '最后一页恰好取完');
+          break;
+        }
+        assert.ok(rows.length > 0, '翻页必须推进');
+        anchor = (rows[rows.length - 1]!.line as number) + 1;
+      }
+      assert.deepEqual(collected, ANR_LINES);
+
+      const after = statSync(fixturePath);
+      assert.equal(after.size, before.size, '查询只读：文件尺寸不变');
+      assert.equal(after.mtimeMs, before.mtimeMs, '查询只读：文件修改时间不变');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('超长行文本截断并携带显式标记', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_LONG_LINE, count: 1 }));
+      const row = (page.rows as Array<Record<string, unknown>>)[0];
+      assert.equal(row?.truncated, true);
+      assert.ok((row?.originalLength as number) > 3000);
+      assert.equal(String(row?.text).length, 2000);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('UTF-8 中文行原样返回（编码直通）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_CHINESE_LINE, count: 1 }));
+      const row = (page.rows as Array<Record<string, unknown>>)[0];
+      assert.match(String(row?.text), /加载完成，用时 9994ms/);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── open progress cancel（打开过程可干预） ──
+
+describe('open progress cancel', () => {
+  it('携带进度令牌时收到节流后的进度通知', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      server.send(
+        request(2, 'tools/call', {
+          name: 'list',
+          arguments: { path: bigPath },
+          _meta: { progressToken: 'tok-progress' },
+        }),
+      );
+      await waitForProgress(server, 'tok-progress');
+      await server.waitForResponse(2, 120000);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── open cancel e2e（打开中途取消） ──
+
+describe('open cancel e2e', () => {
+  it('大样本打开中途取消：TOOL_CANCELLED、无驻留、会话存活、同路径重开正常', { ...dllGate, timeout: 180000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      server.send(
+        request(2, 'tools/call', {
+          name: 'list',
+          arguments: { path: bigPath },
+          _meta: { progressToken: 'tok-cancel' },
+        }),
+      );
+      // 装载确已开动（收到进度）再取消，避免装载已完成导致竞态。
+      await waitForProgress(server, 'tok-cancel');
+      server.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
+
+      // 协议规定（SDK 依此实现）：取消的请求不发送响应——成功与错误载体
+      // 一律省略。因此这里的可观察契约是「无响应 + 会话不受影响」。
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+      const responded = server.stdoutLines.some((line) => line.includes('"id":2'));
+      assert.equal(responded, false, '取消后不应有 id 2 的响应');
+
+      const resident = assertSuccess(await callTool(server, 3, 'list', {}));
+      assert.deepEqual(resident.docs, [], '取消后不得驻留任何文档');
+
+      const reopen = assertSuccess(await callTool(server, 4, 'list', { path: bigPath }));
+      const doc = (reopen.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.rowCount, bigLineCount, '取消后同路径重开必须正常');
+    } finally {
+      server.kill();
+    }
+  });
+});

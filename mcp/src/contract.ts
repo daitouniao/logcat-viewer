@@ -21,6 +21,22 @@ export const ToolErrorCode = {
   NotFound: 'TOOL_NOT_FOUND',
   /** 工具处理失败：入参非法、处理抛错，或产出不符其声明的结果模式。 */
   Failed: 'TOOL_FAILED',
+  /** 打开请求未携带路径。 */
+  PathRequired: 'TOOL_PATH_REQUIRED',
+  /** 路径指向的文件不存在。 */
+  FileNotFound: 'TOOL_FILE_NOT_FOUND',
+  /** 文件存在但无法读取。 */
+  FileUnreadable: 'TOOL_FILE_UNREADABLE',
+  /** 输入不是文本日志（二进制或本服务端不支持的格式）。 */
+  FormatUnsupported: 'TOOL_FORMAT_UNSUPPORTED',
+  /** 日志引擎缺失或加载失败。 */
+  EngineUnavailable: 'TOOL_ENGINE_UNAVAILABLE',
+  /** 引擎报告句柄不可恢复错误（poisoned），文档需重新打开。 */
+  EngineHandleInvalid: 'TOOL_ENGINE_HANDLE_INVALID',
+  /** 打开请求被客户端取消。 */
+  Cancelled: 'TOOL_CANCELLED',
+  /** 引用的文档标识不存在（或会话内无驻留文档）。 */
+  DocNotFound: 'TOOL_DOC_NOT_FOUND',
 } as const;
 
 export type ToolErrorCodeValue = (typeof ToolErrorCode)[keyof typeof ToolErrorCode];
