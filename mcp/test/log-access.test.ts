@@ -129,15 +129,19 @@ interface ToolResult {
   structuredContent: Record<string, unknown>;
 }
 
-/** 调用工具并返回结果信封（断言 content 与 structuredContent 同源）。 */
+/** 调用工具并返回结果信封（断言 content 与 structuredContent 同源）。
+ *  timeoutMs：等待响应的上限，默认 5s；涉及大样本装载的调用必须显式放宽
+ *  （CI runner 装载 500 万行实测 ~18s，默认值必超时——本地快机器压得进 5s，
+ *  会呈现「本地绿、CI 红」）。 */
 async function callTool(
   server: ServerProcess,
   id: number,
   name: string,
   args: Record<string, unknown>,
+  timeoutMs = 5000,
 ): Promise<ToolResult> {
   server.send(request(id, 'tools/call', { name, arguments: args }));
-  const response = await server.waitForResponse(id);
+  const response = await server.waitForResponse(id, timeoutMs);
   const result = (response.result ?? {}) as ToolResult;
   const text = result.content?.[0]?.text ?? '';
   if (text !== '') {
@@ -629,7 +633,9 @@ describe('open cancel e2e', () => {
       const resident = assertSuccess(await callTool(server, 3, 'list', {}));
       assert.deepEqual(resident.docs, [], '取消后不得驻留任何文档');
 
-      const reopen = assertSuccess(await callTool(server, 4, 'list', { path: bigPath }));
+      // 重开 = 取消后从头再装载大样本，耗时以十秒计（CI runner 实测 ~18s），
+      // 必须显式放宽，与上方「open progress cancel」的 120s 口径一致。
+      const reopen = assertSuccess(await callTool(server, 4, 'list', { path: bigPath }, 120000));
       const doc = (reopen.docs as Array<Record<string, unknown>>)[0];
       assert.equal(doc?.rowCount, bigLineCount, '取消后同路径重开必须正常');
     } finally {
