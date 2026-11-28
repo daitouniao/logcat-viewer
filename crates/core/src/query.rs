@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{CoreError, CoreResult};
 use crate::filter::{self, FilterExpr};
+use crate::marks::Marks;
 use crate::page::{self, encode_page, MAX_PAGE_ROWS};
 use crate::result::ResultSet;
 use crate::sidecar::Payload;
@@ -17,18 +18,20 @@ pub struct QueryHandle {
     payload: Arc<Payload>,
     file: Arc<File>,
     display: String,
+    marks: Arc<Marks>,
     result: ResultSet,
 }
 
 /// 开启查询：状态门禁先于过滤条件校验；扫描在调用线程同步完成。
 pub fn open(source: &SourceHandle, filter_json: &str) -> CoreResult<QueryHandle> {
-    let (payload, file, display) = source.query_snapshot()?;
+    let (payload, file, display, marks) = source.query_snapshot()?;
     let compiled = FilterExpr::from_json(filter_json)?.compile()?;
-    let result = filter::scan(&payload, &file, &display, &compiled)?;
+    let result = filter::scan(&payload, &file, &display, &compiled, Some(&marks))?;
     Ok(QueryHandle {
         payload,
         file,
         display,
+        marks,
         result,
     })
 }
@@ -74,6 +77,7 @@ impl QueryHandle {
             &self.payload,
             &self.file,
             &self.display,
+            &self.marks,
             ord,
             count as usize,
         )
@@ -105,6 +109,7 @@ impl QueryHandle {
             &self.payload,
             &self.file,
             &self.display,
+            &self.marks,
             start,
             (count as usize).min(before),
         )
@@ -168,12 +173,13 @@ mod tests {
     }
 
     fn handle_with_result(f: &Fixture, doc_rows: Vec<u32>) -> QueryHandle {
-        let (payload, file, display) = f.source.query_snapshot().unwrap();
+        let (payload, file, display, marks) = f.source.query_snapshot().unwrap();
         let doc_count = payload.row_count() as u32;
         QueryHandle {
             payload,
             file,
             display,
+            marks,
             result: ResultSet::from_rows(doc_rows, doc_count),
         }
     }
@@ -632,5 +638,43 @@ mod tests {
         assert_eq!(one.row_count(), 2);
         assert_eq!(two.row_count(), 1);
         assert_eq!(one.row_count(), 2, "两个查询互不影响");
+    }
+
+    fn flags_of(buf: &[u8], record: usize) -> u8 {
+        buf[crate::page::HEADER_BYTES + record * crate::page::ROW_RECORD_BYTES + 5]
+    }
+
+    #[test]
+    fn query_page_marks_live() {
+        let f = Fixture::new("q-marks-live", &ten_lines());
+        let query = open(&f.source, "{}").unwrap();
+        let before = query.page(0, 2).unwrap();
+        assert_eq!(flags_of(&before, 1) & 0b10, 0, "未标记行按未标记返回");
+        f.source.mark(1).unwrap();
+        let after = query.page(0, 2).unwrap();
+        assert_eq!(page_rows_of(&after), vec![0, 1], "标记不改变结果成员");
+        assert_eq!(flags_of(&after, 1) & 0b10, 0b10, "标记后下一页立刻反映");
+    }
+
+    #[test]
+    fn query_page_marks_frozen_after_source_close() {
+        let f = Fixture::new("q-marks-frozen", &ten_lines());
+        let query = open(&f.source, "{}").unwrap();
+        f.source.mark(1).unwrap();
+        f.source.close().unwrap();
+        let buf = query.page(0, 2).unwrap();
+        assert_eq!(flags_of(&buf, 1) & 0b10, 0b10, "关闭后冻结为最后状态");
+    }
+
+    #[test]
+    fn query_page_content_isomorphic() {
+        let f = Fixture::new("q-page-iso", &ten_lines());
+        f.source.mark(1).unwrap();
+        let query = open(&f.source, "{}").unwrap();
+        assert_eq!(
+            query.page(0, 3).unwrap(),
+            f.source.page(0, 3).unwrap(),
+            "恒等查询页与未过滤分页逐字节一致"
+        );
     }
 }

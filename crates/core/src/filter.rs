@@ -16,6 +16,7 @@ use crate::error::{
     SUBSTR_INVALID,
 };
 use crate::identity::read_exact_at;
+use crate::marks::Marks;
 use crate::result::ResultSet;
 use crate::sidecar::Payload;
 
@@ -43,6 +44,8 @@ pub struct FilterExpr {
     pub tags: Option<TagFilter>,
     #[serde(default)]
     pub msg: Option<MsgFilter>,
+    #[serde(default)]
+    pub marked_only: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -104,6 +107,7 @@ pub struct CompiledFilter {
     tids: Option<(HashSet<i32>, bool)>,
     tags: Option<CompiledTag>,
     msg: Option<CompiledMsg>,
+    marked_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +218,7 @@ impl FilterExpr {
             && self.tids.as_ref().map_or(true, |tids| tids.values.is_empty())
             && self.tags.as_ref().map_or(true, |tags| tags.values.is_empty())
             && self.msg.as_ref().map_or(true, |msg| msg.values.is_empty())
+            && self.marked_only != Some(true)
     }
 
     pub fn compile(&self) -> CoreResult<CompiledFilter> {
@@ -290,6 +295,7 @@ impl FilterExpr {
             tids,
             tags,
             msg,
+            marked_only: self.marked_only == Some(true),
         })
     }
 }
@@ -302,6 +308,7 @@ impl CompiledFilter {
             && self.tids.is_none()
             && self.tags.is_none()
             && self.msg.is_none()
+            && !self.marked_only
     }
 }
 
@@ -571,6 +578,7 @@ pub fn scan(
     file: &File,
     display: &str,
     filter: &CompiledFilter,
+    marks: Option<&Marks>,
 ) -> CoreResult<ResultSet> {
     let mut stats = ReadStats::default();
     scan_inner(
@@ -578,6 +586,7 @@ pub fn scan(
         file,
         display,
         filter,
+        marks,
         DEFAULT_CHUNK_BYTES,
         &mut stats,
     )
@@ -588,6 +597,7 @@ fn scan_inner(
     file: &File,
     display: &str,
     filter: &CompiledFilter,
+    marks: Option<&Marks>,
     chunk: usize,
     stats: &mut ReadStats,
 ) -> CoreResult<ResultSet> {
@@ -598,6 +608,12 @@ fn scan_inner(
         return Ok(ResultSet::identity(doc_count));
     }
 
+    // `markedOnly` 成员在扫描开始时一次性冻结，扫描期间标记变化不影响本次结果。
+    let marked_snapshot: Option<HashSet<u32>> = if filter.marked_only {
+        Some(marks.map(Marks::snapshot_all).unwrap_or_default())
+    } else {
+        None
+    };
     let tag_hits = filter
         .tags
         .as_ref()
@@ -610,6 +626,11 @@ fn scan_inner(
         if let Some(levels) = &filter.levels {
             let level = payload.lvls.get(row).copied().unwrap_or(0) as usize;
             if !levels.get(level).copied().unwrap_or(false) {
+                continue;
+            }
+        }
+        if let Some(marked) = &marked_snapshot {
+            if !marked.contains(&(row as u32)) {
                 continue;
             }
         }
@@ -743,7 +764,7 @@ fn scan_with_chunk(
     chunk: usize,
 ) -> CoreResult<ResultSet> {
     let mut stats = ReadStats::default();
-    scan_inner(payload, file, display, filter, chunk, &mut stats)
+    scan_inner(payload, file, display, filter, None, chunk, &mut stats)
 }
 
 #[cfg(test)]
@@ -755,7 +776,7 @@ fn scan_with_chunk_stats(
     chunk: usize,
 ) -> (CoreResult<ResultSet>, ReadStats) {
     let mut stats = ReadStats::default();
-    let result = scan_inner(payload, file, display, filter, chunk, &mut stats);
+    let result = scan_inner(payload, file, display, filter, None, chunk, &mut stats);
     (result, stats)
 }
 
@@ -828,6 +849,16 @@ mod tests {
 
     fn compile(json: &str) -> CompiledFilter {
         FilterExpr::from_json(json).unwrap().compile().unwrap()
+    }
+
+    /// 与标记无关的单测统一走「无标记」薄封装；标记类用例显式调用 `super::scan`。
+    fn scan(
+        payload: &Payload,
+        file: &std::fs::File,
+        display: &str,
+        filter: &CompiledFilter,
+    ) -> CoreResult<ResultSet> {
+        super::scan(payload, file, display, filter, None)
     }
 
     fn assert_invalid(json: &str, field: &str) {
@@ -936,7 +967,7 @@ mod tests {
         count: usize,
     ) -> Vec<PageRow> {
         match forward_ord(set, start) {
-            Some(ord) => page_rows_for(set, payload, ord, count),
+            Some(ord) => page_rows_for(set, payload, None, ord, count),
             None => Vec::new(),
         }
     }
@@ -948,7 +979,7 @@ mod tests {
         ord: usize,
         count: usize,
     ) -> Vec<u8> {
-        let rows = page_rows_for(set, payload, ord, count);
+        let rows = page_rows_for(set, payload, None, ord, count);
         let mut entries = Vec::new();
         for row in rows {
             let index = row.doc_row as usize;
@@ -1354,6 +1385,93 @@ mod tests {
         let payload = cols(&[3; 2], &[100, 200], &[1; 2], &[0; 2], &[-1; 2], &[]);
         let set = scan_cols(&payload, &compile(r#"{"pids":{"values":[999]}}"#));
         assert!(rows(&set).is_empty());
+    }
+
+    #[test]
+    fn marked_only_absent_and_false_equivalent() {
+        let payload = cols(&[3; 3], &[1; 3], &[1; 3], &[0; 3], &[-1; 3], &[]);
+        let tf = TestFile::new("marked-absent", b"");
+        let marks = Marks::new();
+        marks.mark(1);
+        let absent = super::scan(&payload, tf.file(), "marked", &compile("{}"), Some(&marks)).unwrap();
+        let disabled = super::scan(
+            &payload,
+            tf.file(),
+            "marked",
+            &compile(r#"{"markedOnly":false}"#),
+            Some(&marks),
+        )
+        .unwrap();
+        assert_eq!(absent, ResultSet::identity(3));
+        assert_eq!(disabled, ResultSet::identity(3), "Some(false) 归一为未启用");
+        assert!(expr(r#"{"markedOnly":false}"#).normalized_is_empty());
+        assert!(!expr(r#"{"markedOnly":true}"#).normalized_is_empty());
+    }
+
+    #[test]
+    fn marked_only_true_filters() {
+        let payload = cols(&[3; 4], &[1; 4], &[1; 4], &[0; 4], &[-1; 4], &[]);
+        let tf = TestFile::new("marked-true", b"");
+        let marks = Marks::new();
+        marks.mark(0);
+        marks.mark(2);
+        let filter = compile(r#"{"markedOnly":true}"#);
+        assert!(!filter.is_identity());
+        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        assert_eq!(rows(&set), vec![0, 2]);
+    }
+
+    #[test]
+    fn marked_only_combines_with_other_conditions() {
+        let payload = cols(&[3; 4], &[100, 200, 100, 200], &[1; 4], &[0; 4], &[-1; 4], &[]);
+        let tf = TestFile::new("marked-and", b"");
+        let marks = Marks::new();
+        marks.mark(0);
+        marks.mark(1);
+        marks.mark(2);
+        let filter = compile(r#"{"markedOnly":true,"pids":{"values":[100]}}"#);
+        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        assert_eq!(rows(&set), vec![0, 2], "标记与结构化条件取交集");
+    }
+
+    #[test]
+    fn marked_only_membership_frozen() {
+        let payload = cols(&[3; 4], &[1; 4], &[1; 4], &[0; 4], &[-1; 4], &[]);
+        let tf = TestFile::new("marked-frozen", b"");
+        let marks = Marks::new();
+        marks.mark(1);
+        let filter = compile(r#"{"markedOnly":true}"#);
+        let first = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        assert_eq!(rows(&first), vec![1]);
+        marks.mark(3);
+        marks.unmark(1);
+        assert_eq!(rows(&first), vec![1], "结果集不随标记变化");
+        let second = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        assert_eq!(rows(&second), vec![3], "重新扫描取新快照");
+    }
+
+    #[test]
+    fn marked_only_empty_set() {
+        let payload = cols(&[3; 3], &[1; 3], &[1; 3], &[0; 3], &[-1; 3], &[]);
+        let tf = TestFile::new("marked-empty", b"");
+        let filter = compile(r#"{"markedOnly":true}"#);
+        let none = super::scan(&payload, tf.file(), "marked", &filter, None).unwrap();
+        assert!(rows(&none).is_empty(), "无标记来源时按空集合");
+        let empty = super::scan(
+            &payload,
+            tf.file(),
+            "marked",
+            &filter,
+            Some(&Marks::new()),
+        )
+        .unwrap();
+        assert!(rows(&empty).is_empty());
+    }
+
+    #[test]
+    fn marked_only_non_bool_rejected() {
+        assert_invalid(r#"{"markedOnly":"yes"}"#, "filter");
+        assert_invalid(r#"{"markedOnly":1}"#, "filter");
     }
 
     #[test]
@@ -1822,7 +1940,7 @@ mod tests {
         let (_tf, _data, payload) = ten_rows("anchor-exact");
         let set = ResultSet::from_rows(vec![2, 5, 9], 10);
         let ord = set.resolve(5).expect("anchor hit") as usize;
-        let page = page_rows_for(&set, &payload, ord, 2);
+        let page = page_rows_for(&set, &payload, None, ord, 2);
         assert_eq!(page.len(), 2);
         assert_eq!(page[0].doc_row, 5);
     }
@@ -1832,7 +1950,7 @@ mod tests {
         let (_tf, _data, payload) = ten_rows("anchor-nearest");
         let set = ResultSet::from_rows(vec![2, 5, 9], 10);
         let ord = set.resolve(7).expect("nearest") as usize;
-        let page = page_rows_for(&set, &payload, ord, 2);
+        let page = page_rows_for(&set, &payload, None, ord, 2);
         assert_eq!(page[0].doc_row, 5);
     }
 
@@ -1841,7 +1959,7 @@ mod tests {
         let (_tf, _data, payload) = ten_rows("anchor-past-end");
         let set = ResultSet::from_rows(vec![2, 5, 9], 10);
         let ord = set.resolve(10).expect("last") as usize;
-        let page = page_rows_for(&set, &payload, ord, 2);
+        let page = page_rows_for(&set, &payload, None, ord, 2);
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].doc_row, 9);
     }
@@ -1851,7 +1969,7 @@ mod tests {
         let (_tf, _data, payload) = ten_rows("anchor-empty");
         let set = ResultSet::from_rows(Vec::new(), 10);
         assert!(set.resolve(3).is_none());
-        assert!(page_rows_for(&set, &payload, 0, 2).is_empty());
+        assert!(page_rows_for(&set, &payload, None, 0, 2).is_empty());
     }
 
     #[test]
@@ -1873,7 +1991,7 @@ mod tests {
     fn filter_result_page_tail_short() {
         let (_tf, _data, payload) = ten_rows("tail-short");
         let set = ResultSet::from_rows(vec![2, 5, 9], 10);
-        let page = page_rows_for(&set, &payload, 1, 16);
+        let page = page_rows_for(&set, &payload, None, 1, 16);
         assert_eq!(
             page.iter().map(|row| row.doc_row).collect::<Vec<_>>(),
             vec![5, 9]
@@ -1884,7 +2002,7 @@ mod tests {
     fn filter_result_page_text_matches_source() {
         let (tf, data, payload) = ten_rows("page-text");
         let set = ResultSet::from_rows(vec![2, 5, 9], 10);
-        let page = page_rows_for(&set, &payload, 0, 3);
+        let page = page_rows_for(&set, &payload, None, 0, 3);
         for row in page {
             let index = row.doc_row as usize;
             let offset = payload.offs[index].max(0) as u64;

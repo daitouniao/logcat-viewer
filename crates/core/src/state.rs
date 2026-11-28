@@ -29,6 +29,13 @@ pub enum Op {
     RowCount,
     Page,
     OpenQuery,
+    Mark,
+    Unmark,
+    ClearMarks,
+    NextMark,
+    PrevMark,
+    MarkCount,
+    MarkBits,
 }
 
 impl Op {
@@ -46,6 +53,13 @@ impl Op {
             Op::RowCount => "row_count",
             Op::Page => "page",
             Op::OpenQuery => "open_query",
+            Op::Mark => "mark",
+            Op::Unmark => "unmark",
+            Op::ClearMarks => "clear_marks",
+            Op::NextMark => "next_mark",
+            Op::PrevMark => "prev_mark",
+            Op::MarkCount => "mark_count",
+            Op::MarkBits => "mark_bits",
         }
     }
 }
@@ -63,6 +77,20 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         (_, Closed) => CLOSED,
         (RowCount, Loaded) | (Page, Loaded) | (OpenQuery, Loaded) => return Ok(()),
         (RowCount, _) | (Page, _) | (OpenQuery, _) => INVALID_STATE,
+        (Mark, Loaded)
+        | (Unmark, Loaded)
+        | (ClearMarks, Loaded)
+        | (NextMark, Loaded)
+        | (PrevMark, Loaded)
+        | (MarkCount, Loaded)
+        | (MarkBits, Loaded) => return Ok(()),
+        (Mark, _)
+        | (Unmark, _)
+        | (ClearMarks, _)
+        | (NextMark, _)
+        | (PrevMark, _)
+        | (MarkCount, _)
+        | (MarkBits, _) => INVALID_STATE,
         (Commit, PlanReady) => return Ok(()),
         (Commit, _) => INVALID_STATE,
         (Feed, Running) => return Ok(()),
@@ -140,9 +168,38 @@ mod tests {
     }
 
     #[test]
+    fn state_matrix_marks() {
+        let ops = [
+            Op::Mark,
+            Op::Unmark,
+            Op::ClearMarks,
+            Op::NextMark,
+            Op::PrevMark,
+            Op::MarkCount,
+            Op::MarkBits,
+        ];
+        for op in ops {
+            for state in STATES {
+                let expected = match state {
+                    State::Loaded => None,
+                    State::Closed => Some(CLOSED),
+                    _ => Some(INVALID_STATE),
+                };
+                assert_eq!(
+                    allowed(state, op),
+                    expected,
+                    "{} × {:?}",
+                    op.name(),
+                    state
+                );
+            }
+        }
+    }
+
+    #[test]
     fn state_matrix_matches_d23() {
         // 逐格表（D23 矩阵的完整副本，防止实现随手放宽）
-        let table: [(Op, [Option<i32>; 8]); 12] = [
+        let table: [(Op, [Option<i32>; 8]); 19] = [
             (
                 Op::Commit,
                 [None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(4)],
@@ -189,6 +246,34 @@ mod tests {
             ),
             (
                 Op::OpenQuery,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::Mark,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::Unmark,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::ClearMarks,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::NextMark,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::PrevMark,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::MarkCount,
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+            ),
+            (
+                Op::MarkBits,
                 [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
             ),
         ];

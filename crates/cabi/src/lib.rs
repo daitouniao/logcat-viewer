@@ -307,6 +307,147 @@ pub extern "C" fn logcore_free_page(ptr: *mut u8, len: usize) {
     });
 }
 
+/// 标记一行：仅 `Loaded` 合法；状态门禁先于行号校验，越界返回 `INVALID_ARG("row")`。
+#[no_mangle]
+pub extern "C" fn logcore_mark(handle: *mut SourceHandle, row: u32) -> i32 {
+    guard(|| match unsafe { handle.as_ref() } {
+        Some(h) => finish(h.mark(row)),
+        None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
+/// 取消一行标记：口径同 `logcore_mark`。
+#[no_mangle]
+pub extern "C" fn logcore_unmark(handle: *mut SourceHandle, row: u32) -> i32 {
+    guard(|| match unsafe { handle.as_ref() } {
+        Some(h) => finish(h.unmark(row)),
+        None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
+/// 清空全部标记：空集同样成功。
+#[no_mangle]
+pub extern "C" fn logcore_clear_marks(handle: *mut SourceHandle) -> i32 {
+    guard(|| match unsafe { handle.as_ref() } {
+        Some(h) => finish(h.clear_marks()),
+        None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
+/// 标记总数：状态门禁先于 out 指针校验。
+#[no_mangle]
+pub extern "C" fn logcore_mark_count(handle: *mut SourceHandle, out_count: *mut u64) -> i32 {
+    guard(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::MarkCount) {
+            return record(e);
+        }
+        if out_count.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        match h.mark_count() {
+            Ok(count) => {
+                unsafe { *out_count = count };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 下一个标记：无结果写 -1；状态门禁先于 out 指针校验。
+#[no_mangle]
+pub extern "C" fn logcore_next_mark(
+    handle: *mut SourceHandle,
+    anchor: i64,
+    out_row: *mut i64,
+) -> i32 {
+    guard(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::NextMark) {
+            return record(e);
+        }
+        if out_row.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        match h.next_mark(anchor) {
+            Ok(row) => {
+                unsafe { *out_row = row.map(i64::from).unwrap_or(-1) };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 上一个标记：无结果写 -1；口径同 `logcore_next_mark`。
+#[no_mangle]
+pub extern "C" fn logcore_prev_mark(
+    handle: *mut SourceHandle,
+    anchor: i64,
+    out_row: *mut i64,
+) -> i32 {
+    guard(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::PrevMark) {
+            return record(e);
+        }
+        if out_row.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        match h.prev_mark(anchor) {
+            Ok(row) => {
+                unsafe { *out_row = row.map(i64::from).unwrap_or(-1) };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 批量标记状态：写入调用方缓冲，一字节一行；失败路径 `written` 一律清 0（D6）。
+#[no_mangle]
+pub extern "C" fn logcore_mark_bits(
+    handle: *mut SourceHandle,
+    start: i64,
+    count: i64,
+    out: *mut u8,
+    cap: usize,
+    written: *mut usize,
+) -> i32 {
+    guard(|| {
+        if !written.is_null() {
+            unsafe { *written = 0 };
+        }
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::MarkBits) {
+            return record(e);
+        }
+        if out.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        if written.is_null() {
+            return record(CoreError::invalid_arg("written"));
+        }
+        let buffer = unsafe { std::slice::from_raw_parts_mut(out, cap) };
+        match h.mark_bits(start, count, buffer) {
+            Ok(len) => {
+                unsafe { *written = len };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
 /// 开启查询：源须 `Loaded`；扫描同步完成后返回查询句柄。
 #[no_mangle]
 pub extern "C" fn logcore_open_query(
@@ -1160,6 +1301,171 @@ mod tests {
         assert_eq!(code, OK);
         assert_eq!(logcore_free_query(query), OK);
         assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    // ── 标记导出 ──
+
+    fn mark_bits_call(
+        handle: *mut SourceHandle,
+        start: i64,
+        count: i64,
+        out: &mut [u8],
+    ) -> (i32, usize) {
+        let mut written = usize::MAX;
+        let code = logcore_mark_bits(
+            handle,
+            start,
+            count,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut written,
+        );
+        (code, written)
+    }
+
+    #[test]
+    fn cabi_mark_roundtrip() {
+        let (dir, file) = paging_fixture("ffi-mark-roundtrip");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-mk", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        assert_eq!(logcore_mark(handle, 1), OK);
+        assert_eq!(logcore_mark(handle, 1), OK, "重复标记幂等");
+        let mut count = 0u64;
+        assert_eq!(logcore_mark_count(handle, &mut count), OK);
+        assert_eq!(count, 1);
+        let mut row = 99i64;
+        assert_eq!(logcore_next_mark(handle, -1, &mut row), OK);
+        assert_eq!(row, 1);
+        assert_eq!(logcore_next_mark(handle, 1, &mut row), OK);
+        assert_eq!(row, -1, "无下一个返回 -1");
+        assert_eq!(logcore_prev_mark(handle, i64::MAX, &mut row), OK);
+        assert_eq!(row, 1);
+        assert_eq!(logcore_prev_mark(handle, 1, &mut row), OK);
+        assert_eq!(row, -1, "无上一个返回 -1");
+        assert_eq!(logcore_unmark(handle, 1), OK);
+        assert_eq!(logcore_mark_count(handle, &mut count), OK);
+        assert_eq!(count, 0);
+        assert_eq!(logcore_clear_marks(handle), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_mark_bits_writes_and_short_tail() {
+        let (dir, file) = paging_fixture("ffi-mark-bits");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-mb", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        assert_eq!(logcore_mark(handle, 1), OK);
+        assert_eq!(logcore_mark(handle, 2), OK);
+        let mut out = [7u8; 3];
+        let (code, written) = mark_bits_call(handle, 0, 3, &mut out);
+        assert_eq!(code, OK);
+        assert_eq!(written, 3);
+        assert_eq!(out, [0, 1, 1]);
+        let (code, written) = mark_bits_call(handle, 2, 10, &mut out[..1]);
+        assert_eq!(code, OK);
+        assert_eq!(written, 1, "尾段短读");
+        assert_eq!(out[0], 1);
+        let (code, written) = mark_bits_call(handle, 0, 0, &mut []);
+        assert_eq!((code, written), (OK, 0), "count == 0 返回 0 行");
+        let (code, written) = mark_bits_call(handle, 3, 5, &mut []);
+        assert_eq!((code, written), (OK, 0), "起点越界返回 0 行");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_mark_bits_errors() {
+        let (dir, file) = paging_fixture("ffi-mark-bits-err");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-mbe", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let mut out = [0u8; 3];
+
+        let mut written = 99usize;
+        let code = logcore_mark_bits(handle, 0, 3, std::ptr::null_mut(), 3, &mut written);
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "out");
+        assert_eq!(written, 0, "失败路径清空 written");
+
+        let code = logcore_mark_bits(handle, 0, 3, out.as_mut_ptr(), 3, std::ptr::null_mut());
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "written");
+
+        let (code, written) = mark_bits_call(handle, 0, 3, &mut out[..2]);
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "cap");
+        assert_eq!(written, 0, "容量不足清空 written");
+
+        let (code, _) = mark_bits_call(handle, -1, 1, &mut [0u8; 1]);
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "start");
+
+        let (code, _) = mark_bits_call(handle, 0, -1, &mut [0u8; 1]);
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "count");
+
+        let over = logcore_core::page::MAX_PAGE_ROWS as i64 + 1;
+        let (code, _) = mark_bits_call(handle, 0, over, &mut [0u8; 1]);
+        assert_eq!(code, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "count");
+
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_mark_state_and_range() {
+        let (dir, file) = paging_fixture("ffi-mark-gate");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-mg", "", &[], 500, "Auto");
+        let (code, handle, _) = plan(&req);
+        assert_eq!(code, OK);
+        handle_ref(handle).hold_loader();
+        assert_eq!(logcore_commit(handle), OK);
+        assert_eq!(logcore_mark(handle, 0), INVALID_STATE);
+        assert_eq!(
+            logcore_mark_count(handle, std::ptr::null_mut()),
+            INVALID_STATE,
+            "状态门禁先于 out 校验"
+        );
+        let mut written = 5usize;
+        assert_eq!(
+            logcore_mark_bits(handle, 0, 1, std::ptr::null_mut(), 0, &mut written),
+            INVALID_STATE
+        );
+        assert_eq!(written, 0);
+        handle_ref(handle).release_loader();
+        assert!(wait_until(|| handle_ref(handle).state() == State::Loaded));
+        let out_of_range = logcore_mark(handle, 3);
+        assert_eq!(out_of_range, logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "row");
+        assert_eq!(logcore_mark(handle, 2), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_mark_closed() {
+        let (dir, file) = paging_fixture("ffi-mark-closed");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-mc", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        assert_eq!(logcore_mark(handle, 0), OK);
+        assert_eq!(logcore_close(handle), OK);
+        let mut count = 0u64;
+        let mut row = 0i64;
+        let mut written = 3usize;
+        assert_eq!(logcore_mark(handle, 1), CLOSED);
+        assert_eq!(logcore_unmark(handle, 0), CLOSED);
+        assert_eq!(logcore_clear_marks(handle), CLOSED);
+        assert_eq!(logcore_mark_count(handle, &mut count), CLOSED);
+        assert_eq!(logcore_next_mark(handle, -1, &mut row), CLOSED);
+        assert_eq!(logcore_prev_mark(handle, -1, &mut row), CLOSED);
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            logcore_mark_bits(handle, 0, 1, buf.as_mut_ptr(), 1, &mut written),
+            CLOSED
+        );
+        assert_eq!(written, 0);
         assert_eq!(logcore_free_handle(handle), OK);
     }
 }

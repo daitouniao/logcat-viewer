@@ -26,6 +26,7 @@ use crate::events::{Event, EventQueue, Progress, Stage};
 use crate::format;
 use crate::identity::Identity;
 use crate::locks;
+use crate::marks::Marks;
 use crate::parse::Indexer;
 use crate::page;
 use crate::probe;
@@ -246,6 +247,8 @@ pub struct SourceHandle {
     shared: Arc<Shared>,
     inner: Arc<Mutex<Inner>>,
     lifecycle: Mutex<()>,
+    /// 会话内标记集合：独立锁，与 `inner` 不嵌套；关闭后由查询继续持有冻结状态。
+    marks: Arc<Marks>,
 }
 
 fn state_from(v: u8) -> State {
@@ -387,6 +390,7 @@ impl SourceHandle {
             shared: Arc::new(Shared::new()),
             inner: Arc::new(Mutex::new(inner)),
             lifecycle: Mutex::new(()),
+            marks: Arc::new(Marks::new()),
         }
     }
 
@@ -698,8 +702,8 @@ impl SourceHandle {
         Ok(payload.row_count() as u64)
     }
 
-    /// 查询开启取装载快照：状态门禁走 `Op::OpenQuery`，返回共享索引与只读源句柄。
-    pub(crate) fn query_snapshot(&self) -> CoreResult<(Arc<Payload>, Arc<File>, String)> {
+    /// 查询开启取装载快照：状态门禁走 `Op::OpenQuery`，返回共享索引、只读源句柄与实时标记集合。
+    pub(crate) fn query_snapshot(&self) -> CoreResult<(Arc<Payload>, Arc<File>, String, Arc<Marks>)> {
         state::check(self.state(), Op::OpenQuery)?;
         let g = self.inner.lock().unwrap();
         let payload = g
@@ -711,7 +715,7 @@ impl SourceHandle {
             .clone()
             .ok_or_else(|| CoreError::new(INVALID_STATE))?;
         let display = g.request.path.clone().unwrap_or_default();
-        Ok((payload, file, display))
+        Ok((payload, file, display, Arc::clone(&self.marks)))
     }
 
     /// 取页（布局 v1 字节）：状态门禁先于参数校验；条数上限 `MAX_PAGE_ROWS`。
@@ -742,7 +746,87 @@ impl SourceHandle {
             (payload, file, g.request.path.clone().unwrap_or_default())
         };
         let result = ResultSet::identity(payload.row_count() as u32);
-        page::read_page_bytes(&result, &payload, &file, &display, start, count)
+        page::read_page_bytes(&result, &payload, &file, &display, &self.marks, start, count)
+    }
+
+    /// 标记一行：状态门禁先于参数校验；越界行不改集合。
+    pub fn mark(&self, row: u32) -> CoreResult<()> {
+        state::check(self.state(), Op::Mark)?;
+        let row_count = self.loaded_row_count()?;
+        if row as usize >= row_count {
+            return Err(CoreError::invalid_arg("row"));
+        }
+        self.marks.mark(row);
+        Ok(())
+    }
+
+    /// 取消一行标记：状态门禁先于参数校验；越界行不改集合。
+    pub fn unmark(&self, row: u32) -> CoreResult<()> {
+        state::check(self.state(), Op::Unmark)?;
+        let row_count = self.loaded_row_count()?;
+        if row as usize >= row_count {
+            return Err(CoreError::invalid_arg("row"));
+        }
+        self.marks.unmark(row);
+        Ok(())
+    }
+
+    pub fn clear_marks(&self) -> CoreResult<()> {
+        state::check(self.state(), Op::ClearMarks)?;
+        self.marks.clear();
+        Ok(())
+    }
+
+    pub fn mark_count(&self) -> CoreResult<u64> {
+        state::check(self.state(), Op::MarkCount)?;
+        Ok(self.marks.count())
+    }
+
+    /// 下一个标记：严格排他、锚点宽松；无结果返回 `None`（cabi 层写 -1）。
+    pub fn next_mark(&self, anchor: i64) -> CoreResult<Option<u32>> {
+        state::check(self.state(), Op::NextMark)?;
+        Ok(self.marks.next(anchor))
+    }
+
+    pub fn prev_mark(&self, anchor: i64) -> CoreResult<Option<u32>> {
+        state::check(self.state(), Op::PrevMark)?;
+        Ok(self.marks.prev(anchor))
+    }
+
+    /// 批量标记状态：一字节一行；`count` 上限同分页，`out` 不足时按 `cap` 归因。
+    pub fn mark_bits(&self, start: i64, count: i64, out: &mut [u8]) -> CoreResult<usize> {
+        state::check(self.state(), Op::MarkBits)?;
+        if start < 0 {
+            return Err(CoreError::invalid_arg("start"));
+        }
+        if count < 0 || count as usize > page::MAX_PAGE_ROWS {
+            return Err(CoreError::invalid_arg("count"));
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        let row_count = self.loaded_row_count()?;
+        let Ok(start) = usize::try_from(start) else {
+            return Ok(0);
+        };
+        if start >= row_count {
+            return Ok(0);
+        }
+        let write = (count as usize).min(row_count - start);
+        if write > out.len() {
+            return Err(CoreError::invalid_arg("cap"));
+        }
+        Ok(self.marks.bits(start as u32, &mut out[..write]))
+    }
+
+    /// 标记路径只短暂取 `inner` 读行数，释放后才进 `marks` 锁（D7 锁顺序）。
+    fn loaded_row_count(&self) -> CoreResult<usize> {
+        let g = self.inner.lock().unwrap();
+        let payload = g
+            .payload
+            .as_ref()
+            .ok_or_else(|| CoreError::new(INVALID_STATE))?;
+        Ok(payload.row_count())
     }
 }
 
