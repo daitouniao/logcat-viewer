@@ -1,6 +1,7 @@
 # 待重启卡 B3：MCP 服务与多格式日志支持（DLT 优先）
 
-- 状态：**待评审**（面向分发；新格式优先级 DLT）；**2026-10-30 完成代码事实复核，新增 §需要维护者决策（D1–D9 待拍板）；2026-10-31 DLT 已另立 change `dlt-log-format` 并行实施（见 D2/D7 修订）；2026-11-01 D1 落点确定 —— `logcat.UiCore` 由拆分卡产出、`logcat.Core` 留白给本卡的引擎切片，丙 关闭；新增前置事实 §现状核对 10（`Loc` 混合体）；2026-11-02 新增分析型工具面草案 `MCP-LOG-ANALYSIS-API.md`（probe/count/window/trace_field/cross_align），与 D5 v1 工具语义的关系待拍板**
+- 状态：**已结项（2026-11-28 归档）**。结项依据：MCP 服务端已由 change `mcp-node-shell` → `mcp-proxy`（代理）→ `mcp-koffi-v0` 实施并归档（实现见 `mcp/`）；工具语义口径由合并稿 `2026-11-28-MCP-FUNCTIONALITY.md` 承接；引擎落点被 Rust 重写取代（`logcore` crates），「core-extraction 抽 C# `logcat.Core`」切片作废；D4 遗留的子串档取值上限已由 change `rust-core-substr-limit` 落进 `specs/logcore/filter`；DLT / ILogFormat 侧由 `DLT-FORMAT-AND-RUST.md` 独立承接。原文保留作历史依据，此后不再维护。
+- 历史状态：**待评审**（面向分发；新格式优先级 DLT）；2026-10-30 完成代码事实复核，新增 §需要维护者决策（D1–D9 待拍板）；2026-10-31 DLT 已另立 change `dlt-log-format` 并行实施（见 D2/D7 修订）；2026-11-01 D1 落点确定 —— `logcat.UiCore` 由拆分卡产出、`logcat.Core` 留白给本卡的引擎切片，丙 关闭；新增前置事实 §现状核对 10（`Loc` 混合体）；2026-11-02 新增分析型工具面草案 `MCP-LOG-ANALYSIS-API.md`（probe/count/window/trace_field/cross_align），与 D5 v1 工具语义的关系待拍板
 - 日期：2026-10-13 起稿；2026-10-21 登记；2026-10-29 从登记簿拆为独立卡片；2026-10-30 事实复核；2026-11-01 与拆分卡对齐
 - 关联提交：无（未编码）
 - 验收结论：不适用（未实施）
