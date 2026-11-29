@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path';
+
 import { z } from 'zod';
 
 import { ToolErrorCode } from '../contract.js';
@@ -74,6 +76,15 @@ export function createListTool(manager: DocumentManager): {
         }
         const current = manager.current();
         return { docs: current === null ? [] : [toDocEntry(current)] };
+      }
+
+      if (!isAbsolute(path)) {
+        // 引擎对相对路径只会报难懂的 InvalidArg；此处显式拒绝并回显原路径，
+        // 与 spec「显式绝对路径打开」及工具描述口径一致，不做 cwd 归一化猜测。
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `"${path}" is not an absolute path; log files must be opened by absolute path`,
+        );
       }
 
       const meta = await manager.open(path, openCtx);

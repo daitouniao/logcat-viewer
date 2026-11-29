@@ -220,6 +220,23 @@ describe('list tool', () => {
     }
   });
 
+  it('相对路径显式拒绝为 TOOL_FAILED（回显原路径，不做 cwd 归一化）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'list', { path: 'logs/app.log' });
+      assertFailure(result, 'TOOL_FAILED');
+      const message = String(
+        (result.structuredContent as { error?: { message?: string } }).error?.message ?? '',
+      );
+      assert.match(message, /logs\/app\.log/, '错误消息须回显调用方传入的相对路径');
+      assert.match(message, /absolute path/i, '错误消息须指明必须使用绝对路径');
+      assert.doesNotMatch(message, /InvalidArg/i, '不得泄漏引擎原始 InvalidArg');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('无驻留文档时返回空数组', async () => {
     const server = startServer();
     try {
@@ -506,6 +523,22 @@ describe('log access e2e', () => {
       assert.match(String(doc?.docId), /^doc-\d+$/);
       const identity = doc?.identity as { size: number; mtimeMs: number };
       assert.ok(identity.size > 0);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('相对路径在真实链路上被显式拒绝（引擎不参与，不泄漏 InvalidArg）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'list', { path: 'relative/probe.log' });
+      assertFailure(result, 'TOOL_FAILED');
+      const message = String(
+        (result.structuredContent as { error?: { message?: string } }).error?.message ?? '',
+      );
+      assert.match(message, /relative\/probe\.log/, '错误消息须回显调用方传入的相对路径');
+      assert.doesNotMatch(message, /InvalidArg/i, '不得泄漏引擎原始 InvalidArg');
     } finally {
       server.kill();
     }
