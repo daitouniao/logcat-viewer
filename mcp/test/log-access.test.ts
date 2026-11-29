@@ -408,6 +408,93 @@ describe('rows tool', () => {
   });
 });
 
+// ── context tool（契约） ──
+
+describe('context tool', () => {
+  it('锚点缺失返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'context', {});
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('锚点非整数（小数）返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'context', { anchor: 2.5 });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('锚点为 0 或负数返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const zero = await callTool(server, 2, 'context', { anchor: 0 });
+      assertFailure(zero, 'TOOL_FAILED');
+      const negative = await callTool(server, 3, 'context', { anchor: -5 });
+      assertFailure(negative, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('前窗或后窗为负数返回 TOOL_FAILED（不静默换算）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const before = await callTool(server, 2, 'context', { anchor: 1, before: -1 });
+      assertFailure(before, 'TOOL_FAILED');
+      const after = await callTool(server, 3, 'context', { anchor: 1, after: -3 });
+      assertFailure(after, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('前窗或后窗超单侧上限返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const before = await callTool(server, 2, 'context', { anchor: 1, before: 2001 });
+      assertFailure(before, 'TOOL_FAILED');
+      const after = await callTool(server, 3, 'context', { anchor: 1, after: 2001 });
+      assertFailure(after, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('无驻留文档时返回 TOOL_DOC_NOT_FOUND（校验先于引擎触碰的文档路径）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'context', { anchor: 1 });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'context', { anchor: 1, doc: 'doc-999' });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
 // ── engine unavailable degradation（降级） ──
 
 describe('engine unavailable degradation', () => {
@@ -748,6 +835,125 @@ describe('log access e2e', () => {
       const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_CHINESE_LINE, count: 1 }));
       const row = (page.rows as Array<Record<string, unknown>>)[0];
       assert.match(String(row?.text), /加载完成，用时 9994ms/);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── context e2e（窗口读取端到端，spec「上下文窗口读取」） ──
+
+describe('context e2e', () => {
+  it('对称窗口含锚点行，行号升序连续，起止为收缩前真值', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 20, before: 3, after: 4 }));
+      assert.equal(result.anchor, 20);
+      assert.equal(result.windowStart, 17);
+      assert.equal(result.windowEnd, 24);
+      assert.equal(result.returned, 8);
+      const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
+      assert.deepEqual(lines, [17, 18, 19, 20, 21, 22, 23, 24]);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('缺省 before/after 各 50：两侧同时收缩到文档边界', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 30 }));
+      assert.equal(result.windowStart, 1, '前界收缩为 1');
+      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT, '后界收缩为总行数');
+      assert.equal(result.returned, FIXTURE_ROW_COUNT);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('窗口在文档头部收缩（前界 = 1，不报错）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 2, before: 5, after: 3 }));
+      assert.equal(result.windowStart, 1);
+      assert.equal(result.windowEnd, 5);
+      const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
+      assert.deepEqual(lines, [1, 2, 3, 4, 5]);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('窗口在文档尾部收缩（后界 = 总行数，不报错）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 38, before: 3, after: 10 }));
+      assert.equal(result.windowStart, 35);
+      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT);
+      const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
+      assert.deepEqual(lines, [35, 36, 37, 38, 39, 40]);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('before=0 / after=0 单侧不取行；两侧均 0 只返回锚点行', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const backwardOnly = assertSuccess(await callTool(server, 3, 'context', { anchor: 10, before: 2, after: 0 }));
+      const backLines = (backwardOnly.rows as Array<Record<string, unknown>>).map((row) => row.line);
+      assert.deepEqual(backLines, [8, 9, 10]);
+      assert.equal(backwardOnly.windowStart, 8);
+      assert.equal(backwardOnly.windowEnd, 10);
+
+      const anchorOnly = assertSuccess(await callTool(server, 4, 'context', { anchor: 10, before: 0, after: 0 }));
+      assert.equal(anchorOnly.returned, 1);
+      assert.equal(anchorOnly.windowStart, 10);
+      assert.equal(anchorOnly.windowEnd, 10);
+      const onlyLine = (anchorOnly.rows as Array<Record<string, unknown>>)[0];
+      assert.equal(onlyLine?.line, 10);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('窗口内超长行截断并带标记，其余行不受影响', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 21, before: 1, after: 1 }));
+      const rows = result.rows as Array<Record<string, unknown>>;
+      assert.equal(rows.length, 3);
+      const longRow = rows[1];
+      assert.equal(longRow?.truncated, true, '超长行带显式截断标记');
+      assert.ok(Number(longRow?.originalLength) > 2000, '行记录含原始长度');
+      assert.ok(String(longRow?.text).length <= 2000, '文本按上限截断');
+      assert.equal(rows[0]?.truncated, undefined, '邻行不受影响');
+      assert.equal(result.windowStart, 20);
+      assert.equal(result.windowEnd, 22, '窗口起止不受截断影响');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('锚点越界（超总行数）在真实链路上返回 TOOL_FAILED', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = await callTool(server, 3, 'context', { anchor: FIXTURE_ROW_COUNT + 1 });
+      assertFailure(result, 'TOOL_FAILED');
     } finally {
       server.kill();
     }
