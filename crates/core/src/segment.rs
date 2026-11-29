@@ -302,32 +302,100 @@ pub fn chunk_ranges(data: &[u8], first: usize, steady: usize) -> Vec<(usize, usi
     out
 }
 
+/// 单行喂入：剥行尾 `\r`；偏移为 0 的行（文档首行）剥 UTF-8 BOM 并把偏移后移 3。
+fn feed_line(store: &mut Store, raw: &[u8], offset: u64) {
+    let mut line = raw;
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    let mut off = offset;
+    if off == 0 && line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        off += 3;
+        line = &line[3..];
+    }
+    store.push_line(line, off);
+}
+
 /// 把 `[start, end)` 内的完整行喂给段装配器；`start == 0` 时剥首行 UTF-8 BOM。
 pub fn feed_range(store: &mut Store, data: &[u8], start: usize, end: usize) {
     let mut pos = start;
-    let mut first = start == 0;
     while pos < end {
         let nl = data[pos..end]
             .iter()
             .position(|b| *b == b'\n')
             .map(|i| pos + i);
         let line_end = nl.unwrap_or(end);
-        let mut raw = &data[pos..line_end];
-        if raw.last() == Some(&b'\r') {
-            raw = &raw[..raw.len() - 1];
-        }
-        let mut line_off = pos;
-        let mut line = raw;
-        if first && line.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            line_off += 3;
-            line = &line[3..];
-        }
-        first = false;
-        store.push_line(line, line_off as u64);
+        feed_line(store, &data[pos..line_end], pos as u64);
         pos = match nl {
             Some(n) => n + 1,
             None => end,
         };
+    }
+}
+
+/// 跨块切行器：调用方按块写入字节，完整行即时喂给 [`Store`]，残行留到下一块。
+/// 块边界可以落在行内任意位置（含 `\r\n` 中间、BOM 中间）。
+pub struct LineFeeder {
+    buf: Vec<u8>,
+    /// 已扫描但未成行的尾部字节数（这些字节不会有换行，下次从 `buf[carry]` 起续扫）。
+    carry: usize,
+    /// `buf[0]` 在文档中的绝对字节偏移。
+    base: u64,
+}
+
+impl Default for LineFeeder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LineFeeder {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            carry: 0,
+            base: 0,
+        }
+    }
+
+    /// 预留 `n` 字节写入位（缓冲按需扩容，残行总在最前）。
+    pub fn reserve(&mut self, n: usize) -> &mut [u8] {
+        self.buf.resize(self.carry + n, 0);
+        &mut self.buf[self.carry..]
+    }
+
+    /// 提交刚写入的 `n` 字节：完整行喂入 `store`，残行（无换行的尾巴）留在缓冲里。
+    pub fn commit(&mut self, store: &mut Store, n: usize) {
+        let end = self.carry + n;
+        let mut start = 0usize;
+        let mut scan = self.carry;
+        while scan < end {
+            match self.buf[scan..end].iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    let nl = scan + i;
+                    feed_line(store, &self.buf[start..nl], self.base + start as u64);
+                    start = nl + 1;
+                    scan = start;
+                }
+                None => break,
+            }
+        }
+        let tail = end - start;
+        self.buf.copy_within(start..end, 0);
+        self.buf.truncate(tail);
+        self.base += start as u64;
+        self.carry = tail;
+    }
+
+    /// 来源结束：末尾没有换行的最后一行在此喂入。
+    pub fn finish(&mut self, store: &mut Store) {
+        if self.carry > 0 {
+            let line = std::mem::take(&mut self.buf);
+            let off = self.base;
+            self.base += line.len() as u64;
+            self.carry = 0;
+            feed_line(store, &line, off);
+        }
     }
 }
 
@@ -383,6 +451,103 @@ mod tests {
         assert_eq!(chunked.offs[0], 3, "首行剥离 BOM 后从字节 3 起");
         let rows: usize = segments.iter().map(|s| s.row_count()).sum();
         assert_eq!(rows, 2);
+    }
+
+    /// 按给定块长循环把数据喂给切行器，装载结束再收尾。
+    fn feed_chunks(data: &[u8], sizes: &[usize]) -> (Payload, Vec<Arc<Segment>>) {
+        let mut store = Store::new();
+        let mut feeder = LineFeeder::new();
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while pos < data.len() {
+            let n = sizes[i % sizes.len()].max(1).min(data.len() - pos);
+            feeder.reserve(n).copy_from_slice(&data[pos..pos + n]);
+            feeder.commit(&mut store, n);
+            pos += n;
+            i += 1;
+        }
+        feeder.finish(&mut store);
+        store.into_parts()
+    }
+
+    fn sample_lines(count: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 0..count {
+            data.extend_from_slice(
+                format!("11-14 12:00:{:02}.123  1  2 I T{}: line {i}\n", i % 60, i % 3).as_bytes(),
+            );
+        }
+        data
+    }
+
+    #[test]
+    fn stream_feeder_handles_line_split_across_chunks() {
+        let data = sample_lines(25);
+        let whole = crate::parse::parse_bytes(&data);
+        for sizes in [&[7usize, 5][..], &[1], &[31, 2]] {
+            let (payload, segments) = feed_chunks(&data, sizes);
+            assert_eq!(payload, whole, "切行器 ≡ 整份（sizes={sizes:?}）");
+            assert_eq!(payload.row_count(), 25);
+            let rows: usize = segments.iter().map(|s| s.row_count()).sum();
+            assert_eq!(rows, 25);
+        }
+    }
+
+    #[test]
+    fn stream_feeder_crlf_split_across_chunks() {
+        let mut data = Vec::new();
+        for i in 0..6 {
+            data.extend_from_slice(
+                format!("11-14 12:00:{:02}.123  1  2 I T: crlf {i}\r\n", i).as_bytes(),
+            );
+        }
+        let whole = crate::parse::parse_bytes(&data);
+        // 首块恰在第一个 `\r` 之后断开，`\n` 落在下一块
+        let after_cr = data.iter().position(|b| *b == b'\r').unwrap() + 1;
+        let (payload, _) = feed_chunks(&data, &[after_cr, 1, 2, 3]);
+        assert_eq!(payload, whole, "`\\r` 与 `\\n` 分属两块时结果一致");
+        let first_line_len = "11-14 12:00:00.123  1  2 I T: crlf 0".len() as i32;
+        assert_eq!(payload.lens[0], first_line_len, "行尾 `\\r` 已剥");
+    }
+
+    #[test]
+    fn stream_feeder_bom_only_first_line() {
+        let mut data = vec![0xEF, 0xBB, 0xBF];
+        data.extend_from_slice(b"11-14 12:00:01.123  1  2 I B: one\n");
+        let second_start = data.len() as u64;
+        // 第二行以 BOM 字节开头：不是文档首行，按内容保留
+        data.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        data.extend_from_slice(b"11-14 12:00:02.000  3  4 I B: two\n");
+        let whole = crate::parse::parse_bytes(&data);
+        let (payload, _) = feed_chunks(&data, &[5, 3]);
+        assert_eq!(payload, whole);
+        assert_eq!(payload.offs[0], 3, "首行剥离 BOM");
+        assert_eq!(payload.offs[1], second_start as i64, "非首行 BOM 不剥");
+    }
+
+    #[test]
+    fn stream_feeder_bom_split_across_two_byte_chunks() {
+        let mut data = vec![0xEF, 0xBB, 0xBF];
+        data.extend_from_slice(b"11-14 12:00:01.123  1  2 I B: x\n");
+        let whole = crate::parse::parse_bytes(&data);
+        let (payload, _) = feed_chunks(&data, &[2]);
+        assert_eq!(payload, whole);
+        assert_eq!(payload.row_count(), 1);
+        assert_eq!(payload.offs[0], 3, "BOM 跨两块仍整体剥离");
+    }
+
+    #[test]
+    fn stream_feeder_trailing_line_without_newline() {
+        let mut data = sample_lines(3);
+        let full_len = data.len() as u64;
+        data.extend_from_slice(b"11-14 12:00:09.999  5  6 I T: tail");
+        let whole = crate::parse::parse_bytes(&data);
+        let (payload, _) = feed_chunks(&data, &[4]);
+        assert_eq!(payload, whole, "无换行结尾的末行不丢");
+        assert_eq!(payload.row_count(), 4);
+        let last = payload.row_count() - 1;
+        assert_eq!(payload.offs[last], full_len as i64);
+        assert_eq!(payload.lens[last] as usize, "11-14 12:00:09.999  5  6 I T: tail".len());
     }
 
     #[test]
