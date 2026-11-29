@@ -113,6 +113,25 @@ export class LogcoreEngine {
     return (await this.rawCall(op, args)) as T;
   }
 
+  /** mark_count：文档打开时从侧车恢复的标记行数（Loaded 后可用）。 */
+  markCount(slot: number): Promise<number> {
+    return this.call<number>('markCount', { slot });
+  }
+
+  /** mark_bits：区间逐行标记状态（0 基起点，返回实际写出行数的字节数组）。 */
+  markBits(slot: number, start: number, count: number): Promise<Uint8Array> {
+    return this.call<Uint8Array>('markBits', { slot, start, count });
+  }
+
+  /** query_page_backward：排他终点行号反向取页，页内升序。 */
+  queryPageBackward(
+    querySlot: number,
+    end: number,
+    count: number,
+  ): Promise<Array<Record<string, unknown>>> {
+    return this.call('queryPageBackward', { querySlot, end, count });
+  }
+
   /** 引擎是否可用（只探测一次，结果缓存）。 */
   async isAvailable(): Promise<boolean> {
     try {
