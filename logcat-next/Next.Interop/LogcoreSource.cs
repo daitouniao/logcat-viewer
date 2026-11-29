@@ -15,7 +15,7 @@ public interface IPageFetcher
 /// close 释放源资源、free 才释放句柄。页调用按调用方语义串行化（core 状态机
 /// 要求调用顺序合法，本壳一次只有一个装载中的源）。
 /// </summary>
-public sealed class LogcoreSource : IDisposable, IPageFetcher
+public sealed class LogcoreSource : IDisposable, IPageFetcher, IMarkStore
 {
     readonly Exports _native;
     readonly SemaphoreSlim _gate = new(1, 1);

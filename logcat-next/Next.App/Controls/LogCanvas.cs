@@ -46,6 +46,10 @@ public class LogCanvas : Control
     public static readonly StyledProperty<ColumnLayout?> LayoutProperty =
         AvaloniaProperty.Register<LogCanvas, ColumnLayout?>(nameof(Layout));
 
+    /// <summary>标记状态读面（design D3）：标记变化时经 Changed 重绘。</summary>
+    public static readonly StyledProperty<IMarkView?> MarkViewProperty =
+        AvaloniaProperty.Register<LogCanvas, IMarkView?>(nameof(MarkView));
+
     public IViewRowSource? Provider
     {
         get => GetValue(ProviderProperty);
@@ -78,8 +82,16 @@ public class LogCanvas : Control
         set => SetValue(LayoutProperty, value);
     }
 
+    /// <summary>标记状态读面（design D3）：打标 / 取消后立即重绘可见区。</summary>
+    public IMarkView? MarkView
+    {
+        get => GetValue(MarkViewProperty);
+        set => SetValue(MarkViewProperty, value);
+    }
+
     readonly Action _providerDataChanged;
     readonly Action _selectionChanged;
+    readonly Action _marksChanged;
     readonly EventHandler _layoutChanged;
 
     public LogCanvas()
@@ -88,10 +100,25 @@ public class LogCanvas : Control
         ActualThemeVariantChanged += (_, _) => InvalidateVisual();
         _providerDataChanged = () => InvalidateVisual();
         _selectionChanged = () => InvalidateVisual();
+        _marksChanged = () => InvalidateVisual();
         _layoutChanged = (_, _) => InvalidateVisual();
         ProviderProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleProviderChanged(e));
         SelectionProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleSelectionChanged(e));
+        MarkViewProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleMarkViewChanged(e));
         LayoutProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleLayoutChanged(e));
+    }
+
+    void HandleMarkViewChanged(AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.GetOldValue<IMarkView?>() is { } old)
+        {
+            old.Changed -= _marksChanged;
+        }
+        if (e.GetNewValue<IMarkView?>() is { } fresh)
+        {
+            fresh.Changed += _marksChanged;
+        }
+        InvalidateVisual();
     }
 
     void HandleLayoutChanged(AvaloniaPropertyChangedEventArgs e)
@@ -167,7 +194,10 @@ public class LogCanvas : Control
         var muted = TryBrush("Text.Muted");
         var primary = TryBrush("Text.Primary") ?? muted;
         var selectionBrush = TryBrush("Surface.Selection");
+        var markRowBrush = TryBrush("Mark.Row");
+        var markTextBrush = TryBrush("Mark.Foreground") ?? muted;
         var selection = Selection;
+        var markView = MarkView;
         var layout = Layout ?? DefaultLayout;
         var firstRow = Math.Max(0, (long)(OffsetY / RowHeight));
         var visible = (int)(ViewportHeight / RowHeight) + 2;
@@ -181,12 +211,18 @@ public class LogCanvas : Control
                 break;
             }
             var y = index * RowHeight - OffsetY;
+            var row = provider.TryGetRow(index);
+            // 标记底色先铺、选中底色后铺；占位行（数据未就绪）不显示标记（design D3）
+            var marked = row is not null && markView?.IsMarked(row.Ord, row.IsMarked) == true;
+            if (marked && markRowBrush is not null)
+            {
+                context.FillRectangle(markRowBrush, new Rect(0, y, Bounds.Width, RowHeight));
+            }
             if (selectionBrush is not null && selection?.Contains(index) == true)
             {
                 // 选中底色铺满整行（含 Message 右侧留白），文字颜色不变（design D5）
                 context.FillRectangle(selectionBrush, new Rect(0, y, Bounds.Width, RowHeight));
             }
-            var row = provider.TryGetRow(index);
             if (row is null)
             {
                 // 页未就绪：画占位行号，数据到达后经 Changed 重绘
@@ -194,7 +230,8 @@ public class LogCanvas : Control
                 continue;
             }
 
-            DrawCell(context, layout, 0, y, (row.Ord + 1).ToString(), muted);
+            var ordText = marked ? "● " + (row.Ord + 1) : (row.Ord + 1).ToString();
+            DrawCell(context, layout, 0, y, ordText, marked ? markTextBrush : muted);
             DrawCell(context, layout, 1, y, row.Time, primary);
             DrawCell(context, layout, 2, y, row.Pid.ToString(), muted);
             DrawCell(context, layout, 3, y, row.Tid.ToString(), muted);

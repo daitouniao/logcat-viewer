@@ -17,6 +17,7 @@ namespace Next.App.ViewModels;
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     LogcoreSource? _source;
+    MarkController? _marks;
     IViewRowSource? _fullView;
     IViewRowSource? _provider;
     ulong _totalRows;
@@ -54,7 +55,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ulong TotalRows
     {
         get => _totalRows;
-        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); }
+        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(MarksEnabled)); }
     }
 
     /// <summary>当前视图总行数（滚动范围与命中测试依据）。</summary>
@@ -136,6 +137,36 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool HasRows => TotalRows > 0;
 
+    /// <summary>画布读取标记状态的读面；无文档 / 装载中 / 标记能力不可用为 null。</summary>
+    public IMarkView? MarkView => _marks;
+
+    /// <summary>当前源标记总数（「仅看标记」文案与标记计数）。</summary>
+    public ulong MarkCount => _marks?.Count ?? 0;
+
+    /// <summary>标记入口、导航与「仅看标记」开关的可用性。</summary>
+    public bool MarksEnabled => HasRows && _marks is not null;
+
+    /// <summary>「仅看标记」开关状态（双向绑定）；查询由窗口点击后触发。</summary>
+    public bool MarkedOnly
+    {
+        get => _filter.MarkedOnly;
+        set
+        {
+            if (_filter.MarkedOnly == value)
+            {
+                return;
+            }
+            _filter.MarkedOnly = value;
+            Raise();
+        }
+    }
+
+    /// <summary>开关文案：本地化格式 + 当前源标记总数。</summary>
+    public string MarkedOnlyText => string.Format(_loc["Filter.MarkedOnly"], MarkCount);
+
+    /// <summary>复选框说明文字：方括号包裹当前源标记总数（如 `[3]`）。</summary>
+    public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
+
     /// <summary>过滤输入框 / 清除按钮可用性：无文档或查询进行中不可用。</summary>
     public bool FilterEnabled => HasRows && !_filter.IsFiltering;
 
@@ -186,11 +217,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             _loadCts?.Cancel();
             _loadCts = cts;
-            _fullView = null;
-            _filter.Reset();
-            Provider = null;
-            ViewRowCount = 0;
-            TotalRows = 0;
+            ResetForLoad();
             generation = BeginLoad(path);
         });
 
@@ -214,6 +241,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     _fullView = new LogPageProvider(outcome.Source, rows);
                     ViewRowCount = rows;
                     Provider = _fullView;
+                    SetMarks(CreateMarkController(outcome.Source));
                     SetStatus("Status.Loaded", rows);
                 }
                 else
@@ -269,21 +297,147 @@ public sealed class MainViewModel : INotifyPropertyChanged
         return action;
     }
 
+    /// <summary>「仅看标记」开关切换后立即按当前锚点重建视图（查询进行中忽略）。</summary>
+    public async Task<FilterAction> SetMarkedOnlyAsync(bool value, long anchorDocRow)
+    {
+        if (_filter.IsFiltering)
+        {
+            return FilterAction.Busy;
+        }
+        MarkedOnly = value;
+        return await ApplyFilterAsync(anchorDocRow);
+    }
+
+    /// <summary>切换目标行标记：返回切换后状态；无文档或失败返回 null 并落状态栏。</summary>
+    public bool? ToggleMark(long docRow)
+    {
+        if (_marks is not { } marks || !HasRows)
+        {
+            return null;
+        }
+        try
+        {
+            var marked = marks.Toggle(docRow);
+            SetStatus(marked ? "Mark.Marked" : "Mark.Unmarked", docRow + 1);
+            return marked;
+        }
+        catch (Exception)
+        {
+            SetStatus("Mark.Failed");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 源级标记导航：返回目标源文件行号；过滤视图、无结果或失败时落状态栏并返回 null。
+    /// </summary>
+    public long? NavigateMark(bool forward, long anchor)
+    {
+        if (_filter.IsActive)
+        {
+            SetStatus("Mark.NavDisabledInFilter");
+            return null;
+        }
+        if (_marks is not { } marks || !HasRows)
+        {
+            return null;
+        }
+        long target;
+        try
+        {
+            target = forward ? marks.TryNext(anchor) : marks.TryPrev(anchor);
+        }
+        catch (Exception)
+        {
+            SetStatus("Mark.Failed");
+            return null;
+        }
+        if (target < 0)
+        {
+            SetStatus(forward ? "Mark.NoNext" : "Mark.NoPrev");
+            return null;
+        }
+        return target;
+    }
+
+    /// <summary>目标行数据未就绪（无法确定源文件行号）：提示且不改标记。</summary>
+    public void ShowMarkTargetNotReady() => SetStatus("Mark.TargetNotReady");
+
+    /// <summary>过滤视图中标记导航不可用：提示原因。</summary>
+    public void ShowMarkNavDisabledInFilter() => SetStatus("Mark.NavDisabledInFilter");
+
     /// <summary>命中视图首行未缓存时，套用锚点的回退值。</summary>
     public long LastAppliedAnchorDocRow => _filter.AppliedAnchorDocRow;
 
     /// <summary>测试 seam：过滤状态机（不经文件装载即可驱动）。</summary>
     internal FilterController Filter => _filter;
 
-    /// <summary>测试 seam：直接挂载一个已装载文档的视图（真实装载流程走 core）。</summary>
-    internal void AttachDocumentForTest(IViewRowSource fullView, ulong rows)
+    /// <summary>测试 seam：直接挂载一个已装载文档的视图与可选的标记源（真实装载流程走 core）。</summary>
+    internal void AttachDocumentForTest(IViewRowSource fullView, ulong rows, IMarkStore? marks = null)
     {
         _filter.Reset();
         _fullView = fullView;
         TotalRows = rows;
         ViewRowCount = rows;
         Provider = fullView;
+        SetMarks(marks is null ? null : new MarkController(marks));
         SetStatus("Status.Loaded", rows);
+    }
+
+    /// <summary>
+    /// 装载开始（也是测试 seam）：清空视图与标记源，避免旧文件的标记泄漏到新文件。
+    /// </summary>
+    internal void ResetForLoad()
+    {
+        _fullView = null;
+        _filter.Reset();
+        Provider = null;
+        ViewRowCount = 0;
+        TotalRows = 0;
+        SetMarks(null);
+    }
+
+    static MarkController? CreateMarkController(IMarkStore store)
+    {
+        try
+        {
+            return new MarkController(store);
+        }
+        catch (Exception)
+        {
+            // 标记能力降级不阻断查看（spec 标记的持久化与生命周期）
+            return null;
+        }
+    }
+
+    void SetMarks(MarkController? marks)
+    {
+        if (ReferenceEquals(_marks, marks))
+        {
+            return;
+        }
+        if (_marks is not null)
+        {
+            _marks.Changed -= OnMarksChanged;
+        }
+        _marks = marks;
+        if (_marks is not null)
+        {
+            _marks.Changed += OnMarksChanged;
+        }
+        Raise(nameof(MarkView));
+        Raise(nameof(MarkCount));
+        Raise(nameof(MarkedOnlyText));
+        Raise(nameof(MarkedOnlyCheckText));
+        Raise(nameof(MarksEnabled));
+    }
+
+    void OnMarksChanged()
+    {
+        Raise(nameof(MarkCount));
+        Raise(nameof(MarkedOnlyText));
+        Raise(nameof(MarkedOnlyCheckText));
+        Raise(nameof(MarksEnabled));
     }
 
     async Task SetErrorAsync(string key, params object?[] args)
@@ -353,6 +507,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
         Raise(nameof(FilterText));
         Raise(nameof(FilterEnabled));
+        Raise(nameof(MarkedOnly));
+        Raise(nameof(MarkedOnlyText));
         Raise(nameof(IsFiltering));
         Raise(nameof(IsFilterActive));
         Raise(nameof(StatusText));
@@ -376,5 +532,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(StatusText));
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
+        Raise(nameof(MarkedOnlyText));
+        Raise(nameof(MarkedOnlyCheckText));
     }
 }

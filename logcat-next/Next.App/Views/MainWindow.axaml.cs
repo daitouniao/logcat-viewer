@@ -46,6 +46,7 @@ public partial class MainWindow : Window
         ActualThemeVariantChanged += (_, _) => RefreshSeparatorBrushes();
         _gesture = new SelectionGesture(_selection);
         Canvas.Selection = _selection;
+        Canvas.MarkView = _vm.MarkView;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
         // 滚动容器会先处理指针事件（滚动 / 焦点），用 handledEventsToo 保证仍能拿到点击做选行
@@ -54,7 +55,7 @@ public partial class MainWindow : Window
         Scroller.AddHandler(Gestures.DoubleTappedEvent, OnLogDoubleTapped,
             RoutingStrategies.Bubble, handledEventsToo: true);
         SizeChanged += (_, _) => UpdateViewport();
-        FilterCanvas.SizeChanged += (_, _) => LayoutFilterBox();
+        FilterRow.SizeChanged += (_, _) => LayoutFilterRow();
         KeyDown += OnKeyDown;
         // 输入框内的回车 / Esc 走隧道阶段先于文本框处理；输入法组合期间不触发（design D10）
         FilterBox.AddHandler(KeyDownEvent, OnFilterBoxKeyDown, RoutingStrategies.Tunnel);
@@ -82,18 +83,24 @@ public partial class MainWindow : Window
         {
             Avalonia.Controls.Canvas.SetLeft(_separators[i].Hit, _layout.Start(i + 1) - SeparatorHitWidth / 2);
         }
-        LayoutFilterBox();
+        LayoutFilterRow();
     }
 
-    /// <summary>过滤框与 Message 列同左同宽：左端对齐正文文本起点，宽度取正文列宽减同侧内边距。</summary>
-    void LayoutFilterBox()
+    /// <summary>
+    /// 过滤行布局（design D7）：复选框与行号列对齐，输入框左端对齐 Message 列文本起点、
+    /// 宽度覆盖正文区；窄窗钳制到 0，保持既有右侧裁剪行为。
+    /// </summary>
+    void LayoutFilterRow()
     {
-        var available = FilterCanvas.Bounds.Width;
+        var available = FilterRow.Bounds.Width;
         var left = LogCanvas.TextPadding
             + _layout.Start(ColumnLayout.ColumnCount - 1);
-        var width = Math.Max(0, _layout.MessageWidth(available) - LogCanvas.TextPadding);
-        Avalonia.Controls.Canvas.SetLeft(FilterBox, left);
-        FilterBox.Width = width;
+        MarkedOnlyCheck.Margin = new Thickness(LogCanvas.TextPadding, 0, 0, 0);
+        FilterRow.ColumnDefinitions[0].Width = new GridLength(left);
+        FilterRow.ColumnDefinitions[1].Width = new GridLength(FilterRowLayout.ComputeInputWidth(
+            available,
+            _layout.FixedWidth,
+            LogCanvas.TextPadding));
     }
 
     /// <summary>6 条列边界的透明命中区与 1 DIP 分隔线（design D5）。</summary>
@@ -234,6 +241,10 @@ public partial class MainWindow : Window
 
     void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(MainViewModel.MarkView))
+        {
+            Canvas.MarkView = _vm.MarkView;
+        }
         if (e.PropertyName == nameof(MainViewModel.Provider))
         {
             // 重新装载 / 结果集变化：清空选择与锚点，不残留指向旧记录的选择（spec 行选择）
@@ -268,10 +279,122 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
+        if (e.Key == Key.M && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == 0)
+        {
+            ToggleMarkAtTarget();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.F2 && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == 0)
+        {
+            NavigateMark(forward: !e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.C && e.KeyModifiers.HasFlag(KeyModifiers.Control))
         {
             await CopySelectionAsync(e);
         }
+    }
+
+    /// <summary>
+    /// M 键（design D4）：按目标视图行切换源文件行标记；过滤视图用缓存页行换算，
+    /// 页未就绪时提示且不改标记。
+    /// </summary>
+    void ToggleMarkAtTarget()
+    {
+        if (!_vm.MarksEnabled || _vm.Provider is not { } provider)
+        {
+            return;
+        }
+        if (ResolveTargetViewRow() is not { } viewRow)
+        {
+            return;
+        }
+        if (!_vm.IsFilterActive)
+        {
+            _vm.ToggleMark(viewRow);   // 全量视图：视图行号即源文件行号
+            return;
+        }
+        if (provider.TryGetCachedRow(viewRow) is not { } record)
+        {
+            _vm.ShowMarkTargetNotReady();
+            return;
+        }
+        _vm.ToggleMark(record.Ord);
+    }
+
+    /// <summary>双击行号列：先单选并设锚点，再按 M 同一规则切换标记（design D4）。</summary>
+    void ToggleMarkAtViewRow(long? viewRow)
+    {
+        if (viewRow is not { } row || !_vm.MarksEnabled || _vm.Provider is not { } provider)
+        {
+            return;
+        }
+        _gesture.Select(row);
+        if (!_vm.IsFilterActive)
+        {
+            _vm.ToggleMark(row);   // 全量视图：视图行号即源文件行号
+            return;
+        }
+        if (provider.TryGetCachedRow(row) is not { } record)
+        {
+            _vm.ShowMarkTargetNotReady();
+            return;
+        }
+        _vm.ToggleMark(record.Ord);
+    }
+
+    /// <summary>
+    /// F2 / Shift+F2（design D5）：全量视图内按源文件行号导航；过滤视图拒绝并提示原因。
+    /// </summary>
+    void NavigateMark(bool forward)
+    {
+        if (_vm.IsFilterActive)
+        {
+            _vm.ShowMarkNavDisabledInFilter();
+            return;
+        }
+        if (!_vm.MarksEnabled || ResolveTargetViewRow() is not { } anchor)
+        {
+            return;
+        }
+        if (_vm.NavigateMark(forward, anchor) is not { } target)
+        {
+            return;   // 无结果 / 失败：视图与选择保持不动，状态栏已提示
+        }
+        _gesture.Select(target);
+        OnScrollRequested(target);
+        Scroller.Focus();
+    }
+
+    /// <summary>目标视图行：选择锚点 → 选择集首行 → 视口首行（design D4）。</summary>
+    long? ResolveTargetViewRow()
+    {
+        var total = _vm.ViewRowCount > (ulong)long.MaxValue ? long.MaxValue : (long)_vm.ViewRowCount;
+        if (total <= 0)
+        {
+            return null;
+        }
+        var firstVisible = Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, total - 1);
+        var anchor = _gesture.Anchor;
+        var firstSelected = _selection.IsEmpty ? (long?)null : _selection.OrderedRanges[0].Start;
+        var resolved = MarkTarget.Resolve(
+            anchor,
+            anchor is { } value && _selection.Contains(value),
+            firstSelected,
+            firstVisible);
+        return resolved >= 0 && resolved < total ? resolved : null;
+    }
+
+    /// <summary>「仅看标记」复选框：点击立即按当前锚点重建；焦点不离开日志区。</summary>
+    async void OnMarkedOnlyClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        await _vm.SetMarkedOnlyAsync(MarkedOnlyCheck.IsChecked == true, CurrentAnchorDocRow());
     }
 
     /// <summary>Ctrl+C：无选中不消费按键；成功 / 取数失败 / 剪贴板失败各自落状态栏（design D6）。</summary>
@@ -349,7 +472,14 @@ public partial class MainWindow : Window
         {
             return;
         }
-        var row = HitTestRow(e.GetPosition(Scroller));
+        var point = e.GetPosition(Scroller);
+        var row = HitTestRow(point);
+        // 双击行号列：切换标记并选中该行；其他列保持既有打开详情（design D4）
+        if (MarkTarget.IsRowNumberColumn(point.X, _layout.Start(1)))
+        {
+            ToggleMarkAtViewRow(row);
+            return;
+        }
         if (!SelectionHitTest.ShouldOpenDetail(
                 row,
                 e.KeyModifiers.HasFlag(KeyModifiers.Control),

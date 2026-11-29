@@ -65,23 +65,32 @@ public static class FilterKeywords
         return new FilterNormalization(values, null);
     }
 
-    /// <summary>查询载荷（design D9）：正文子串、任一命中、大小写不敏感。</summary>
-    public static string BuildPayload(IReadOnlyList<string> values)
+    /// <summary>
+    /// 查询载荷（design D9/D6）：正文子串、任一命中、大小写不敏感；「仅看标记」开启时
+    /// 追加顶层 <c>markedOnly</c>，与正文条件按 core 的 AND 语义组合。
+    /// </summary>
+    public static string BuildPayload(IReadOnlyList<string> values, bool markedOnly = false)
     {
-        var array = new JsonArray();
-        foreach (var value in values)
+        var root = new JsonObject();
+        if (values.Count > 0)
         {
-            array.Add(value);
-        }
-        return new JsonObject
-        {
-            ["msg"] = new JsonObject
+            var array = new JsonArray();
+            foreach (var value in values)
+            {
+                array.Add(value);
+            }
+            root["msg"] = new JsonObject
             {
                 ["values"] = array,
                 ["op"] = "or",
                 ["case"] = false,
-            },
-        }.ToJsonString();
+            };
+        }
+        if (markedOnly)
+        {
+            root["markedOnly"] = true;
+        }
+        return root.ToJsonString();
     }
 
     /// <summary>区域无关的大小写折叠键：去重与「相同关键词集合」判定共用。</summary>

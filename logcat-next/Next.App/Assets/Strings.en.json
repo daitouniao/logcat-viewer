@@ -28,6 +28,8 @@
   "Detail.Title": "Record #{0}",
   "Detail.Close": "Close",
   "Filter.Placeholder": "Space-separated keywords, match any",
+  "Filter.MarkedOnly": "Marked only ({0:N0})",
+  "Filter.MarkedOnlyShort": "[{0:N0}]",
   "Filter.Counter": "Hits {0:N0} / {1:N0} rows · Time {2}",
   "Filter.Duration.SubMillisecond": "< 1 ms",
   "Filter.Duration.Milliseconds": "{0} ms",
@@ -42,5 +44,12 @@
   "Filter.Reason.KeywordTooLong": "keyword too long (max 2000 characters)",
   "Error.OpenFailed": "Open failed: {0}",
   "Error.LoadFailed": "Load failed ({0}): {1}",
-  "Error.LogcoreMissing": "Log data component unavailable: {0}"
+  "Error.LogcoreMissing": "Log data component unavailable: {0}",
+  "Mark.Marked": "Marked row {0:N0}",
+  "Mark.Unmarked": "Unmarked row {0:N0}",
+  "Mark.TargetNotReady": "This row is not ready to mark",
+  "Mark.NoNext": "No more marks",
+  "Mark.NoPrev": "No earlier marks",
+  "Mark.NavDisabledInFilter": "Unavailable in filtered view",
+  "Mark.Failed": "Mark operation failed"
 }
