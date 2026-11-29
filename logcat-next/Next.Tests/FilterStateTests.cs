@@ -1,0 +1,497 @@
+using System.Text.Json;
+using Next.App.Localization;
+using Next.App.Services;
+using Next.App.Storage;
+using Next.App.ViewModels;
+using Next.Interop;
+using Xunit;
+
+namespace Next.Tests;
+
+/// <summary>
+/// 过滤状态与界面文案（tasks 3.1/3.2）：关键词归一化、规模上限、视图替换、
+/// 进行中与失败保持、代次丢弃、计数与耗时、清除后清空。
+/// </summary>
+public class FilterStateTests
+{
+    static readonly Dictionary<string, string> Zh = new()
+    {
+        ["Status.Loaded"] = "已加载 {0:N0} 行",
+        ["Status.Filtering"] = "正在过滤…",
+        ["Filter.Counter"] = "命中 {0:N0} / 共 {1:N0} 行 · 耗时 {2}",
+        ["Filter.Duration.SubMillisecond"] = "< 1 ms",
+        ["Filter.Duration.Milliseconds"] = "{0} ms",
+        ["Filter.Duration.Seconds"] = "{0:0.0} s",
+        ["Filter.Reason.TooManyKeywords"] = "关键词过多（最多 16 个）",
+        ["Filter.Reason.KeywordTooLong"] = "关键词过长（最多 2000 个字符）",
+        ["Error.FilterFailed"] = "过滤失败",
+        ["Error.FilterFailedReason"] = "过滤失败：{0}",
+        ["Error.Filter.INTERNAL"] = "数据处理出错",
+    };
+
+    static readonly Dictionary<string, string> En = new()
+    {
+        ["Status.Loaded"] = "Loaded {0:N0} rows",
+        ["Status.Filtering"] = "Filtering…",
+        ["Filter.Counter"] = "Hits {0:N0} / {1:N0} rows · Time {2}",
+        ["Filter.Duration.SubMillisecond"] = "< 1 ms",
+        ["Filter.Duration.Milliseconds"] = "{0} ms",
+        ["Filter.Duration.Seconds"] = "{0:0.0} s",
+        ["Filter.Reason.TooManyKeywords"] = "too many keywords (max 16)",
+        ["Filter.Reason.KeywordTooLong"] = "keyword too long (max 2000 characters)",
+        ["Error.FilterFailed"] = "Filter failed",
+        ["Error.FilterFailedReason"] = "Filter failed: {0}",
+        ["Error.Filter.INTERNAL"] = "data processing error",
+    };
+
+    sealed class NullSettings : ISettingsService
+    {
+        public string? Lang => null;
+        public void SetLanguage(string langCode) { }
+    }
+
+    static LocalizationService MakeLoc()
+    {
+        var loc = new LocalizationService(Zh, En, new NullSettings(), () => "zh-CN");
+        loc.Initialize(new NextSettings());
+        return loc;
+    }
+
+    // ── 假查询源 ──
+
+    sealed class FakeQuery(long[] hits) : IQueryPageSource, IDisposable
+    {
+        public bool Disposed { get; private set; }
+
+        public ulong RowCount => (ulong)hits.Length;
+
+        public long? Resolve(long docRow)
+        {
+            if (hits.Length == 0)
+            {
+                return null;
+            }
+            long found = hits[0];
+            foreach (var hit in hits)
+            {
+                if (hit <= docRow)
+                {
+                    found = hit;
+                }
+            }
+            return found;
+        }
+
+        public LogcorePage GetPage(long start, int count)
+        {
+            var ord = 0;
+            while (ord < hits.Length && hits[ord] < start)
+            {
+                ord++;
+            }
+            if (ord >= hits.Length || count <= 0)
+            {
+                return LogcorePage.Empty;
+            }
+            var n = Math.Min(count, hits.Length - ord);
+            var rows = new LogcorePageRow[n];
+            for (var i = 0; i < n; i++)
+            {
+                rows[i] = new LogcorePageRow { Ord = (uint)hits[ord + i] };
+            }
+            return new LogcorePage(rows, (uint)ord);
+        }
+
+        public LogcorePage GetPageBackward(long end, int count)
+        {
+            var before = 0;
+            while (before < hits.Length && hits[before] < end)
+            {
+                before++;
+            }
+            if (before == 0 || count <= 0)
+            {
+                return LogcorePage.Empty;
+            }
+            var start = (int)Math.Max(0, before - count);
+            var rows = new LogcorePageRow[before - start];
+            for (var i = 0; i < rows.Length; i++)
+            {
+                rows[i] = new LogcorePageRow { Ord = (uint)hits[start + i] };
+            }
+            return new LogcorePage(rows, (uint)start);
+        }
+
+        public void Dispose() => Disposed = true;
+    }
+
+    sealed class Opener
+    {
+        public long[] Hits { get; set; } = [2, 5, 9];
+        public Exception? Error { get; set; }
+        public ManualResetEventSlim? Gate { get; set; }
+        public int Opens { get; private set; }
+        public List<string> Payloads { get; } = [];
+        public FakeQuery? Last { get; private set; }
+
+        public IQueryPageSource Open(string json)
+        {
+            Opens++;
+            lock (Payloads) { Payloads.Add(json); }
+            Gate?.Wait(TimeSpan.FromSeconds(5));
+            if (Error is not null)
+            {
+                throw Error;
+            }
+            Last = new FakeQuery(Hits);
+            return Last;
+        }
+    }
+
+    static FilterController MakeController(Opener opener, LocalizationService? loc = null) =>
+        new(loc ?? MakeLoc(), opener.Open);
+
+    // ── 归一化 ──
+
+    /// <summary>连续空白与全角空格切词一致。</summary>
+    [Fact]
+    public void WhitespaceAndFullWidthSpaceSplitSame()
+    {
+        var narrow = FilterKeywords.Normalize("start timeout");
+        var wide = FilterKeywords.Normalize("start　 timeout");
+        Assert.Equal(narrow.Values, wide.Values);
+        Assert.Equal(["start", "timeout"], narrow.Values);
+    }
+
+    /// <summary>粘贴含换行的文本按空白切词。</summary>
+    [Fact]
+    public void PastedNewlineSplitsKeywords() =>
+        Assert.Equal(["start", "timeout"], FilterKeywords.Normalize("start\ntimeout").Values);
+
+    /// <summary>大小写不同的重复关键词只算一个。</summary>
+    [Fact]
+    public void DuplicateKeywordsFoldCase() =>
+        Assert.Equal(["Error"], FilterKeywords.Normalize("Error error").Values);
+
+    /// <summary>查询载荷为正文、任一命中、大小写不敏感。</summary>
+    [Fact]
+    public void PayloadUsesMessageOrIgnoreCase()
+    {
+        var json = FilterKeywords.BuildPayload(["start", "timeout"]);
+        using var doc = JsonDocument.Parse(json);
+        var msg = doc.RootElement.GetProperty("msg");
+        Assert.Equal("or", msg.GetProperty("op").GetString());
+        Assert.False(msg.GetProperty("case").GetBoolean());
+        Assert.Equal(["start", "timeout"],
+            msg.GetProperty("values").EnumerateArray().Select(v => v.GetString()!).ToArray());
+    }
+
+    /// <summary>生效后输入原文不被回写。</summary>
+    [Fact]
+    public async Task RawInputIsNotRewritten()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "  Error   error  ";
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Applied, action);
+        Assert.Equal("  Error   error  ", controller.Input);
+        Assert.Single(opener.Payloads);
+    }
+
+    /// <summary>相同关键词集合不重建视图。</summary>
+    [Fact]
+    public async Task SameKeywordSetDoesNotRebuild()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "start timeout";
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(0, 100));
+        var view = controller.View;
+
+        controller.Input = "timeout  start";
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Same(view, controller.View);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    /// <summary>仅空白输入等同清除。</summary>
+    [Fact]
+    public async Task WhitespaceOnlyClears()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+
+        controller.Input = "   ";
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Cleared, action);
+        Assert.False(controller.IsActive);
+        Assert.Equal("", controller.Input);
+    }
+
+    /// <summary>关键词条数超限：按过滤失败提示且不发起查询。</summary>
+    [Fact]
+    public async Task TooManyKeywordsRejectedWithoutQuery()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = string.Join(' ', Enumerable.Range(0, 17).Select(i => $"w{i}"));
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.True(controller.HasError);
+        Assert.Equal(FilterKeywords.TooManyKeywords, controller.ErrorReasonKey);
+        Assert.Equal(0, opener.Opens);
+    }
+
+    /// <summary>单条长度按 Unicode 标量计数：2000 个 emoji 合法，2001 个字符超限。</summary>
+    [Fact]
+    public async Task KeywordLengthUsesUnicodeScalars()
+    {
+        var opener = new Opener();
+        var emoji = string.Concat(Enumerable.Repeat("😀", 2000));
+        var first = MakeController(opener);
+        first.Input = emoji;
+        Assert.Equal(FilterAction.Applied, await first.ApplyAsync(0, 100));
+        Assert.Equal(1, opener.Opens);
+
+        var second = MakeController(opener);
+        second.Input = new string('a', 2001);
+        Assert.Equal(FilterAction.Unchanged, await second.ApplyAsync(0, 100));
+        Assert.True(second.HasError);
+        Assert.Equal(FilterKeywords.KeywordTooLong, second.ErrorReasonKey);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    // ── 失败与进行中 ──
+
+    /// <summary>查询失败保持原视图与输入，且不更新耗时。</summary>
+    [Fact]
+    public async Task QueryFailureKeepsViewAndElapsed()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+        var view = controller.View;
+        var elapsed = controller.Elapsed;
+        var hits = controller.HitCount;
+
+        opener.Error = new LogcoreException(
+            LogcoreErrorCodes.Internal, new Dictionary<string, JsonElement>(StringComparer.Ordinal));
+        controller.Input = "other";
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.True(controller.HasError);
+        Assert.Same(view, controller.View);
+        Assert.Equal(elapsed, controller.Elapsed);
+        Assert.Equal(hits, controller.HitCount);
+        Assert.Equal("other", controller.Input);
+    }
+
+    /// <summary>未识别错误码回退通用文案（原因键为 null）。</summary>
+    [Fact]
+    public async Task UnknownErrorCodeFallsBackToGeneric()
+    {
+        var opener = new Opener
+        {
+            Error = new LogcoreException(9999, new Dictionary<string, JsonElement>(StringComparer.Ordinal)),
+        };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        await controller.ApplyAsync(0, 100);
+
+        Assert.True(controller.HasError);
+        Assert.Null(controller.ErrorReasonKey);
+    }
+
+    /// <summary>进行中 Esc / 清除不生效，计数区保持上一视图的值。</summary>
+    [Fact]
+    public async Task ClearDuringQueryIsBusyAndCountersHold()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+        var elapsed = controller.Elapsed;
+        var hits = controller.HitCount;
+
+        using var gate = new ManualResetEventSlim(false);
+        opener.Gate = gate;
+        controller.Input = "other";
+        var pending = controller.ApplyAsync(0, 100);
+
+        Assert.True(controller.IsFiltering);
+        Assert.Equal(FilterAction.Busy, controller.Clear(null));
+        Assert.Equal(elapsed, controller.Elapsed);
+        Assert.Equal(hits, controller.HitCount);
+
+        gate.Set();
+        Assert.Equal(FilterAction.Applied, await pending);
+    }
+
+    /// <summary>进行中装载新文件：晚到结果被丢弃并释放。</summary>
+    [Fact]
+    public async Task ResetDuringQueryDiscardsLateResult()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        using var gate = new ManualResetEventSlim(false);
+        opener.Gate = gate;
+        var pending = controller.ApplyAsync(0, 100);
+        controller.Reset();
+        gate.Set();
+
+        Assert.Equal(FilterAction.Busy, await pending);
+        Assert.False(controller.IsActive);
+        Assert.Null(controller.View);
+        Assert.True(opener.Last!.Disposed);
+    }
+
+    /// <summary>装载开始清除过滤：输入、计数与视图全部复位。</summary>
+    [Fact]
+    public async Task ResetClearsFilterState()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+
+        controller.Reset();
+
+        Assert.Equal("", controller.Input);
+        Assert.False(controller.IsActive);
+        Assert.Equal(0ul, controller.HitCount);
+        Assert.Null(controller.Elapsed);
+        Assert.Null(controller.View);
+    }
+
+    /// <summary>清除后耗时清空，滚动目标取当前可见文档行。</summary>
+    [Fact]
+    public async Task ClearResetsCountersAndTargetsVisibleRow()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Cleared, controller.Clear(500));
+
+        Assert.Equal(0ul, controller.HitCount);
+        Assert.Null(controller.Elapsed);
+        Assert.Equal(500, controller.ConsumeScrollRow());
+    }
+
+    /// <summary>套用滚动目标为最近命中的 ord；空命中清除回到套用前锚点。</summary>
+    [Fact]
+    public async Task ApplyScrollTargetAndEmptyHitClearAnchor()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(6, 100);
+        // 命中行 2 / 5 / 9：anchor 6 落到 5（ord 1）
+        Assert.Equal(1, controller.ConsumeScrollRow());
+
+        var empty = new Opener { Hits = [] };
+        var emptyController = MakeController(empty);
+        emptyController.Input = "none";
+        Assert.Equal(FilterAction.Applied, await emptyController.ApplyAsync(800, 1000));
+        Assert.Equal(0ul, emptyController.HitCount);
+        emptyController.ConsumeScrollRow();
+        Assert.Equal(FilterAction.Cleared, emptyController.Clear(null));
+        Assert.Equal(800, emptyController.ConsumeScrollRow());
+    }
+
+    // ── 视图模型接线 ──
+
+    sealed class StubView : IViewRowSource
+    {
+        public event Action? Changed { add { } remove { } }
+
+        public ulong TotalRows { get; init; }
+
+        public bool HasFailedPages => false;
+
+        public LogcorePageRow? TryGetRow(long index) => null;
+
+        public LogcorePageRow? TryGetCachedRow(long index) => null;
+
+        public void Prefetch(long start, int count) { }
+
+        public Task<LogcorePageRow[]?> FetchRangeAsync(long start, long count) =>
+            Task.FromResult<LogcorePageRow[]?>([]);
+    }
+
+    static MainViewModel MakeViewModel(Opener opener, ulong docRows = 1000)
+    {
+        var vm = new MainViewModel(MakeLoc(), opener.Open);
+        vm.AttachDocumentForTest(new StubView { TotalRows = docRows }, docRows);
+        return vm;
+    }
+
+    /// <summary>过滤成功后消息区清空，计数区给出命中数、总数与耗时。</summary>
+    [Fact]
+    public async Task VmClearsMessageAndShowsCounter()
+    {
+        var opener = new Opener { Hits = Enumerable.Range(0, 12).Select(i => (long)i * 3).ToArray() };
+        var vm = MakeViewModel(opener);
+        vm.FilterText = "hit";
+
+        var action = await vm.ApplyFilterAsync(0);
+
+        Assert.Equal(FilterAction.Applied, action);
+        Assert.Equal("", vm.StatusText);
+        Assert.Contains("12", vm.CounterText);
+        Assert.Contains("1,000", vm.CounterText);
+        Assert.Contains("耗时", vm.CounterText);
+        Assert.Equal(12ul, vm.ViewRowCount);
+        Assert.Equal(1000ul, vm.TotalRows);
+    }
+
+    /// <summary>清除过滤后计数区留空，消息区回到装载完成信息。</summary>
+    [Fact]
+    public async Task VmClearRestoresLoadedStatus()
+    {
+        var opener = new Opener();
+        var vm = MakeViewModel(opener);
+        vm.FilterText = "hit";
+        await vm.ApplyFilterAsync(0);
+
+        Assert.Equal(FilterAction.Cleared, vm.ClearFilter(null));
+
+        Assert.Equal("", vm.CounterText);
+        Assert.Contains("已加载", vm.StatusText);
+        Assert.Equal(1000ul, vm.ViewRowCount);
+    }
+
+    /// <summary>未识别错误码显示通用「过滤失败」，不显示原始错误码。</summary>
+    [Fact]
+    public async Task VmUnknownErrorShowsGenericText()
+    {
+        var opener = new Opener
+        {
+            Error = new LogcoreException(9999, new Dictionary<string, JsonElement>(StringComparer.Ordinal)),
+        };
+        var vm = MakeViewModel(opener);
+        vm.FilterText = "hit";
+
+        await vm.ApplyFilterAsync(0);
+
+        Assert.Equal("过滤失败", vm.StatusText);
+        Assert.Equal("", vm.CounterText);
+        Assert.Equal("hit", vm.FilterText);
+    }
+}

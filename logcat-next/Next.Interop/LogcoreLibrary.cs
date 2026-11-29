@@ -26,6 +26,11 @@ public static class LogcoreLibrary
         IntPtr output,
         UIntPtr cap,
         out UIntPtr written);
+    public delegate int OpenQueryFn(IntPtr handle, IntPtr filterJson, out IntPtr query);
+    public delegate int QueryRowCountFn(IntPtr query, out ulong rows);
+    public delegate int QueryResolveFn(IntPtr query, long docRow, out long resolvedDocRow);
+    public delegate int QueryPageFn(IntPtr query, long start, long count, out IntPtr buffer, out UIntPtr length);
+    public delegate int FreeQueryFn(IntPtr query);
     public delegate void FreePageFn(IntPtr buffer, UIntPtr length);
     public delegate void FreeStringFn(IntPtr text);
     public delegate int TakeErrorFn(out IntPtr json);
@@ -158,6 +163,12 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.MarkStepFn NextMark { get; }
     public LogcoreLibrary.MarkStepFn PrevMark { get; }
     public LogcoreLibrary.MarkBitsFn MarkBits { get; }
+    public LogcoreLibrary.OpenQueryFn OpenQuery { get; }
+    public LogcoreLibrary.QueryRowCountFn QueryRowCount { get; }
+    public LogcoreLibrary.QueryResolveFn QueryResolve { get; }
+    public LogcoreLibrary.QueryPageFn QueryPage { get; }
+    public LogcoreLibrary.QueryPageFn QueryPageBackward { get; }
+    public LogcoreLibrary.FreeQueryFn FreeQuery { get; }
     public LogcoreLibrary.FreePageFn FreePage { get; }
     public LogcoreLibrary.HandleFn FreeHandle { get; }
     public LogcoreLibrary.FreeStringFn FreeString { get; }
@@ -184,6 +195,12 @@ public sealed class Exports : IDisposable
             NextMark = Bind<LogcoreLibrary.MarkStepFn>("logcore_next_mark");
             PrevMark = Bind<LogcoreLibrary.MarkStepFn>("logcore_prev_mark");
             MarkBits = Bind<LogcoreLibrary.MarkBitsFn>("logcore_mark_bits");
+            OpenQuery = Bind<LogcoreLibrary.OpenQueryFn>("logcore_open_query");
+            QueryRowCount = Bind<LogcoreLibrary.QueryRowCountFn>("logcore_query_row_count");
+            QueryResolve = Bind<LogcoreLibrary.QueryResolveFn>("logcore_query_resolve");
+            QueryPage = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page");
+            QueryPageBackward = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page_backward");
+            FreeQuery = Bind<LogcoreLibrary.FreeQueryFn>("logcore_free_query");
             FreePage = Bind<LogcoreLibrary.FreePageFn>("logcore_free_page");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");

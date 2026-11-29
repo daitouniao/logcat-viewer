@@ -11,7 +11,7 @@ namespace Next.App.Services;
 /// 复制走同一份缓存与失败集（design D4）：按行区间补齐缺页，任一行取不到即整体失败。
 /// 取页抽象 IPageFetcher 在 Next.Interop 定义（真实源与测试假实现共用）。
 /// </summary>
-public sealed class LogPageProvider : IDisposable
+public sealed class LogPageProvider : IViewRowSource, IDisposable
 {
     readonly IPageFetcher _fetcher;
     readonly ulong _totalRows;

@@ -6,6 +6,7 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Next.App.Selection;
 using Next.App.Services;
+using Next.Interop;
 
 namespace Next.App.Controls;
 
@@ -29,8 +30,8 @@ public class LogCanvas : Control
     /// <summary>未注入布局时的兜底：全部默认列宽（起点仍是同一份布局）。</summary>
     static readonly ColumnLayout DefaultLayout = new();
 
-    public static readonly StyledProperty<LogPageProvider?> ProviderProperty =
-        AvaloniaProperty.Register<LogCanvas, LogPageProvider?>(nameof(Provider));
+    public static readonly StyledProperty<IViewRowSource?> ProviderProperty =
+        AvaloniaProperty.Register<LogCanvas, IViewRowSource?>(nameof(Provider));
 
     public static readonly StyledProperty<double> OffsetYProperty =
         AvaloniaProperty.Register<LogCanvas, double>(nameof(OffsetY));
@@ -45,7 +46,7 @@ public class LogCanvas : Control
     public static readonly StyledProperty<ColumnLayout?> LayoutProperty =
         AvaloniaProperty.Register<LogCanvas, ColumnLayout?>(nameof(Layout));
 
-    public LogPageProvider? Provider
+    public IViewRowSource? Provider
     {
         get => GetValue(ProviderProperty);
         set => SetValue(ProviderProperty, value);
@@ -121,11 +122,11 @@ public class LogCanvas : Control
 
     void HandleProviderChanged(AvaloniaPropertyChangedEventArgs e)
     {
-        if (e.GetOldValue<LogPageProvider?>() is { } old)
+        if (e.GetOldValue<IViewRowSource?>() is { } old)
         {
             old.Changed -= _providerDataChanged;
         }
-        if (e.GetNewValue<LogPageProvider?>() is { } fresh)
+        if (e.GetNewValue<IViewRowSource?>() is { } fresh)
         {
             fresh.Changed += _providerDataChanged;
             PrefetchViewport(fresh);
@@ -147,7 +148,7 @@ public class LogCanvas : Control
         }
     }
 
-    void PrefetchViewport(LogPageProvider provider) =>
+    void PrefetchViewport(IViewRowSource provider) =>
         provider.Prefetch((long)(OffsetY / RowHeight), (int)(ViewportHeight / RowHeight) + 1);
 
     public override void Render(DrawingContext context)

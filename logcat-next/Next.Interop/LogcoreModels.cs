@@ -106,6 +106,15 @@ public sealed class LogcoreEvent
     }
 }
 
+/// <summary>
+/// 一页解码结果：行模型与页头记录的首行结果集序号 <see cref="FirstOrd"/>。
+/// 空页的序号按 core 约定为 0（页头第 4 字段）。
+/// </summary>
+public readonly record struct LogcorePage(LogcorePageRow[] Rows, uint FirstOrd)
+{
+    public static readonly LogcorePage Empty = new([], 0);
+}
+
 /// <summary>页行（布局 v1）：原文与按字节区间切片后的时间 / 消息。</summary>
 public sealed class LogcorePageRow
 {

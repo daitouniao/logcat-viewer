@@ -140,6 +140,31 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher
         finally { _gate.Release(); }
     }
 
+    /// <summary>
+    /// 在已装载源上开启查询：扫描同步完成，结果集固化在查询句柄内（design D2）。
+    /// 开启属于源上的调用，与源取页共用一把串行门；返回的查询句柄自带独立门。
+    /// </summary>
+    public LogcoreQuery OpenQuery(string filterJson)
+    {
+        ArgumentNullException.ThrowIfNull(filterJson);
+        var text = Marshal.StringToCoTaskMemUTF8(filterJson);
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                var code = _native.OpenQuery(Handle, text, out var query);
+                ThrowIfError(_native, code);
+                return new LogcoreQuery(_native, query);
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
+        }
+    }
+
     // 标记方法直接调 native、不进 _gate：页读取/解码慢路径不阻塞打标与重绘。
     // 线程契约（design D7）：标记方法与 Dispose / Free 由宿主同一线程串行调用，
     // 本类不提供标记方法与释放并发的保护。
@@ -270,7 +295,7 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher
         }
     }
 
-    static void ThrowIfError(Exports native, int code)
+    internal static void ThrowIfError(Exports native, int code)
     {
         if (code == LogcoreErrorCodes.Ok)
         {

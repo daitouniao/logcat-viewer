@@ -10,38 +10,58 @@ using Next.Interop;
 namespace Next.App.ViewModels;
 
 /// <summary>
-/// 主窗状态：打开文件 → plan/commit → 轮询事件至装载完成 → 行数与页供给就绪。
-/// 文案经 LocalizationService 取（Error.<CODE> 映射，design D4），语言切换时重建。
+/// 主窗状态：打开文件 → plan/commit → 轮询事件至装载完成 → 行数与页供给就绪；
+/// 过滤输入 → 后台查询 → 命中视图替换（过滤状态由 <see cref="FilterController"/> 承载）。
+/// 文案经 LocalizationService 取（Error.&lt;CODE&gt; 映射，design D4），语言切换时重建。
 /// </summary>
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     LogcoreSource? _source;
-    LogPageProvider? _provider;
-    string _statusKey = "Status.Ready";
-    object?[] _statusArgs = [];
+    IViewRowSource? _fullView;
+    IViewRowSource? _provider;
     ulong _totalRows;
+    ulong _viewRowCount;
+    string? _statusKey = "Status.Ready";
+    object?[] _statusArgs = [];
     CancellationTokenSource? _loadCts;
     readonly LocalizationService _loc;
+    readonly FilterController _filter;
     long _generation;
     LoadProgressView? _progress;
     string? _progressPath;
 
-    /// <summary>本地化服务可注入（design D10）：缺省取全局实例，测试注入独立实例。</summary>
-    public MainViewModel(LocalizationService? localization = null) =>
+    /// <summary>
+    /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
+    /// 缺省在已装载源上开启真实查询。
+    /// </summary>
+    public MainViewModel(LocalizationService? localization = null, Func<string, IQueryPageSource>? openQuery = null)
+    {
         _loc = localization ?? LocalizationService.Instance;
+        _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
+        _filter.Changed += OnFilterChanged;
+    }
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    public LogPageProvider? Provider
+    /// <summary>当前视图供给（全量视图或命中视图）。</summary>
+    public IViewRowSource? Provider
     {
         get => _provider;
         private set { _provider = value; Raise(); }
     }
 
+    /// <summary>文档记录行数（状态栏「共 N 行」；装载完成文案同源）。</summary>
     public ulong TotalRows
     {
         get => _totalRows;
-        private set { _totalRows = value; Raise(); }
+        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); }
+    }
+
+    /// <summary>当前视图总行数（滚动范围与命中测试依据）。</summary>
+    public ulong ViewRowCount
+    {
+        get => _viewRowCount;
+        private set { _viewRowCount = value; Raise(); }
     }
 
     /// <summary>状态栏文案：键经本地化 + 参数格式化；语言切换时自动重建。</summary>
@@ -65,7 +85,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     return template;
                 }
             }
-            var text = _loc[_statusKey];
+            if (_filter.HasError && FilterErrorText is { } error)
+            {
+                return error;
+            }
+            if (_filter.IsFiltering)
+            {
+                return _loc["Status.Filtering"];
+            }
+            var text = _statusKey is null ? "" : _loc[_statusKey];
             try
             {
                 return _statusArgs.Length == 0 ? text : string.Format(text, _statusArgs);
@@ -77,7 +105,61 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    /// <summary>计数区（右端固定）：命中数 / 文档行数 / 本次耗时；未过滤时为空。</summary>
+    public string CounterText
+    {
+        get
+        {
+            if (!_filter.IsActive || _filter.Elapsed is not { } elapsed)
+            {
+                return "";
+            }
+            var duration = FilterDuration.Format(elapsed, key => _loc[key]);
+            try
+            {
+                return string.Format(_loc["Filter.Counter"], _filter.HitCount, TotalRows, duration);
+            }
+            catch (FormatException)
+            {
+                return "";
+            }
+        }
+    }
+
+    /// <summary>过滤失败文案：已识别原因给具体说明，未识别错误码回退通用文案（design D8）。</summary>
+    public string? FilterErrorText =>
+        !_filter.HasError
+            ? null
+            : _filter.ErrorReasonKey is { } reason
+                ? string.Format(_loc["Error.FilterFailedReason"], _loc[reason])
+                : _loc["Error.FilterFailed"];
+
     public bool HasRows => TotalRows > 0;
+
+    /// <summary>过滤输入框 / 清除按钮可用性：无文档或查询进行中不可用。</summary>
+    public bool FilterEnabled => HasRows && !_filter.IsFiltering;
+
+    public bool IsFiltering => _filter.IsFiltering;
+
+    public bool IsFilterActive => _filter.IsActive;
+
+    /// <summary>过滤输入原文（生效后不回写；清除时清空）。</summary>
+    public string FilterText
+    {
+        get => _filter.Input;
+        set
+        {
+            if (_filter.Input == value)
+            {
+                return;
+            }
+            _filter.Input = value;
+            Raise();
+        }
+    }
+
+    /// <summary>过滤套用 / 清除后的滚动目标（视图行号）；窗口据此移动滚动条。</summary>
+    public event Action<long>? ScrollRequested;
 
     /// <summary>打开文件对话框 → 装载。窗口层提供 StorageProvider。</summary>
     public async Task OpenFileAsync(TopLevel topLevel)
@@ -104,7 +186,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             _loadCts?.Cancel();
             _loadCts = cts;
+            _fullView = null;
+            _filter.Reset();
             Provider = null;
+            ViewRowCount = 0;
             TotalRows = 0;
             generation = BeginLoad(path);
         });
@@ -126,7 +211,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 TotalRows = rows;
                 if (rows > 0)
                 {
-                    Provider = new LogPageProvider(outcome.Source, rows);
+                    _fullView = new LogPageProvider(outcome.Source, rows);
+                    ViewRowCount = rows;
+                    Provider = _fullView;
                     SetStatus("Status.Loaded", rows);
                 }
                 else
@@ -154,6 +241,49 @@ public sealed class MainViewModel : INotifyPropertyChanged
             AppStorage.Settings.RemoveRecentFiles([path]);
             await SetErrorAsync("Error.OpenFailed", e.Message);
         }
+    }
+
+    /// <summary>回车生效：返回套用 / 清除 / 无需变化 / 进行中，窗口据此决定焦点归属。</summary>
+    public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow)
+    {
+        var action = await _filter.ApplyAsync(anchorDocRow, TotalRows);
+        if (action == FilterAction.Applied)
+        {
+            SetStatus("");
+        }
+        else if (action == FilterAction.Cleared)
+        {
+            RestoreLoadedStatus();
+        }
+        return action;
+    }
+
+    /// <summary>Esc / 清除控件：恢复全量视图，返回结果供窗口交回焦点。</summary>
+    public FilterAction ClearFilter(long? visibleFirstDocRow)
+    {
+        var action = _filter.Clear(visibleFirstDocRow);
+        if (action == FilterAction.Cleared)
+        {
+            RestoreLoadedStatus();
+        }
+        return action;
+    }
+
+    /// <summary>命中视图首行未缓存时，套用锚点的回退值。</summary>
+    public long LastAppliedAnchorDocRow => _filter.AppliedAnchorDocRow;
+
+    /// <summary>测试 seam：过滤状态机（不经文件装载即可驱动）。</summary>
+    internal FilterController Filter => _filter;
+
+    /// <summary>测试 seam：直接挂载一个已装载文档的视图（真实装载流程走 core）。</summary>
+    internal void AttachDocumentForTest(IViewRowSource fullView, ulong rows)
+    {
+        _filter.Reset();
+        _fullView = fullView;
+        TotalRows = rows;
+        ViewRowCount = rows;
+        Provider = fullView;
+        SetStatus("Status.Loaded", rows);
     }
 
     async Task SetErrorAsync(string key, params object?[] args)
@@ -195,6 +325,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(StatusText));
     }
 
+    /// <summary>清除过滤后消息区回到装载完成信息（spec 清除过滤与恢复位置）。</summary>
+    void RestoreLoadedStatus()
+    {
+        if (TotalRows > 0)
+        {
+            SetStatus("Status.Loaded", TotalRows);
+        }
+        else if (_fullView is not null)
+        {
+            SetStatus("Status.Empty");
+        }
+    }
+
     /// <summary>复制成功：状态栏「已复制 N 行」（选中记录数，当前区域千分位）。</summary>
     public void ShowCopied(long rows) => SetStatus("Status.Copied", rows);
 
@@ -204,9 +347,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>剪贴板写入失败：应用保持可用。</summary>
     public void ShowCopyClipboardFailed() => SetStatus("Status.CopyClipboardFailed");
 
+    void OnFilterChanged()
+    {
+        Provider = _filter.View ?? _fullView;
+        ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
+        Raise(nameof(FilterText));
+        Raise(nameof(FilterEnabled));
+        Raise(nameof(IsFiltering));
+        Raise(nameof(IsFilterActive));
+        Raise(nameof(StatusText));
+        Raise(nameof(CounterText));
+        Raise(nameof(FilterErrorText));
+        if (_filter.ConsumeScrollRow() is { } row)
+        {
+            ScrollRequested?.Invoke(row);
+        }
+    }
+
+    IQueryPageSource OpenQueryFromSource(string filterJson) =>
+        (_source ?? throw new InvalidOperationException("未装载日志源")).OpenQuery(filterJson);
+
     void Raise([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
-    /// <summary>语言切换后重建状态栏文案（界面其余部分由绑定自动刷新）。</summary>
-    public void RefreshStatusOnLanguageChanged() => Raise(nameof(StatusText));
+    /// <summary>语言切换后重建状态栏与计数区文案（界面其余部分由绑定自动刷新）。</summary>
+    public void RefreshStatusOnLanguageChanged()
+    {
+        Raise(nameof(StatusText));
+        Raise(nameof(CounterText));
+        Raise(nameof(FilterErrorText));
+    }
 }

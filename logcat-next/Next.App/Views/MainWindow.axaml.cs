@@ -29,6 +29,7 @@ public partial class MainWindow : Window
     readonly SelectionGesture _gesture;
     readonly ColumnLayout _layout = AppStorage.Settings.Layout;
     readonly List<SeparatorSlot> _separators = new();
+    readonly ImeCommitSuppressor _imeSuppressor = new();
     bool _copying;
     int _dragColumn = -1;
     double _dragStartX;
@@ -53,7 +54,16 @@ public partial class MainWindow : Window
         Scroller.AddHandler(Gestures.DoubleTappedEvent, OnLogDoubleTapped,
             RoutingStrategies.Bubble, handledEventsToo: true);
         SizeChanged += (_, _) => UpdateViewport();
+        FilterCanvas.SizeChanged += (_, _) => LayoutFilterBox();
         KeyDown += OnKeyDown;
+        // 输入框内的回车 / Esc 走隧道阶段先于文本框处理；输入法组合期间不触发（design D10）
+        FilterBox.AddHandler(KeyDownEvent, OnFilterBoxKeyDown, RoutingStrategies.Tunnel);
+        if (OperatingSystem.IsWindows())
+        {
+            // Avalonia #20036：IME 组合提交后 DefWindowProc 补发 WM_IME_CHAR，丢弃重复字符
+            Win32Properties.AddWndProcHookCallback(this, OnWndProcHook);
+        }
+        _vm.ScrollRequested += OnScrollRequested;
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         AppStorage.Settings.RecentFilesChanged += OnRecentFilesChanged;
@@ -72,6 +82,18 @@ public partial class MainWindow : Window
         {
             Avalonia.Controls.Canvas.SetLeft(_separators[i].Hit, _layout.Start(i + 1) - SeparatorHitWidth / 2);
         }
+        LayoutFilterBox();
+    }
+
+    /// <summary>过滤框与 Message 列同左同宽：左端对齐正文文本起点，宽度取正文列宽减同侧内边距。</summary>
+    void LayoutFilterBox()
+    {
+        var available = FilterCanvas.Bounds.Width;
+        var left = LogCanvas.TextPadding
+            + _layout.Start(ColumnLayout.ColumnCount - 1);
+        var width = Math.Max(0, _layout.MessageWidth(available) - LogCanvas.TextPadding);
+        Avalonia.Controls.Canvas.SetLeft(FilterBox, left);
+        FilterBox.Width = width;
     }
 
     /// <summary>6 条列边界的透明命中区与 1 DIP 分隔线（design D5）。</summary>
@@ -206,8 +228,8 @@ public partial class MainWindow : Window
     void UpdateViewport()
     {
         Canvas.ViewportHeight = Scroller.Viewport.Height;
-        // 虚拟内容高度 = 行数 × 行高；行数变化或装载完成后重算
-        ScrollSpace.Height = _vm.TotalRows > 0 ? _vm.TotalRows * RowHeight : 0;
+        // 虚拟内容高度 = 当前视图行数 × 行高（命中视图的滚动范围与命中数一致）
+        ScrollSpace.Height = _vm.ViewRowCount > 0 ? _vm.ViewRowCount * RowHeight : 0;
     }
 
     void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -216,9 +238,10 @@ public partial class MainWindow : Window
         {
             // 重新装载 / 结果集变化：清空选择与锚点，不残留指向旧记录的选择（spec 行选择）
             _gesture.Reset();
-            if (_vm.Provider is not null)
+            // 装载完成后焦点交回日志区；套用过滤时焦点留在输入框（design D7/D10）
+            if (_vm.Provider is not null && !_vm.IsFilterActive && !FilterBox.IsKeyboardFocusWithin)
             {
-                Scroller.Focus();   // 装载完成后焦点交回日志区
+                Scroller.Focus();
             }
         }
         Dispatcher.UIThread.Post(UpdateViewport);
@@ -226,6 +249,18 @@ public partial class MainWindow : Window
 
     async void OnKeyDown(object? sender, KeyEventArgs e)
     {
+        // 焦点在过滤输入框：日志快捷键一律让位（含 Ctrl+C / Ctrl+A / 方向键 / Ctrl+End），
+        // 回车与 Esc 已由隧道处理器接管（design D10）
+        if (FilterBox.IsKeyboardFocusWithin)
+        {
+            return;
+        }
+        if (e.Key == Key.Escape && !_vm.IsFiltering)
+        {
+            ClearFilterAndFocus();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.End && e.KeyModifiers.HasFlag(KeyModifiers.Control) && Scroller.Extent.Height > 0)
         {
             // 跳转文件尾部：滚动到最大偏移，画布按新视口取尾页
@@ -337,9 +372,120 @@ public partial class MainWindow : Window
         Scroller.Offset.Y,
         point.Y,
         RowHeight,
-        _vm.TotalRows > (ulong)long.MaxValue ? long.MaxValue : (long)_vm.TotalRows,
+        _vm.ViewRowCount > (ulong)long.MaxValue ? long.MaxValue : (long)_vm.ViewRowCount,
         point.X,
         Scroller.Viewport.Width);
+
+    // ── 过滤行与状态栏（design D7/D10） ──
+
+    nint OnWndProcHook(nint hWnd, uint message, nint wParam, nint lParam, ref bool handled)
+    {
+        if (_imeSuppressor.ShouldHandle(message, lParam))
+        {
+            handled = true;
+        }
+        return 0;
+    }
+
+    void OnFilterBoxKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.ImeProcessed)
+        {
+            return;   // 输入法组合期间：回车确认候选、Esc 取消候选，不触发过滤
+        }
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            _ = ApplyFilterFromInputAsync();
+        }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            ClearFilterAndFocus();
+        }
+    }
+
+    async Task ApplyFilterFromInputAsync()
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_vm.FilterText))
+        {
+            // 空输入回车按清除处理，与 Esc 一致（含焦点交回日志区）
+            ClearFilterAndFocus();
+            return;
+        }
+        var action = await _vm.ApplyFilterAsync(CurrentAnchorDocRow());
+        if (action == FilterAction.Cleared)
+        {
+            Scroller.Focus();   // 空输入回车按清除处理，焦点交回日志区
+        }
+    }
+
+    void ClearFilterAndFocus()
+    {
+        if (_vm.IsFiltering)
+        {
+            return;
+        }
+        _vm.ClearFilter(VisibleFirstDocRow());
+        Scroller.Focus();
+    }
+
+    /// <summary>套用过滤的锚点：当前可见首行对应的文档行号（命中视图未缓存时回退上次锚点）。</summary>
+    long CurrentAnchorDocRow()
+    {
+        var provider = _vm.Provider;
+        if (provider is null || provider.TotalRows == 0)
+        {
+            return 0;
+        }
+        var firstVisible = Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, (long)provider.TotalRows - 1);
+        if (!_vm.IsFilterActive)
+        {
+            return firstVisible;   // 全量视图：视图行号即文档行号
+        }
+        return provider.TryGetCachedRow(firstVisible)?.Ord ?? _vm.LastAppliedAnchorDocRow;
+    }
+
+    /// <summary>清除过滤的锚点：当前可见首行的源文件行号；空命中视图返回 null（回到套用前锚点）。</summary>
+    long? VisibleFirstDocRow()
+    {
+        var provider = _vm.Provider;
+        if (provider is null || provider.TotalRows == 0)
+        {
+            return null;
+        }
+        var firstVisible = Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, (long)provider.TotalRows - 1);
+        if (!_vm.IsFilterActive)
+        {
+            return firstVisible;
+        }
+        return provider.TryGetCachedRow(firstVisible)?.Ord;
+    }
+
+    void OnScrollRequested(long row)
+    {
+        void Apply()
+        {
+            UpdateViewport();
+            var max = Math.Max(0, Scroller.Extent.Height - Scroller.Viewport.Height);
+            Scroller.Offset = new Vector(Scroller.Offset.X, Math.Clamp(row * RowHeight, 0, max));
+        }
+        // 等布局按新视图行数算出滚动范围后再定位，避免被旧 extent 夹住
+        Dispatcher.UIThread.Post(Apply, DispatcherPriority.Loaded);
+    }
+
+    void OnChromeWheel(object? sender, PointerWheelEventArgs e)
+    {
+        // 悬停在过滤行 / 状态栏时，滚轮目标仍是日志列表
+        var max = Math.Max(0, Scroller.Extent.Height - Scroller.Viewport.Height);
+        var y = Math.Clamp(Scroller.Offset.Y - e.Delta.Y * RowHeight * 3, 0, max);
+        Scroller.Offset = new Vector(Scroller.Offset.X, y);
+        e.Handled = true;
+    }
 
     /// <summary>事件是否源自滚动条（含滑块）：覆盖式滚动条不占视口宽度，需按源判断。</summary>
     static bool FromScrollBar(object? source)
