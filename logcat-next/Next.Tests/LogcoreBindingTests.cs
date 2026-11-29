@@ -15,6 +15,10 @@ public class LogcoreBindingTests
         Assert.NotNull(exports);
         Assert.NotNull(exports.Plan);
         Assert.NotNull(exports.Page);
+        Assert.NotNull(exports.QueryExport);
+        Assert.NotNull(exports.ExportPollEvents);
+        Assert.NotNull(exports.ExportCancel);
+        Assert.NotNull(exports.ExportFree);
         Assert.False(string.IsNullOrWhiteSpace(LogcoreLibrary.LoadedPath));
     }
 

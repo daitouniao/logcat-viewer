@@ -103,6 +103,31 @@ public sealed class LogcoreQuery : IQueryPageSource, IDisposable
         }
     }
 
+    /// <summary>
+    /// 发起导出：目标路径为绝对路径，写盘在后台线程进行；受理即返。
+    /// 失败抛 <see cref="LogcoreException"/> 且不产生作业。
+    /// </summary>
+    public LogcoreExportJob Export(string path, bool overwrite)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        var text = Marshal.StringToCoTaskMemUTF8(path);
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                var code = _native.QueryExport(Handle, text, overwrite ? 1 : 0, out var job);
+                LogcoreSource.ThrowIfError(_native, code);
+                return new LogcoreExportJob(_native, job);
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
+        }
+    }
+
     /// <summary>释放查询句柄：幂等；不持有源句柄，无需先关源。</summary>
     public void Free()
     {

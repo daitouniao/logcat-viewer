@@ -106,6 +106,72 @@ public sealed class LogcoreEvent
     }
 }
 
+/// <summary>导出事件：progress / warning / done / cancelled / error；终态恰一条且最后。</summary>
+public sealed class LogcoreExportEvent
+{
+    public string Type { get; init; } = "";
+    public ulong? WrittenRows { get; init; }
+    public ulong? TotalRows { get; init; }
+    public ulong? Rows { get; init; }
+    public ulong? Bytes { get; init; }
+    public string? Kind { get; init; }
+    public int? Code { get; init; }
+    public IReadOnlyDictionary<string, JsonElement>? Params { get; init; }
+
+    public bool IsTerminal => Type is "done" or "cancelled" or "error";
+
+    public static LogcoreExportEvent Parse(JsonElement root)
+    {
+        var type = root.GetProperty("type").GetString()!;
+        return type switch
+        {
+            "progress" => new LogcoreExportEvent
+            {
+                Type = type,
+                WrittenRows = root.GetProperty("writtenRows").GetUInt64(),
+                TotalRows = root.GetProperty("totalRows").GetUInt64(),
+            },
+            "warning" => new LogcoreExportEvent
+            {
+                Type = type,
+                Kind = root.GetProperty("kind").GetString(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
+            },
+            "done" => new LogcoreExportEvent
+            {
+                Type = type,
+                Rows = root.GetProperty("rows").GetUInt64(),
+                Bytes = root.GetProperty("bytes").GetUInt64(),
+            },
+            "cancelled" => new LogcoreExportEvent
+            {
+                Type = type,
+                WrittenRows = root.GetProperty("writtenRows").GetUInt64(),
+            },
+            "error" => new LogcoreExportEvent
+            {
+                Type = type,
+                Code = root.GetProperty("code").GetInt32(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
+            },
+            _ => new LogcoreExportEvent { Type = type },
+        };
+    }
+
+    static IReadOnlyDictionary<string, JsonElement> ParseParams(JsonElement p)
+    {
+        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var item in p.EnumerateObject())
+            {
+                result[item.Name] = item.Value.Clone();
+            }
+        }
+        return result;
+    }
+}
+
 /// <summary>
 /// 一页解码结果：行模型与页头记录的首行结果集序号 <see cref="FirstOrd"/>。
 /// 空页的序号按 core 约定为 0（页头第 4 字段）。
