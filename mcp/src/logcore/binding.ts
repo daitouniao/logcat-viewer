@@ -46,7 +46,7 @@ export class EngineUnavailableError extends Error {
 }
 
 interface Slot {
-  kind: 'source' | 'query';
+  kind: 'source' | 'query' | 'export';
   handle: unknown;
 }
 
@@ -60,9 +60,10 @@ export class LogcoreBinding {
   private constructor(lib: LogcoreLib) {
     this.lib = lib;
 
-    // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> 裸指针。
+    // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> / Box<ExportJob> 裸指针。
     const SourceHandle = koffi.pointer('SourceHandle', koffi.opaque());
     const QueryHandle = koffi.pointer('QueryHandle', koffi.opaque());
+    const ExportJob = koffi.pointer('ExportJob', koffi.opaque());
     // 引擎堆分配字符串：转换后自动经 logcore_free_string 释放。
     const freeString = lib.func('void logcore_free_string(void *ptr)');
     const LogcoreStr = koffi.disposable('LogcoreStr', 'str', (ptr: unknown) => freeString(ptr));
@@ -99,6 +100,14 @@ export class LogcoreBinding {
         'int32_t logcore_query_page_backward(QueryHandle *query, int64_t end, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
       freeQuery: lib.func('int32_t logcore_free_query(QueryHandle *query)'),
+      queryExport: lib.func(
+        'int32_t logcore_query_export(QueryHandle *query, const char *path, int32_t overwrite, _Out_ ExportJob *out_job)',
+      ),
+      exportPollEvents: lib.func(
+        'int32_t logcore_export_poll_events(ExportJob *job, _Out_ LogcoreStr *out_json)',
+      ),
+      exportCancel: lib.func('int32_t logcore_export_cancel(ExportJob *job)'),
+      exportFree: lib.func('int32_t logcore_export_free(ExportJob *job)'),
       freeHandle: lib.func('int32_t logcore_free_handle(SourceHandle *handle)'),
       takeLastError: lib.func('int32_t logcore_take_last_error(_Out_ LogcoreStr *out_json)'),
       shutdown: lib.func('int32_t logcore_shutdown()'),
@@ -366,6 +375,45 @@ export class LogcoreBinding {
     }
   }
 
+  // ── 导出作业（design D2：槽位经 disposeAll 兜底，正常路径单次调用内释放） ──
+
+  /**
+   * query_export：查询结果集上受理导出作业，返回作业槽位。受理守卫
+   * （路径/覆盖/源文件目标）由引擎同步校验，拒绝抛映射错误（InvalidArg）。
+   */
+  queryExport(querySlot: SlotId, path: string, overwrite: boolean): SlotId {
+    const outJob = [null];
+    this.invoke('queryExport', this.slotHandle(querySlot, 'query'), path, overwrite ? 1 : 0, outJob);
+    const jobSlot = this.nextSlot++;
+    this.slots.set(jobSlot, { kind: 'export', handle: outJob[0] });
+    return jobSlot;
+  }
+
+  /** export_poll_events：取走待处理导出事件数组（空数组表示暂无新事件）。 */
+  exportPollEvents(jobSlot: SlotId): Array<Record<string, unknown>> {
+    const out = [null];
+    this.invoke('exportPollEvents', this.slotHandle(jobSlot, 'export'), out);
+    const parsed: unknown = JSON.parse(String(out[0]));
+    return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+  }
+
+  /** export_cancel：置位即返回，终态事件由工作线程上报；对终态作业幂等。 */
+  exportCancel(jobSlot: SlotId): void {
+    this.invoke('exportCancel', this.slotHandle(jobSlot, 'export'));
+  }
+
+  /** export_free：作业槽位收回；释放即取消并等待写盘停止；幂等。 */
+  exportFree(jobSlot: SlotId): void {
+    const entry = this.slots.get(jobSlot);
+    if (entry === undefined || entry.kind !== 'export') return;
+    this.slots.delete(jobSlot);
+    try {
+      this.fn('exportFree')(entry.handle);
+    } catch {
+      // 引擎侧已不可释放时忽略，槽位不再复用。
+    }
+  }
+
   /** 引擎全局收尾（进程退出前调用；引擎是否仍有活动句柄均可安全调用）。 */
   shutdown(): void {
     try {
@@ -375,15 +423,17 @@ export class LogcoreBinding {
     }
   }
 
-  /** 释放全部残余槽位（会话收尾兜底）。 */
+  /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */
   disposeAll(): void {
     for (const [slot, entry] of [...this.slots.entries()]) {
       try {
         if (entry.kind === 'source') {
           this.fn('close')(entry.handle);
           this.fn('freeHandle')(entry.handle);
-        } else {
+        } else if (entry.kind === 'query') {
           this.fn('freeQuery')(entry.handle);
+        } else {
+          this.fn('exportFree')(entry.handle);
         }
       } catch {
         // 逐槽清理，单个失败不影响其余。

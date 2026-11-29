@@ -82,7 +82,8 @@ export const rowsToolDescription =
   'paging all rows. Each row carries its line number, level, pid/tid, tag, the raw line ' +
   'text and "marked" (whether the row carries a mark). Message text longer than the server ' +
   'limit is truncated and flagged ("truncated": true with "originalLength"). To read the ' +
-  'surrounding lines of a specific hit, prefer the "context" tool. Page size defaults to ' +
+  'surrounding lines of a specific hit, prefer the "context" tool; to write a hit set to a ' +
+  'file when it is too large to page, use "export". Page size defaults to ' +
   '500 and is capped at 2000.';
 
 /** 截断单行消息文本并追加显式标记（design D7：截断必须可观察）。

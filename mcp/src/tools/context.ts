@@ -46,7 +46,8 @@ export const contextToolDescription =
   'text longer than the server limit is truncated and flagged) plus "anchor", the actual ' +
   '"windowStart"/"windowEnd" after ' +
   'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +
-  'around a hit found via "search".';
+  'around a hit found via "search". To write a result set to a file instead of reading it ' +
+  'in chat, use "export".';
 
 export function createContextTool(manager: DocumentManager): {
   name: string;

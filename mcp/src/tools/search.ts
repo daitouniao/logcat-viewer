@@ -13,6 +13,12 @@ export const searchOutputSchema = z.object({
 
 export type SearchOutput = z.infer<typeof searchOutputSchema>;
 
+/**
+ * 引擎过滤 JSON 的共享形状（search 与 export 共用，design D7）：按列分键，
+ * 原样透传引擎，不做形状改写。
+ */
+export const logFilterSchema = z.record(z.string(), z.unknown());
+
 export const searchInputSchema = z.object({
   /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
   doc: z.string().optional(),
@@ -23,7 +29,7 @@ export const searchInputSchema = z.object({
    * `{"msg":{"values":["ANR"],"mode":"substring","case":false}}`），
    * 本服务端原样透传，不做形状改写。空条件会被拒绝。
    */
-  query: z.record(z.string(), z.unknown()),
+  query: logFilterSchema,
 });
 
 export const searchToolTitle = 'Count matching log rows';
@@ -43,7 +49,8 @@ export const searchToolDescription =
   'The query must contain at least one valid condition: an empty query ' +
   'or one whose every column is empty is rejected with an error (total row count is ' +
   'available via "list"). Invalid regexes are rejected by the engine and surfaced as errors. ' +
-  'This tool returns only a count — no row text; use "rows" to read matching lines.';
+  'This tool returns only a count — no row text; use "rows" to read matching lines, ' +
+  'or "export" to write matching rows to a file when the result set is too large to page.';
 
 /**
  * 有效条件判定（design D1：与引擎判空谓词逐键一致，`crates/core/src/filter.rs`
