@@ -350,6 +350,7 @@ fn last_used(meta: &fs::Metadata) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::Encoding;
     use crate::error::INVALID_ARG;
     use crate::identity::{Identity, FILETIME_UNIX_EPOCH_TICKS};
     use crate::locks;
@@ -551,15 +552,15 @@ mod tests {
         let entry_len = encode(&id(), &payload, FORMAT_VERSION).len() as u64;
         let store = CacheStore::new(cache.clone(), 1 << 30, entry_len * 2);
         let src = "C:\\logs\\shared.log".to_string();
-        assert!(store.save(&src, Some(&id()), &id(), &payload));
-        store.mark_in_use(&src);
+        assert!(store.save(&src, Some(&id()), &id(), &payload, Encoding::Utf8));
+        store.mark_in_use(&src, Encoding::Utf8);
 
         // 维护以空在用集合运行：其他所有者的在用条目可被回收
         let stats = run(&cache, &temp, DEFAULT_ENTRY_LIMIT, entry_len / 2);
         assert_eq!(stats.evicted, 1);
         assert_eq!(stats.kept, 0);
-        assert!(!store.entry_path(&src).exists());
-        store.unmark_in_use(&src);
+        assert!(!store.entry_path(&src, Encoding::Utf8).exists());
+        store.unmark_in_use(&src, Encoding::Utf8);
     }
 
     #[test]

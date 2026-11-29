@@ -6,6 +6,7 @@
 
 pub mod crash;
 pub mod descriptor;
+pub mod encoding;
 pub mod error;
 pub mod events;
 pub mod export;

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{json, Value};
 
 use crate::descriptor::{Descriptor, LoadMode, Route};
+use crate::encoding::{self, Encoding};
 use crate::error::{
     io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, FAILED, INTERNAL, INVALID_STATE,
     IO_ERROR, NOT_FOUND, PROXY_DISCONNECT, STOPPED, UNSUPPORTED_FORMAT,
@@ -213,11 +214,16 @@ struct Inner {
     route: Route,
     plan: Value,
     plan_identity: Option<Identity>,
+    /// plan 阶段的编码判定；`None` 表示嗅探窗口不可读，装载开始时补定。
+    plan_encoding: Option<Encoding>,
+    /// 装载时定值的源编码（页/过滤/导出共用）；采集源恒 `Utf8`。
+    encoding: Encoding,
     direct_error: Option<CoreError>,
     lease: Option<ProxyLease>,
     cache: Option<Arc<CacheStore>>,
     cache_hit: Option<Header>,
-    cache_marked: bool,
+    /// 已登记在用的缓存条目所用编码（注销时须用同一键）。
+    cache_marked: Option<Encoding>,
     descriptor: Option<Descriptor>,
     payload: Option<Arc<Payload>>,
     /// 装载时的只读源句柄：身份采集、整份读取与后续页读取共用，绑定原文件对象。
@@ -285,6 +291,7 @@ struct PendingSave {
     before: Identity,
     after: Identity,
     payload: Arc<Payload>,
+    encoding: Encoding,
 }
 
 /// 一个活动源句柄。`shared` 供装载/消化线程与轮询路径共享；
@@ -346,6 +353,7 @@ impl SourceHandle {
         let mut inner = new_inner(req.clone());
         if req.kind == Kind::Device {
             inner.route = Route::DeviceStream;
+            inner.plan_encoding = Some(Encoding::Utf8);
             inner.plan = json!({ "route": "DeviceStream", "estimatedSize": Value::Null });
             return Ok(Box::new(SourceHandle::new(inner)));
         }
@@ -376,6 +384,11 @@ impl SourceHandle {
                             if !probe::sample_is_text(&sample, req.options.probe_threshold) {
                                 return Err(reject_unsupported("Binary"));
                             }
+                            inner.plan_encoding = Some(encoding_from_window(
+                                &sample,
+                                req.options.probe_window_bytes,
+                                &open_path,
+                            ));
                             looks_text = true;
                         }
                         // 读窗口失败不作为非文本证据：Auto 回退代理、Off 继续直读
@@ -421,8 +434,14 @@ impl SourceHandle {
                     cfg.entry_limit_bytes,
                     cfg.dir_limit_bytes,
                 ));
-                inner.cache_hit = store.probe_header(&display, &identity);
-                inner.cache_marked = inner.cache_hit.is_some();
+                // 编码不可知（嗅探窗口读失败）时不探测：装载开始重判编码后再落盘，
+                // 避免按 Utf8 键登记、注销时键不一致。
+                if let Some(enc) = inner.plan_encoding {
+                    inner.cache_hit = store.probe_header(&display, &identity, enc);
+                    if inner.cache_hit.is_some() {
+                        inner.cache_marked = Some(enc);
+                    }
+                }
                 inner.cache = Some(store);
             }
             inner.plan = json!({ "route": "LocalDirect", "estimatedSize": size });
@@ -517,7 +536,8 @@ impl SourceHandle {
                 }
             }
         } else {
-            inner.descriptor = Some(Descriptor::skeleton(
+            let encoding = inner.plan_encoding.unwrap_or(Encoding::Utf8);
+            let mut desc = Descriptor::skeleton(
                 Route::LocalDirect,
                 inner.plan_identity.clone(),
                 if inner.cache_hit.is_some() {
@@ -528,7 +548,10 @@ impl SourceHandle {
                 Some(display),
                 open_path,
                 None,
-            ));
+            );
+            desc.encoding = encoding;
+            inner.encoding = encoding;
+            inner.descriptor = Some(desc);
         }
         self.shared.progress.set_stage(Stage::Opening, None);
         self.set_state(State::Committing);
@@ -754,7 +777,9 @@ impl SourceHandle {
     }
 
     /// 查询开启取装载快照：状态门禁走 `Op::OpenQuery`，返回共享索引、只读源句柄与实时标记集合。
-    pub(crate) fn query_snapshot(&self) -> CoreResult<(Arc<Payload>, Arc<File>, String, Arc<Marks>)> {
+    pub(crate) fn query_snapshot(
+        &self,
+    ) -> CoreResult<(Arc<Payload>, Arc<File>, String, Arc<Marks>, Encoding)> {
         state::check(self.state(), Op::OpenQuery)?;
         let g = self.inner.lock().unwrap();
         let payload = g
@@ -766,7 +791,7 @@ impl SourceHandle {
             .clone()
             .ok_or_else(|| CoreError::new(INVALID_STATE))?;
         let display = g.request.path.clone().unwrap_or_default();
-        Ok((payload, file, display, Arc::clone(&self.marks)))
+        Ok((payload, file, display, Arc::clone(&self.marks), g.encoding))
     }
 
     /// 取页（布局 v1 字节）：状态门禁先于参数校验；条数上限 `MAX_PAGE_ROWS`。
@@ -784,7 +809,7 @@ impl SourceHandle {
     /// 取页并按布局 v1 编码；`start` / `count` 由入口完成校验。
     /// 整份 `Payload` 与源句柄在锁内取 `Arc`，读文本在锁外进行。
     fn read_page(&self, start: usize, count: usize) -> CoreResult<Vec<u8>> {
-        let (payload, file, display) = {
+        let (payload, file, display, encoding) = {
             let g = self.inner.lock().unwrap();
             let payload = g
                 .payload
@@ -794,10 +819,24 @@ impl SourceHandle {
                 .source_file
                 .clone()
                 .ok_or_else(|| CoreError::new(INVALID_STATE))?;
-            (payload, file, g.request.path.clone().unwrap_or_default())
+            (
+                payload,
+                file,
+                g.request.path.clone().unwrap_or_default(),
+                g.encoding,
+            )
         };
         let result = ResultSet::identity(payload.row_count() as u32);
-        page::read_page_bytes(&result, &payload, &file, &display, &self.marks, start, count)
+        page::read_page_bytes(
+            &result,
+            &payload,
+            &file,
+            &display,
+            &self.marks,
+            encoding,
+            start,
+            count,
+        )
     }
 
     /// 标记一行：状态门禁先于参数校验；越界行不改集合。
@@ -977,11 +1016,13 @@ fn new_inner(req: Request) -> Inner {
         route: Route::LocalDirect,
         plan: Value::Null,
         plan_identity: None,
+        plan_encoding: None,
+        encoding: Encoding::Utf8,
         direct_error: None,
         lease: None,
         cache: None,
         cache_hit: None,
-        cache_marked: false,
+        cache_marked: None,
         descriptor: None,
         payload: None,
         source_file: None,
@@ -1017,11 +1058,11 @@ fn cleanup_resources(inner: &mut Inner) {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(locks::marker_path(&path));
     }
-    if inner.cache_marked {
+    if let Some(enc) = inner.cache_marked {
         if let (Some(store), Some(path)) = (inner.cache.clone(), inner.request.path.clone()) {
-            store.unmark_in_use(&path);
+            store.unmark_in_use(&path, enc);
         }
-        inner.cache_marked = false;
+        inner.cache_marked = None;
     }
 }
 
@@ -1067,13 +1108,14 @@ fn stream_load(
     file: &File,
     display: &str,
     limit: u64,
+    encoding: Encoding,
     chunk_sizes: (usize, usize),
     progress: &Progress,
     cancelled: &dyn Fn() -> bool,
     pause: &dyn Fn(),
     publish: &dyn Fn(Vec<Arc<Segment>>),
 ) -> CoreResult<(Payload, Vec<Arc<Segment>>)> {
-    let mut store = Store::new();
+    let mut store = Store::with_encoding(encoding);
     let mut feeder = LineFeeder::new();
     // 首块至少 3 字节，保证首行 BOM 判定不跨空转
     let mut block = chunk_sizes.0.max(3);
@@ -1148,12 +1190,32 @@ fn check_cancel_hook(shared: &Shared) -> impl Fn() -> bool + '_ {
     move || shared.cancelled.load(Ordering::SeqCst)
 }
 
+/// 由 plan 嗅探样本判定编码（design D2）：样本已覆盖判定窗口或已到 EOF 时直接判定，
+/// 否则按固定窗口补读一次；补读失败按 `Utf8`。
+fn encoding_from_window(sample: &[u8], probe_window: usize, open_path: &str) -> Encoding {
+    if sample.len() >= encoding::SAMPLE_BYTES {
+        return encoding::detect(&sample[..encoding::SAMPLE_BYTES]);
+    }
+    if sample.len() < probe_window {
+        return encoding::detect(sample);
+    }
+    match File::open(open_path) {
+        Ok(f) => match f.metadata() {
+            Ok(m) => encoding::read_sample(&f, m.len())
+                .map(|s| encoding::detect(&s))
+                .unwrap_or(Encoding::Utf8),
+            Err(_) => Encoding::Utf8,
+        },
+        Err(_) => Encoding::Utf8,
+    }
+}
+
 fn load_local(
     inner: &Arc<Mutex<Inner>>,
     shared: &Arc<Shared>,
     marks: &Arc<Marks>,
 ) -> CoreResult<()> {
-    let (display, open_path, plan_identity, cache, cache_hit) = {
+    let (display, open_path, plan_identity, plan_encoding, cache, cache_hit) = {
         let mut g = inner.lock().unwrap();
         let display = g.request.path.clone().unwrap();
         let open_path = open_path_for(&display);
@@ -1161,6 +1223,7 @@ fn load_local(
             display,
             open_path,
             g.plan_identity.clone(),
+            g.plan_encoding,
             g.cache.clone(),
             g.cache_hit.take(),
         )
@@ -1171,18 +1234,31 @@ fn load_local(
     check_cancel(shared)?;
 
     let changed = plan_identity.as_ref() != Some(&identity);
-    if changed {
+    // 身份不变时沿用 plan 判定；文件已变或 plan 窗口不可读时，装载开始按固定窗口补定一次。
+    let encoding = match plan_encoding {
+        Some(enc) if !changed => enc,
+        _ => encoding::read_sample(&file, identity.size)
+            .map(|s| encoding::detect(&s))
+            .unwrap_or(Encoding::Utf8),
+    };
+    {
         let mut g = inner.lock().unwrap();
+        g.encoding = encoding;
         if let Some(desc) = g.descriptor.as_mut() {
-            desc.identity = Some(identity.clone());
-            desc.load_mode = LoadMode::Progressive;
+            desc.encoding = encoding;
+            if changed {
+                desc.identity = Some(identity.clone());
+                desc.load_mode = LoadMode::Progressive;
+            }
         }
     }
     let hit = if changed { None } else { cache_hit };
 
     let decoded = match hit {
         Some(_header) => {
-            let loaded = cache.as_ref().and_then(|store| store.load(&display, &identity));
+            let loaded = cache
+                .as_ref()
+                .and_then(|store| store.load(&display, &identity, encoding));
             if loaded.is_none() {
                 // 头部完好但列数据损坏：静默降级完整解析，并把装载模式更新为分块渐进（仅此一次）
                 let mut g = inner.lock().unwrap();
@@ -1196,7 +1272,7 @@ fn load_local(
     };
     let (payload, doc_size, pending) = match decoded {
         Some(payload) => (Arc::new(payload), identity.size, None),
-        None => parse_source(inner, shared, &display, &file, &identity, &cache)?,
+        None => parse_source(inner, shared, &display, &file, &identity, encoding, &cache)?,
     };
 
     check_cancel(shared)?;
@@ -1219,6 +1295,7 @@ fn parse_source(
     display: &str,
     file: &File,
     identity: &Identity,
+    encoding: Encoding,
     cache: &Option<Arc<CacheStore>>,
 ) -> CoreResult<(Arc<Payload>, u64, Option<PendingSave>)> {
     enter_stage(shared, Stage::Indexing, Some(identity.size));
@@ -1226,6 +1303,7 @@ fn parse_source(
         file,
         display,
         identity.size,
+        encoding,
         shared.chunk_sizes(),
         &shared.progress,
         &check_cancel_hook(shared),
@@ -1238,9 +1316,9 @@ fn parse_source(
     if let (Some(store), Ok(after)) = (cache, Identity::capture_file(file)) {
         {
             let mut g = inner.lock().unwrap();
-            if !g.cache_marked {
-                store.mark_in_use(display);
-                g.cache_marked = true;
+            if g.cache_marked.is_none() {
+                store.mark_in_use(display, encoding);
+                g.cache_marked = Some(encoding);
             }
         }
         pending = Some(PendingSave {
@@ -1249,6 +1327,7 @@ fn parse_source(
             before: identity.clone(),
             after,
             payload: Arc::clone(&payload),
+            encoding,
         });
     }
     Ok((payload, identity.size, pending))
@@ -1299,17 +1378,29 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()>
             return Err(reject_unsupported("Binary"));
         }
     }
-    let file = Arc::new(file);
     let size = file
         .metadata()
         .map_err(|e| io_error(dest_display.clone(), &e))?
         .len();
+    // 代理源在暂存完成后、建文档前判定编码。
+    let encoding = encoding::read_sample(&file, size)
+        .map(|s| encoding::detect(&s))
+        .unwrap_or(Encoding::Utf8);
+    {
+        let mut g = inner.lock().unwrap();
+        g.encoding = encoding;
+        if let Some(desc) = g.descriptor.as_mut() {
+            desc.encoding = encoding;
+        }
+    }
+    let file = Arc::new(file);
 
     enter_stage(shared, Stage::Indexing, Some(size));
     let (payload, segments) = stream_load(
         &file,
         &dest_display,
         size,
+        encoding,
         shared.chunk_sizes(),
         &shared.progress,
         &check_cancel_hook(shared),
@@ -1361,8 +1452,9 @@ fn spawn_pending_save(inner: &Arc<Mutex<Inner>>) {
             before,
             after,
             payload,
+            encoding,
         } = job;
-        let _ = store.save(&display, Some(&before), &after, &payload);
+        let _ = store.save(&display, Some(&before), &after, &payload, encoding);
     });
 }
 
