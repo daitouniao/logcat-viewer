@@ -260,6 +260,48 @@ describe('search count tool', () => {
     }
   });
 
+  it('数组列条件（levels）为有效条件：放行至文档校验（无文档时 TOOL_DOC_NOT_FOUND）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'count',
+        query: { levels: [3] },
+      });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('markedOnly 单传为有效条件：放行至文档校验（无文档时 TOOL_DOC_NOT_FOUND）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'count',
+        query: { markedOnly: true },
+      });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('markedOnly 为 false 不构成有效条件：返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'count',
+        query: { markedOnly: false },
+      });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND', async () => {
     const server = startServer();
     try {
@@ -285,6 +327,42 @@ describe('rows tool', () => {
       await initialize(server, 1);
       const result = await callTool(server, 2, 'rows', { start: 0, count: 10 });
       assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('空 filter 对象返回 TOOL_FAILED（不等效为全量分页，design D4）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { count: 10, filter: {} });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('filter 各列全空返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', {
+        count: 10,
+        filter: { msg: { values: [] } },
+      });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('数组列 filter（levels）为有效条件：放行至文档校验（无文档时 TOOL_DOC_NOT_FOUND）', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { count: 10, filter: { levels: [3] } });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
     } finally {
       server.kill();
     }
@@ -463,6 +541,65 @@ describe('log access e2e', () => {
         }),
       );
       assert.equal(excluded.count, FIXTURE_ROW_COUNT - ANR_LINES.length, 'exclude 为列级取反');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('正则计数：mode=regex 命中口径（夹具 ANR 行中仅 12 与 37 匹配）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const result = assertSuccess(
+        await callTool(server, 3, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['ANR in com\\.example\\.app(12|37)\\b'], mode: 'regex' } },
+        }),
+      );
+      assert.equal(result.count, 2, '正则交替只命中 app12 与 app37 两行');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('列条件与正文条件相交计数：levels=[4] 与 ANR 子串只计同时满足行', dllGate, async () => {
+    // 夹具 level 周期 ['D','I','W','E','A'][n%5] → D=2/I=3/W=4/E=5/A=7；
+    // ANR 行 [5,12,19,26,33,37] 中 level=4（W）的只有 12 与 37。
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const result = assertSuccess(
+        await callTool(server, 3, 'search', {
+          mode: 'count',
+          query: { levels: [4], msg: { values: ['ANR'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(result.count, 2, '条件相交：只计 levels=4 且正文含 ANR 的行');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('无效正则返回 TOOL_FAILED 且描述保留引擎拒绝原因', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const result = await callTool(server, 3, 'search', {
+        mode: 'count',
+        query: { msg: { values: ['(abc'], mode: 'regex' } },
+      });
+      assertFailure(result, 'TOOL_FAILED');
+      const message = String(
+        (result.structuredContent as { error?: { message?: string } }).error?.message ?? '',
+      );
+      // 引擎 reason 为 "syntax"（REGEX_INVALID 的拒绝原因），映射层保留原文。
+      assert.equal(message, 'Logcore operation failed: syntax');
     } finally {
       server.kill();
     }

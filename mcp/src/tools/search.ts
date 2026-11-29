@@ -29,23 +29,39 @@ export const searchInputSchema = z.object({
 export const searchToolTitle = 'Count matching log rows';
 
 export const searchToolDescription =
-  'Count log rows matching a substring filter in the open document. The "query" object is ' +
-  'passed through to the log engine unchanged and is column-keyed, e.g. ' +
-  '{"msg":{"values":["ANR"],"mode":"substring","case":false}} counts rows whose message ' +
-  'contains "ANR" (case-insensitive); other columns follow the same shape ("tags" uses ' +
-  '"match", "pids"/"tids" take numeric "values"). This tool returns only a count — no row ' +
-  'text; use "rows" to read matching lines. The query must contain at least one condition: ' +
-  'an empty query is rejected (total row count is available via "list").';
+  'Count log rows matching a filter in the open document. The "query" object is passed ' +
+  'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
+  'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
+  '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
+  '"op" combines multiple values within the column); "tags" — same shape with ' +
+  '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
+  '"exclude":bool}; "levels"/"minutes" — plain numeric arrays, e.g. {"levels":[3]}; ' +
+  '"markedOnly" — boolean (the server provides no mark source in this release, so it always ' +
+  'yields 0 hits today). The query must contain at least one valid condition: an empty query ' +
+  'or one whose every column is empty is rejected with an error (total row count is ' +
+  'available via "list"). Invalid regexes are rejected by the engine and surfaced as errors. ' +
+  'This tool returns only a count — no row text; use "rows" to read matching lines.';
 
-/** 空条件判定：对象无任何键，或每列的 values 均为空数组。 */
-export function isEmptyCondition(query: Record<string, unknown>): boolean {
-  const columns = Object.values(query);
-  if (columns.length === 0) return true;
-  return columns.every((column) => {
-    if (column === null || typeof column !== 'object') return true;
+/**
+ * 有效条件判定（design D1：与引擎判空谓词逐键一致，`crates/core/src/filter.rs`
+ * 归一化空判定为事实源）。有效 = 任一数组列（levels/minutes）元素非空 ∨
+ * 任一对象列（pids/tids/tags/msg）values 非空 ∨ markedOnly === true。
+ */
+export function hasValidCondition(query: Record<string, unknown>): boolean {
+  const entries = Object.entries(query);
+  if (entries.length === 0) return false;
+  return entries.some(([key, column]) => {
+    if (key === 'markedOnly') return column === true;
+    if (column === null || typeof column !== 'object') return false;
+    if (Array.isArray(column)) return column.length > 0;
     const values = (column as { values?: unknown }).values;
-    return !Array.isArray(values) || values.length === 0;
+    return Array.isArray(values) && values.length > 0;
   });
+}
+
+/** 空条件判定：不含任何有效匹配条件（design D1 白名单的反向口径）。 */
+export function isEmptyCondition(query: Record<string, unknown>): boolean {
+  return !hasValidCondition(query);
 }
 
 export function createSearchTool(manager: DocumentManager): {
