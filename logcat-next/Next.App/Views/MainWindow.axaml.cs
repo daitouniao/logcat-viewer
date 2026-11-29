@@ -30,6 +30,13 @@ public partial class MainWindow : Window
     readonly ColumnLayout _layout = AppStorage.Settings.Layout;
     readonly List<SeparatorSlot> _separators = new();
     readonly ImeCommitSuppressor _imeSuppressor = new();
+    readonly List<CheckBox> _levelChecks = new();
+    Flyout? _levelFlyout;
+    StackPanel? _levelPanel;
+    TextBlock? _levelTitle;
+    bool _levelOpen;
+    bool _levelCancel;
+    bool _levelSuppress;
     bool _copying;
     int _dragColumn = -1;
     double _dragStartX;
@@ -58,7 +65,18 @@ public partial class MainWindow : Window
         FilterRow.SizeChanged += (_, _) => LayoutFilterRow();
         KeyDown += OnKeyDown;
         // 输入框内的回车 / Esc 走隧道阶段先于文本框处理；输入法组合期间不触发（design D10）
-        FilterBox.AddHandler(KeyDownEvent, OnFilterBoxKeyDown, RoutingStrategies.Tunnel);
+        foreach (var box in new[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox })
+        {
+            box.AddHandler(KeyDownEvent, OnConditionKeyDown, RoutingStrategies.Tunnel);
+        }
+        BuildLevelFlyout();
+        Deactivated += (_, _) =>
+        {
+            if (_levelOpen)
+            {
+                _levelFlyout?.Hide();   // 失焦收起按点击外部处理，应用本次勾选
+            }
+        };
         if (OperatingSystem.IsWindows())
         {
             // Avalonia #20036：IME 组合提交后 DefWindowProc 补发 WM_IME_CHAR，丢弃重复字符
@@ -87,21 +105,194 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 过滤行布局（design D7）：复选框与行号列对齐，输入框左端对齐 Message 列文本起点、
-    /// 宽度覆盖正文区；窄窗钳制到 0，保持既有右侧裁剪行为。
+    /// 过滤行布局（design D1）：各条件控件按对应列起点与列宽定位；正文框覆盖 Message 列，
+    /// 窄窗钳制到 0，保持右侧裁剪行为。行高固定 24 DIP。
     /// </summary>
     void LayoutFilterRow()
     {
         var available = FilterRow.Bounds.Width;
-        var left = LogCanvas.TextPadding
-            + _layout.Start(ColumnLayout.ColumnCount - 1);
-        MarkedOnlyCheck.Margin = new Thickness(LogCanvas.TextPadding, 0, 0, 0);
-        FilterRow.ColumnDefinitions[0].Width = new GridLength(left);
-        FilterRow.ColumnDefinitions[1].Width = new GridLength(FilterRowLayout.ComputeInputWidth(
+        Avalonia.Controls.Canvas.SetLeft(MarkedOnlyCheck, LogCanvas.TextPadding);
+        Avalonia.Controls.Canvas.SetTop(MarkedOnlyCheck, 2);
+        MarkedOnlyCheck.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
+
+        PlaceBox(MinuteBox, 1);
+        PlaceBox(PidBox, 2);
+        PlaceBox(TidBox, 3);
+        PlaceBox(LevelButton, 4);
+        PlaceBox(TagBox, 5);
+        PlaceBox(FilterBox, 6, FilterRowLayout.ComputeInputWidth(
             available,
             _layout.FixedWidth,
             LogCanvas.TextPadding));
     }
+
+    void PlaceBox(Control control, int column, double? width = null)
+    {
+        Avalonia.Controls.Canvas.SetLeft(control, LogCanvas.TextPadding + _layout.Start(column));
+        Avalonia.Controls.Canvas.SetTop(control, 0);
+        control.Width = Math.Max(0, width ?? _layout.Widths[column]);
+    }
+
+    /// <summary>级别多选面板（design D5）：固定英文全称，勾选只更新选择，关闭时批量生效。</summary>
+    void BuildLevelFlyout()
+    {
+        _levelPanel = new StackPanel { Spacing = 2, Margin = new Thickness(8) };
+        _levelTitle = new TextBlock
+        {
+            Text = LocalizationService.Instance["Filter.Level.Title"],
+            FontWeight = FontWeight.SemiBold,
+            Margin = new Thickness(0, 0, 0, 4),
+        };
+        _levelPanel.Children.Add(_levelTitle);
+        foreach (var level in FilterConditions.Levels)
+        {
+            var check = new CheckBox
+            {
+                Content = level.Label,
+                Tag = level.Code,
+                IsChecked = (_vm.LevelMask & FilterConditions.MaskForCode(level.Code)) != 0,
+            };
+            check.PropertyChanged += (_, args) =>
+            {
+                if (args.Property == CheckBox.IsCheckedProperty)
+                {
+                    OnLevelCheckChanged(check.Tag is int code ? code : 0, check.IsChecked == true);
+                }
+            };
+            _levelChecks.Add(check);
+            _levelPanel.Children.Add(check);
+        }
+        _levelPanel.AddHandler(KeyDownEvent, OnLevelPanelKeyDown, RoutingStrategies.Tunnel);
+        _levelFlyout = new Flyout { Content = _levelPanel };
+        _levelFlyout.Closed += (_, _) => OnLevelFlyoutClosed();
+        UpdateLevelButtonVisual();
+    }
+
+    void OnLevelButtonClick(object? sender, RoutedEventArgs e)
+    {
+        if (_levelFlyout is null)
+        {
+            return;
+        }
+        if (_levelOpen)
+        {
+            _levelFlyout.Hide();
+            return;
+        }
+        SyncLevelChecks();
+        _levelCancel = false;
+        _levelSuppress = false;
+        _levelFlyout.ShowAt(LevelButton);
+        _levelOpen = true;
+        UpdateLevelButtonVisual();
+    }
+
+    void OnLevelCheckChanged(int code, bool selected)
+    {
+        if (_levelSuppress)
+        {
+            return;
+        }
+        var mask = _vm.LevelMask;
+        var bit = FilterConditions.MaskForCode(code);
+        _vm.LevelMask = selected ? mask | bit : mask & ~bit;
+        UpdateLevelButtonVisual();
+    }
+
+    void OnLevelPanelKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            _levelCancel = true;
+            _levelFlyout?.Hide();   // Esc 关闭放弃本次勾选（spec 级别多选的交互）
+            e.Handled = true;
+            return;
+        }
+        if (e.Key is not (Key.Up or Key.Down))
+        {
+            return;
+        }
+        var index = _levelChecks.FindIndex(check => check.IsKeyboardFocusWithin);
+        if (index < 0)
+        {
+            index = 0;
+        }
+        var next = e.Key == Key.Down
+            ? Math.Min(_levelChecks.Count - 1, index + 1)
+            : Math.Max(0, index - 1);
+        _levelChecks[next].Focus();
+        e.Handled = true;
+    }
+
+    void OnLevelFlyoutClosed()
+    {
+        _levelOpen = false;
+        var cancel = _levelCancel;
+        var suppress = _levelSuppress;
+        _levelCancel = false;
+        _levelSuppress = false;
+        if (cancel || suppress)
+        {
+            _vm.RestoreAppliedLevels();
+            SyncLevelChecks();
+            UpdateLevelButtonVisual();
+            return;
+        }
+        UpdateLevelButtonVisual();
+        _ = ApplyFilterFromInputAsync();
+    }
+
+    void SyncLevelChecks()
+    {
+        _levelSuppress = true;
+        foreach (var check in _levelChecks)
+        {
+            check.IsChecked = (_vm.LevelMask & FilterConditions.MaskForCode(check.Tag is int code ? code : 0)) != 0;
+        }
+        _levelSuppress = false;
+    }
+
+    void UpdateLevelButtonVisual()
+    {
+        var active = FilterConditions.IsLevelEnabled(_vm.LevelMask);
+        LevelButton.BorderBrush = ThemeBrush(active ? "Accent" : "Surface.Border");
+        LevelButton.BorderThickness = new Thickness(1);
+        var summary = FilterConditions.LevelSummary(_vm.LevelMask);
+        ToolTip.SetTip(LevelButton, summary.Length > 0
+            ? summary
+            : LocalizationService.Instance["Filter.Level.Tooltip"]);
+    }
+
+    void UpdateErrorBorders()
+    {
+        var field = _vm.FilterErrorField;
+        SetInvalid(FilterBox, field == FilterField.Message);
+        SetInvalid(TagBox, field == FilterField.Tag);
+        SetInvalid(PidBox, field == FilterField.Pid);
+        SetInvalid(TidBox, field == FilterField.Tid);
+        SetInvalid(MinuteBox, field == FilterField.Minute);
+    }
+
+    static void SetInvalid(TextBox box, bool invalid)
+    {
+        if (invalid)
+        {
+            box.Classes.Add("invalid");
+        }
+        else
+        {
+            box.Classes.Remove("invalid");
+        }
+    }
+
+    bool IsFilterControlFocused() =>
+        FilterBox.IsKeyboardFocusWithin
+        || MinuteBox.IsKeyboardFocusWithin
+        || PidBox.IsKeyboardFocusWithin
+        || TidBox.IsKeyboardFocusWithin
+        || TagBox.IsKeyboardFocusWithin
+        || LevelButton.IsKeyboardFocusWithin
+        || _levelOpen;
 
     /// <summary>6 条列边界的透明命中区与 1 DIP 分隔线（design D5）。</summary>
     void BuildSeparators()
@@ -151,6 +342,7 @@ public partial class MainWindow : Window
         {
             _separators[i].Line.Background = ThemeBrush(i == _dragColumn ? "Accent" : "Surface.Border");
         }
+        UpdateLevelButtonVisual();
     }
 
     IBrush? ThemeBrush(string key) =>
@@ -250,19 +442,33 @@ public partial class MainWindow : Window
             // 重新装载 / 结果集变化：清空选择与锚点，不残留指向旧记录的选择（spec 行选择）
             _gesture.Reset();
             // 装载完成后焦点交回日志区；套用过滤时焦点留在输入框（design D7/D10）
-            if (_vm.Provider is not null && !_vm.IsFilterActive && !FilterBox.IsKeyboardFocusWithin)
+            if (_vm.Provider is not null && !_vm.IsFilterActive && !IsFilterControlFocused())
             {
                 Scroller.Focus();
             }
+        }
+        if (e.PropertyName is nameof(MainViewModel.FilterErrorField) or nameof(MainViewModel.FilterErrorText))
+        {
+            UpdateErrorBorders();
+        }
+        if (e.PropertyName == nameof(MainViewModel.LevelMask))
+        {
+            SyncLevelChecks();
+            UpdateLevelButtonVisual();
+        }
+        if (e.PropertyName == nameof(MainViewModel.FilterEnabled) && !_vm.FilterEnabled && _levelOpen)
+        {
+            _levelSuppress = true;
+            _levelFlyout?.Hide();
         }
         Dispatcher.UIThread.Post(UpdateViewport);
     }
 
     async void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        // 焦点在过滤输入框：日志快捷键一律让位（含 Ctrl+C / Ctrl+A / 方向键 / Ctrl+End），
+        // 焦点在任一条件输入或级别面板：日志快捷键一律让位（含 Ctrl+C / Ctrl+A / 方向键 / Ctrl+End），
         // 回车与 Esc 已由隧道处理器接管（design D10）
-        if (FilterBox.IsKeyboardFocusWithin)
+        if (IsFilterControlFocused())
         {
             return;
         }
@@ -517,7 +723,7 @@ public partial class MainWindow : Window
         return 0;
     }
 
-    void OnFilterBoxKeyDown(object? sender, KeyEventArgs e)
+    void OnConditionKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.ImeProcessed)
         {
@@ -527,11 +733,44 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             _ = ApplyFilterFromInputAsync();
+            return;
         }
-        else if (e.Key == Key.Escape)
+        if (e.Key != Key.Escape)
         {
-            e.Handled = true;
-            ClearFilterAndFocus();
+            return;
+        }
+        e.Handled = true;
+        if (sender is TextBox box && !string.IsNullOrEmpty(box.Text))
+        {
+            ClearCondition(box);
+            _ = ApplyFilterFromInputAsync();
+            return;
+        }
+        ClearFilterAndFocus();
+    }
+
+    /// <summary>Esc 清当前条件框（spec 清除过滤）：只清该框，其余条件重新生效。</summary>
+    void ClearCondition(TextBox box)
+    {
+        if (ReferenceEquals(box, FilterBox))
+        {
+            _vm.FilterText = "";
+        }
+        else if (ReferenceEquals(box, MinuteBox))
+        {
+            _vm.MinuteText = "";
+        }
+        else if (ReferenceEquals(box, PidBox))
+        {
+            _vm.PidText = "";
+        }
+        else if (ReferenceEquals(box, TidBox))
+        {
+            _vm.TidText = "";
+        }
+        else if (ReferenceEquals(box, TagBox))
+        {
+            _vm.TagText = "";
         }
     }
 
@@ -541,16 +780,10 @@ public partial class MainWindow : Window
         {
             return;
         }
-        if (string.IsNullOrWhiteSpace(_vm.FilterText))
-        {
-            // 空输入回车按清除处理，与 Esc 一致（含焦点交回日志区）
-            ClearFilterAndFocus();
-            return;
-        }
         var action = await _vm.ApplyFilterAsync(CurrentAnchorDocRow());
         if (action == FilterAction.Cleared)
         {
-            Scroller.Focus();   // 空输入回车按清除处理，焦点交回日志区
+            Scroller.Focus();   // 全部条件为空时清除，焦点交回日志区
         }
     }
 
@@ -697,7 +930,20 @@ public partial class MainWindow : Window
         // 索引器通知（"Item"）触发文案刷新；状态栏非绑定路径由 VM 自刷
         if (e.PropertyName == "Item")
         {
-            Dispatcher.UIThread.Post(() => _vm.RefreshStatusOnLanguageChanged());
+            Dispatcher.UIThread.Post(() =>
+            {
+                _vm.RefreshStatusOnLanguageChanged();
+                RefreshLevelTexts();
+            });
         }
+    }
+
+    void RefreshLevelTexts()
+    {
+        if (_levelTitle is not null)
+        {
+            _levelTitle.Text = LocalizationService.Instance["Filter.Level.Title"];
+        }
+        UpdateLevelButtonVisual();
     }
 }

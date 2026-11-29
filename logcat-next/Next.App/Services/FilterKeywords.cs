@@ -30,6 +30,33 @@ public static class FilterKeywords
         }
         var values = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var word in Split(text))
+        {
+            if (!seen.Add(Fold(word)))
+            {
+                continue;
+            }
+            if (CountScalars(word) > MaxScalars)
+            {
+                return new FilterNormalization([], KeywordTooLong);
+            }
+            values.Add(word);
+            if (values.Count > MaxValues)
+            {
+                return new FilterNormalization([], TooManyKeywords);
+            }
+        }
+        return new FilterNormalization(values, null);
+    }
+
+    /// <summary>按 Unicode 空白切词（含全角空格与换行），丢弃空词；不排序、不去重。</summary>
+    public static IReadOnlyList<string> Split(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return [];
+        }
+        var values = new List<string>();
         var start = -1;
         for (var i = 0; i <= text.Length; i++)
         {
@@ -46,23 +73,10 @@ public static class FilterKeywords
             {
                 continue;
             }
-            var word = text[start..i];
+            values.Add(text[start..i]);
             start = -1;
-            if (!seen.Add(Fold(word)))
-            {
-                continue;
-            }
-            if (CountScalars(word) > MaxScalars)
-            {
-                return new FilterNormalization([], KeywordTooLong);
-            }
-            values.Add(word);
-            if (values.Count > MaxValues)
-            {
-                return new FilterNormalization([], TooManyKeywords);
-            }
         }
-        return new FilterNormalization(values, null);
+        return values;
     }
 
     /// <summary>

@@ -25,7 +25,7 @@ public sealed class FilterController
     long _version;
     long _appliedAnchorDocRow;
     long? _pendingScroll;
-    bool _appliedMarkedOnly;
+    FilterConditionSet? _appliedConditions;
 
     public FilterController(LocalizationService localization, Func<string, IQueryPageSource> openQuery)
     {
@@ -36,8 +36,26 @@ public sealed class FilterController
     /// <summary>状态变化（输入、进行中、视图、计数、错误）；回调在 UI 线程。</summary>
     public event Action? Changed;
 
-    /// <summary>输入框原文：生效后不回写，只有清除 / 重置会清空。</summary>
+    /// <summary>正文输入框原文：生效后不回写，只有清除 / 重置会清空。</summary>
     public string Input { get; set; } = "";
+
+    /// <summary>PID 条件原文（design D2）：空白分隔多值，空值未启用。</summary>
+    public string PidInput { get; set; } = "";
+
+    /// <summary>TID 条件原文。</summary>
+    public string TidInput { get; set; } = "";
+
+    /// <summary>Tag 条件原文。</summary>
+    public string TagInput { get; set; } = "";
+
+    /// <summary>分钟条件原文（0–59）。</summary>
+    public string MinuteInput { get; set; } = "";
+
+    /// <summary>级别位掩码（码 1–7 对应位 0–6）；空集或全集视为未启用。</summary>
+    public int LevelMask { get; set; }
+
+    /// <summary>已生效的级别位掩码；级别面板 Esc 取消时恢复到此值。</summary>
+    public int AppliedLevelMask => _appliedConditions?.LevelMask ?? 0;
 
     public bool IsActive { get; private set; }
 
@@ -56,6 +74,9 @@ public sealed class FilterController
 
     /// <summary>失败原因键（未识别错误码为 null，表示走通用文案）。</summary>
     public string? ErrorReasonKey { get; private set; }
+
+    /// <summary>出错字段：窗口据此给对应输入框加红框。</summary>
+    public FilterField ErrorField { get; private set; }
 
     public bool HasError { get; private set; }
 
@@ -77,24 +98,33 @@ public sealed class FilterController
         {
             return FilterAction.Busy;
         }
-        var normalized = FilterKeywords.Normalize(Input);
-        if (normalized.ErrorKey is not null)
+        var parsed = FilterConditions.Parse(new FilterInputs(
+            Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly));
+        if (parsed.ErrorKey is not null)
         {
-            SetError(normalized.ErrorKey);
+            SetError(parsed.ErrorKey, parsed.ErrorField);
             return FilterAction.Unchanged;
         }
-        if (normalized.Values.Count == 0 && !MarkedOnly)
+        var conditions = parsed.Conditions!;
+        if (conditions.IsEmpty)
         {
-            return Clear(visibleFirstDocRow: null);
+            // 全集与空集等价于未启用；保留面板上的全选勾选状态（design D1），只清视图。
+            var keepAllLevels = LevelMask == FilterConditions.AllLevelsMask;
+            var cleared = Clear(visibleFirstDocRow: null);
+            if (keepAllLevels)
+            {
+                LevelMask = FilterConditions.AllLevelsMask;
+                RaiseChanged();   // Clear 已复位为 0，这里再通知一次让级别面板保持全选
+            }
+            return cleared;
         }
-        if (IsActive && MarkedOnly == _appliedMarkedOnly
-            && FilterKeywords.SameValues(normalized.Values, ActiveKeywords))
+        if (IsActive && _appliedConditions is not null && conditions.SameAs(_appliedConditions))
         {
             ClearError();
             return FilterAction.Unchanged;
         }
 
-        var payload = FilterKeywords.BuildPayload(normalized.Values, MarkedOnly);
+        var payload = conditions.BuildPayload();
         var version = _version;
         IsFiltering = true;
         ClearError(raise: false);
@@ -119,8 +149,8 @@ public sealed class FilterController
             IsActive = true;
             HitCount = opened.Hits;
             Elapsed = opened.Elapsed;
-            ActiveKeywords = normalized.Values;
-            _appliedMarkedOnly = MarkedOnly;
+            ActiveKeywords = conditions.Message;
+            _appliedConditions = conditions;
             _appliedAnchorDocRow = anchorDocRow;
             _pendingScroll = opened.AnchorPage?.FirstOrd ?? 0;
             IsFiltering = false;
@@ -145,14 +175,19 @@ public sealed class FilterController
         {
             return FilterAction.Busy;
         }
-        if (!IsActive && Input.Length == 0 && !MarkedOnly)
+        if (!IsActive && AllInputsEmpty())
         {
             return FilterAction.Unchanged;
         }
 
         Input = "";
+        PidInput = "";
+        TidInput = "";
+        TagInput = "";
+        MinuteInput = "";
+        LevelMask = 0;
         MarkedOnly = false;
-        _appliedMarkedOnly = false;
+        _appliedConditions = null;
         var retired = View;
         View = null;
         if (retired is IDisposable disposable)
@@ -177,8 +212,13 @@ public sealed class FilterController
         IsFiltering = false;
         IsActive = false;
         MarkedOnly = false;
-        _appliedMarkedOnly = false;
+        _appliedConditions = null;
         Input = "";
+        PidInput = "";
+        TidInput = "";
+        TagInput = "";
+        MinuteInput = "";
+        LevelMask = 0;
         HitCount = 0;
         Elapsed = null;
         ActiveKeywords = [];
@@ -221,12 +261,16 @@ public sealed class FilterController
         }
     }
 
-    void SetError(string? reasonKey)
+    void SetError(string? reasonKey, FilterField field = FilterField.None)
     {
         HasError = true;
         ErrorReasonKey = reasonKey;
+        ErrorField = field;
         RaiseChanged();
     }
+
+    /// <summary>用户修改任一条件输入后清除错误与红框（spec 数值条件校验）。</summary>
+    public void ClearErrorOnInputChange() => ClearError();
 
     void ClearError(bool raise = true)
     {
@@ -236,11 +280,21 @@ public sealed class FilterController
         }
         HasError = false;
         ErrorReasonKey = null;
+        ErrorField = FilterField.None;
         if (raise)
         {
             RaiseChanged();
         }
     }
+
+    bool AllInputsEmpty() =>
+        Input.Length == 0
+        && PidInput.Length == 0
+        && TidInput.Length == 0
+        && TagInput.Length == 0
+        && MinuteInput.Length == 0
+        && LevelMask == 0
+        && !MarkedOnly;
 
     /// <summary>错误码映射为本地化原因键；未识别回退通用文案（design D8）。</summary>
     string? MapErrorKey(Exception error)
