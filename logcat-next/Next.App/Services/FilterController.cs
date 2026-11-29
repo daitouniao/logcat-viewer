@@ -25,6 +25,7 @@ public sealed class FilterController
     long _version;
     long _appliedAnchorDocRow;
     long? _pendingScroll;
+    bool _appliedMarkedOnly;
 
     public FilterController(LocalizationService localization, Func<string, IQueryPageSource> openQuery)
     {
@@ -39,6 +40,9 @@ public sealed class FilterController
     public string Input { get; set; } = "";
 
     public bool IsActive { get; private set; }
+
+    /// <summary>「仅看标记」开关状态：与正文关键词按 AND 组合（design D6）。</summary>
+    public bool MarkedOnly { get; set; }
 
     public bool IsFiltering { get; private set; }
 
@@ -79,17 +83,18 @@ public sealed class FilterController
             SetError(normalized.ErrorKey);
             return FilterAction.Unchanged;
         }
-        if (normalized.Values.Count == 0)
+        if (normalized.Values.Count == 0 && !MarkedOnly)
         {
             return Clear(visibleFirstDocRow: null);
         }
-        if (IsActive && FilterKeywords.SameValues(normalized.Values, ActiveKeywords))
+        if (IsActive && MarkedOnly == _appliedMarkedOnly
+            && FilterKeywords.SameValues(normalized.Values, ActiveKeywords))
         {
             ClearError();
             return FilterAction.Unchanged;
         }
 
-        var payload = FilterKeywords.BuildPayload(normalized.Values);
+        var payload = FilterKeywords.BuildPayload(normalized.Values, MarkedOnly);
         var version = _version;
         IsFiltering = true;
         ClearError(raise: false);
@@ -115,6 +120,7 @@ public sealed class FilterController
             HitCount = opened.Hits;
             Elapsed = opened.Elapsed;
             ActiveKeywords = normalized.Values;
+            _appliedMarkedOnly = MarkedOnly;
             _appliedAnchorDocRow = anchorDocRow;
             _pendingScroll = opened.AnchorPage?.FirstOrd ?? 0;
             IsFiltering = false;
@@ -139,12 +145,14 @@ public sealed class FilterController
         {
             return FilterAction.Busy;
         }
-        if (!IsActive && Input.Length == 0)
+        if (!IsActive && Input.Length == 0 && !MarkedOnly)
         {
             return FilterAction.Unchanged;
         }
 
         Input = "";
+        MarkedOnly = false;
+        _appliedMarkedOnly = false;
         var retired = View;
         View = null;
         if (retired is IDisposable disposable)
@@ -168,6 +176,8 @@ public sealed class FilterController
         _version++;
         IsFiltering = false;
         IsActive = false;
+        MarkedOnly = false;
+        _appliedMarkedOnly = false;
         Input = "";
         HitCount = 0;
         Elapsed = null;

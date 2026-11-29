@@ -27,6 +27,8 @@
       <SolidColorBrush x:Key="Level.Assert" Color="#6A1B9A" />
       <SolidColorBrush x:Key="Level.Unknown" Color="#757575" />
       <SolidColorBrush x:Key="Mark.Background" Color="#FFE9A8" />
+      <SolidColorBrush x:Key="Mark.Row" Color="#FFF4CC" />
+      <SolidColorBrush x:Key="Mark.Foreground" Color="#B06000" />
       <SolidColorBrush x:Key="Filter.Or" Color="#E8F1FB" />
       <SolidColorBrush x:Key="Filter.And" Color="#FDF0E3" />
       <SolidColorBrush x:Key="Filter.CaseOn" Color="#B00020" />
@@ -50,6 +52,8 @@
       <SolidColorBrush x:Key="Level.Assert" Color="#B89BE0" />
       <SolidColorBrush x:Key="Level.Unknown" Color="#9E9E9E" />
       <SolidColorBrush x:Key="Mark.Background" Color="#5A4A1F" />
+      <SolidColorBrush x:Key="Mark.Row" Color="#3E3418" />
+      <SolidColorBrush x:Key="Mark.Foreground" Color="#E8C56B" />
       <SolidColorBrush x:Key="Filter.Or" Color="#22384E" />
       <SolidColorBrush x:Key="Filter.And" Color="#4A3520" />
       <SolidColorBrush x:Key="Filter.CaseOn" Color="#FF6E6E" />

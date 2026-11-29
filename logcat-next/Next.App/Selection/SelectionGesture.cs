@@ -50,6 +50,13 @@ internal sealed class SelectionGesture
         return true;
     }
 
+    /// <summary>导航命中：选中目标行并把它设为新的选择锚点。</summary>
+    public void Select(long row)
+    {
+        _selection.ReplaceWith(row);
+        Anchor = row;
+    }
+
     /// <summary>重新装载 / 结果集变化：清空选择与锚点。</summary>
     public void Reset()
     {

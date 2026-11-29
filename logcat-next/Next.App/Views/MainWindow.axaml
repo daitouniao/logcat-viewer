@@ -26,20 +26,35 @@
       </MenuItem>
     </Menu>
 
-    <!-- 过滤行（design D7）：位于列标题上方，输入框左端与宽度对齐 Message 列（代码定位）。
-         滚轮悬停时滚动目标仍是日志列表（代码转发） -->
+    <!-- 过滤行（design D7）：位于列标题上方，输入框左端与宽度对齐 Message 列；
+         「仅看标记」复选框在行号列标题上。位置与宽度由代码按列布局计算。
+         滚轮悬停时滚动目标仍是日志列表 -->
     <Border DockPanel.Dock="Top" Background="{DynamicResource Surface.Panel}"
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
             PointerWheelChanged="OnChromeWheel">
-      <Canvas x:Name="FilterCanvas" Height="24">
-        <TextBox x:Name="FilterBox"
+      <Grid x:Name="FilterRow" Height="24">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="0" />
+          <ColumnDefinition Width="0" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <CheckBox x:Name="MarkedOnlyCheck" Grid.Column="0"
+                  Content="{Binding MarkedOnlyCheckText}"
+                  HorizontalAlignment="Left" VerticalAlignment="Center"
+                  Height="20" MinWidth="0" Padding="0"
+                  IsChecked="{Binding MarkedOnly, Mode=TwoWay}"
+                  IsEnabled="{Binding FilterEnabled}"
+                  Focusable="False"
+                  ToolTip.Tip="{Binding MarkedOnlyText}"
+                  Click="OnMarkedOnlyClick" />
+        <TextBox x:Name="FilterBox" Grid.Column="1"
                  Text="{Binding FilterText, Mode=TwoWay}"
                  IsEnabled="{Binding FilterEnabled}"
                  Watermark="{loc:Loc Key=Filter.Placeholder}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
                  Padding="6,0" />
-      </Canvas>
+      </Grid>
     </Border>
 
     <!-- 列标题：位置由 ColumnLayout 统一给出（与画布列起点同源，不走本地化，与旧查看器同口径）；

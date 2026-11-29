@@ -62,7 +62,7 @@ public class ThemeTokenTests
             "Text.Primary", "Text.Muted", "Accent",
             "Level.Verbose", "Level.Debug", "Level.Info", "Level.Warn",
             "Level.Error", "Level.Fatal", "Level.Assert", "Level.Unknown",
-            "Mark.Background", "Filter.Or", "Filter.And", "Filter.CaseOn",
+            "Mark.Background", "Mark.Row", "Mark.Foreground", "Filter.Or", "Filter.And", "Filter.CaseOn",
         };
         foreach (var (theme, palette) in palettes)
         {
