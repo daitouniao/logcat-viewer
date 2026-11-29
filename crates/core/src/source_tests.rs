@@ -3531,3 +3531,307 @@ fn page_rejects_count_over_max() {
     drop(h);
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ── 流式读取内核 ──
+
+fn stream_sample(rows: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    for i in 0..rows {
+        data.extend_from_slice(
+            format!(
+                "11-14 12:00:{:02}.123 {:>5} {:>5} I T{}: stream line {i}\n",
+                i % 60,
+                i % 7 + 1,
+                i % 5 + 1,
+                i % 3
+            )
+            .as_bytes(),
+        );
+    }
+    data
+}
+
+fn stream_load_file(
+    dir: &Path,
+    data: &[u8],
+    limit: u64,
+    chunks: (usize, usize),
+    progress: &crate::events::Progress,
+) -> crate::error::CoreResult<(crate::sidecar::Payload, Vec<std::sync::Arc<crate::segment::Segment>>)>
+{
+    let path = dir.join("stream.log");
+    fs::write(&path, data).unwrap();
+    let file = File::open(&path).unwrap();
+    super::stream_load(
+        &file,
+        &path.to_string_lossy(),
+        limit,
+        chunks,
+        progress,
+        &|| false,
+        &|| {},
+        &|_| {},
+    )
+}
+
+#[test]
+fn stream_load_matches_whole_across_chunk_sizes() {
+    let dir = temp_dir("stream-load-match");
+    let data = stream_sample(300);
+    let whole = crate::parse::parse_bytes(&data);
+    for chunks in [
+        (7usize, 5usize),
+        (4096usize, 4096usize),
+        (
+            crate::segment::FIRST_CHUNK_BYTES,
+            crate::segment::STEADY_CHUNK_BYTES,
+        ),
+    ] {
+        let (payload, segments) = stream_load_file(
+            &dir,
+            &data,
+            data.len() as u64,
+            chunks,
+            &crate::events::Progress::default(),
+        )
+        .unwrap();
+        assert_eq!(payload, whole, "流式 ≡ 整份（chunks={chunks:?}）");
+        assert_eq!(payload.row_count(), 300);
+        let mut expect_start = 0usize;
+        for s in &segments {
+            assert_eq!(s.start_row, expect_start, "段起始行连续");
+            expect_start += s.row_count();
+        }
+        assert_eq!(expect_start, whole.row_count());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_load_stops_at_expected_size() {
+    let dir = temp_dir("stream-load-limit");
+    let data = stream_sample(200);
+    let limit = (data.len() / 2) as u64;
+    let (payload, _) = stream_load_file(
+        &dir,
+        &data,
+        limit,
+        (16, 16),
+        &crate::events::Progress::default(),
+    )
+    .unwrap();
+    let expected = crate::parse::parse_bytes(&data[..limit as usize]);
+    assert_eq!(payload, expected, "只读到上限内");
+    assert!(payload.row_count() > 0 && payload.row_count() < 200);
+    let full = crate::parse::parse_bytes(&data);
+    assert!(payload.row_count() < full.row_count());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_load_short_at_eof_is_error() {
+    let dir = temp_dir("stream-load-short");
+    let data = stream_sample(20);
+    let err = match stream_load_file(
+        &dir,
+        &data,
+        data.len() as u64 + 64,
+        (16, 16),
+        &crate::events::Progress::default(),
+    ) {
+        Ok(_) => panic!("文件短于上限应报读取错误"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, IO_ERROR, "文件短于上限按读取错误上报");
+    assert!(err.params.get("path").is_some(), "错误带路径");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stream_load_empty_file_loads_zero_rows() {
+    let dir = temp_dir("stream-load-empty");
+    let (payload, segments) = stream_load_file(
+        &dir,
+        b"",
+        0,
+        (7, 5),
+        &crate::events::Progress::default(),
+    )
+    .unwrap();
+    assert_eq!(payload.row_count(), 0);
+    assert!(segments.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 3.3 代理装载等价 ──
+
+#[test]
+fn proxy_load_matches_direct_read() {
+    let dir = temp_dir("proxy-match-direct");
+    let lines: Vec<String> = (0..40)
+        .map(|i| format!("11-14 12:00:{:02}.123  1  2 I T: proxy line {i}", i % 60))
+        .collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let file = text_file(&dir, "pm.log", &refs);
+
+    let (direct, _f) = local_plan(&dir, &refs);
+    direct.commit().unwrap();
+    wait_state(&direct, State::Loaded);
+
+    let (proxied, _pipe) = proxy_plan(&dir, &file);
+    proxied.commit().unwrap();
+    wait_state(&proxied, State::Loaded);
+
+    assert_eq!(proxied.row_count().unwrap(), direct.row_count().unwrap());
+    assert_eq!(
+        proxied.read_page(0, 100).unwrap(),
+        direct.read_page(0, 100).unwrap(),
+        "代理装载与直读结果一致"
+    );
+    assert_eq!(page_texts(&proxied.read_page(0, 100).unwrap()), refs);
+
+    direct.close().unwrap();
+    proxied.close().unwrap();
+    drop(direct);
+    drop(proxied);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 4 进度、取消与读错误 ──
+
+fn write_stream_log(dir: &Path, name: &str, target: usize) -> (PathBuf, u64) {
+    let mut data = String::with_capacity(target + 128);
+    let mut i = 0usize;
+    while data.len() < target {
+        data.push_str(&format!(
+            "11-14 12:00:{:02}.123  1  2 I T: big stream line {i} padding-padding-padding-padding\n",
+            i % 60
+        ));
+        i += 1;
+    }
+    let path = dir.join(name);
+    fs::write(&path, data.as_bytes()).unwrap();
+    let size = data.len() as u64;
+    (path, size)
+}
+
+#[test]
+fn progress_advances_while_reading() {
+    let dir = temp_dir("progress-stream");
+    let (file, size) = write_stream_log(&dir, "p.log", 12 << 20);
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("progress-stream"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.set_slow_parse(true);
+    h.set_chunk_sizes(1 << 20, 1 << 20);
+    h.commit().unwrap();
+
+    let mut samples: Vec<u64> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while h.state() == State::Committing {
+        assert!(Instant::now() < deadline, "装载超时");
+        let p = h.shared.progress.to_json();
+        if p["stage"] == "Indexing" {
+            assert_eq!(p["total"].as_u64(), Some(size), "总量恒为装载开始时的大小");
+            samples.push(p["value"].as_u64().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(h.state(), State::Loaded);
+    assert_eq!(h.shared.progress.value(), size, "结束时进度到总量");
+    for w in samples.windows(2) {
+        assert!(w[0] <= w[1], "进度不得倒退: {samples:?}");
+    }
+    assert!(
+        samples.iter().any(|&v| v > 0 && v < size),
+        "应观察到装入过程中的中间进度: {samples:?}"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_during_stream_read_closes_without_terminal_event() {
+    let dir = temp_dir("cancel-stream");
+    let (file, _size) = write_stream_log(&dir, "c.log", 16 << 20);
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("cancel-stream"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.set_slow_parse(true);
+    h.set_chunk_sizes(1 << 20, 1 << 20);
+    h.commit().unwrap();
+    assert!(wait_until(|| h.shared.progress.value() > 0), "装载应已开始推进");
+    h.cancel().unwrap();
+    assert_eq!(h.state(), State::Closed);
+    assert!(wait_until(|| h.events_len() == 0), "取消不留下终态事件");
+    assert_eq!(h.poll_events().unwrap_err().code, CLOSED);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_fails_when_source_shrinks_during_stream() {
+    let dir = temp_dir("shrink-stream");
+    let (file, _size) = write_stream_log(&dir, "s.log", 16 << 20);
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("shrink-stream"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.set_slow_parse(true);
+    h.set_chunk_sizes(1 << 20, 1 << 20);
+    h.commit().unwrap();
+    assert!(wait_until(|| h.shared.progress.value() > 0), "装载应已开始推进");
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    assert!(!events.iter().any(|e| e.kind() == "done"), "不得发完成事件");
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(e) => Some(e),
+            _ => None,
+        })
+        .expect("应发读取错误事件");
+    assert_eq!(err.code, IO_ERROR);
+    assert_eq!(err.params["osError"], 0, "截断按 EOF 上报");
+    assert_eq!(
+        err.params["path"].as_str(),
+        Some(file.to_string_lossy().as_ref()),
+        "错误带显示路径"
+    );
+    let mut keys: Vec<&str> = err.params.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["osError", "path"], "错误参数与整份口径一致（不含偏移）");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}

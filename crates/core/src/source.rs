@@ -35,7 +35,7 @@ use crate::proxy::{self, ProxyLease};
 use crate::request::{self, Kind, Mode, Request};
 use crate::result::ResultSet;
 use crate::route;
-use crate::segment::{chunk_ranges, feed_range, LiveIndex, Segment, Store};
+use crate::segment::{LineFeeder, LiveIndex, Segment, Store};
 use crate::sidecar::{CacheStore, Header, Payload};
 use crate::state::{self, Op, State};
 
@@ -1044,17 +1044,10 @@ fn open_path_for(display: &str) -> String {
     }
 }
 
-fn read_all_handle(file: &File, display: &str, size: u64) -> CoreResult<Vec<u8>> {
-    let mut data = vec![0u8; size as usize];
-    crate::identity::read_exact_at(file, &mut data, 0)
-        .map_err(|e| io_error(display.to_string(), &e))?;
-    Ok(data)
-}
-
 #[cfg(any(test, feature = "test-support"))]
 static OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 装载期的唯一打开入口：句柄供身份采集、整份读取与页读取复用。
+/// 装载期的唯一打开入口：句柄供身份采集、流式读取与页读取复用。
 fn open_source(path: &str) -> std::io::Result<File> {
     let file = File::open(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -1067,33 +1060,48 @@ fn open_count() -> u64 {
     OPEN_COUNT.load(Ordering::SeqCst)
 }
 
-fn parse_with_progress(
-    data: &[u8],
+/// 边读边解析：按块定位读 `[0, limit)`，切行后即时喂段装配器，逐块发布。
+/// 定位读不改文件游标（D1）；块边界可落在行内任意位置（含 `\r\n`、BOM 中间）。
+#[allow(clippy::too_many_arguments)]
+fn stream_load(
+    file: &File,
+    display: &str,
+    limit: u64,
+    chunk_sizes: (usize, usize),
     progress: &Progress,
     cancelled: &dyn Fn() -> bool,
     pause: &dyn Fn(),
-    chunk_sizes: (usize, usize),
     publish: &dyn Fn(Vec<Arc<Segment>>),
 ) -> CoreResult<(Payload, Vec<Arc<Segment>>)> {
     let mut store = Store::new();
-    let mut processed = 0usize;
-    for (start, end) in chunk_ranges(data, chunk_sizes.0, chunk_sizes.1) {
+    let mut feeder = LineFeeder::new();
+    // 首块至少 3 字节，保证首行 BOM 判定不跨空转
+    let mut block = chunk_sizes.0.max(3);
+    let mut off: u64 = 0;
+    let mut processed: u64 = 0;
+    while off < limit {
         if cancelled() {
             return Err(CoreError::new(CLOSED));
         }
-        feed_range(&mut store, data, start, end);
+        let want = block.min((limit - off) as usize);
+        crate::identity::read_exact_at(file, feeder.reserve(want), off)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        feeder.commit(&mut store, want);
         store.freeze();
         publish(store.frozen().to_vec());
-        if end - processed >= (1 << 20) {
-            processed = end;
+        off += want as u64;
+        if off - processed >= (1 << 20) {
+            processed = off;
             pause();
-            progress.advance(end as u64);
+            progress.advance(off);
         }
+        block = chunk_sizes.1.max(1);
     }
     if cancelled() {
         return Err(CoreError::new(CLOSED));
     }
-    progress.advance(data.len() as u64);
+    feeder.finish(&mut store);
+    progress.advance(limit);
     Ok(store.into_parts())
 }
 
@@ -1214,14 +1222,14 @@ fn parse_source(
     cache: &Option<Arc<CacheStore>>,
 ) -> CoreResult<(Arc<Payload>, u64, Option<PendingSave>)> {
     enter_stage(shared, Stage::Indexing, Some(identity.size));
-    let data = read_all_handle(file, display, identity.size)?;
-    check_cancel(shared)?;
-    let (payload, segments) = parse_with_progress(
-        &data,
+    let (payload, segments) = stream_load(
+        file,
+        display,
+        identity.size,
+        shared.chunk_sizes(),
         &shared.progress,
         &check_cancel_hook(shared),
         &pause_hook(shared),
-        shared.chunk_sizes(),
         &|segs| shared.live.publish(segs),
     )?;
     shared.live.publish(segments);
@@ -1243,7 +1251,7 @@ fn parse_source(
             payload: Arc::clone(&payload),
         });
     }
-    Ok((payload, data.len() as u64, pending))
+    Ok((payload, identity.size, pending))
 }
 
 fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()> {
@@ -1298,18 +1306,19 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()>
         .len();
 
     enter_stage(shared, Stage::Indexing, Some(size));
-    let data = read_all_handle(&file, &dest_display, size)?;
-    let (payload, segments) = parse_with_progress(
-        &data,
+    let (payload, segments) = stream_load(
+        &file,
+        &dest_display,
+        size,
+        shared.chunk_sizes(),
         &shared.progress,
         &check_cancel_hook(shared),
         &pause_hook(shared),
-        shared.chunk_sizes(),
         &|segs| shared.live.publish(segs),
     )?;
     shared.live.publish(segments);
     check_cancel(shared)?;
-    store_result(inner, shared, Arc::new(payload), data.len() as u64, file);
+    store_result(inner, shared, Arc::new(payload), size, file);
     Ok(())
 }
 
