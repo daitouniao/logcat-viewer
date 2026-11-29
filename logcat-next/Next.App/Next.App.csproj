@@ -8,6 +8,7 @@
     <IsPackable>false</IsPackable>
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <!-- 版本号继承自仓库根 Directory.Build.props（唯一来源） -->
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
@@ -33,6 +34,7 @@
   -->
   <ItemGroup>
     <None Include="Assets\Strings.*.json" CopyToOutputDirectory="PreserveNewest" Link="Strings\%(Filename)%(Extension)" />
+    <AvaloniaResource Include="Assets\app.ico" />
   </ItemGroup>
 
   <!--

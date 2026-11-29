@@ -3,6 +3,7 @@
         xmlns:loc="clr-namespace:Next.App.Localization;assembly=Next.App"
         xmlns:c="using:Next.App.Controls"
         x:Class="Next.App.Views.MainWindow"
+        Icon="/Assets/app.ico"
         Title="{loc:Loc Key=App.Title}"
         Width="1200" Height="720"
         FontFamily="Microsoft YaHei UI, Segoe UI"
