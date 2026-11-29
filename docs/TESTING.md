@@ -20,6 +20,11 @@
 > 声明覆盖、源关闭后仍可导出）。全量实测主仓 **931/931**、Next **235/235**，无跳过。主仓覆盖率未重采；
 > Rust 侧用例与覆盖率见 §6。
 
+> 2026-11-29 **next-structured-filter**：Next.Tests 235 → **264**（+29：`FilterConditionsTests` 17 条
+> 覆盖级别码/全选未启用、数值去重排序与越界、载荷省略默认键、等价判定；`FilterStateTests` 12 条
+> 覆盖结构化载荷、空正文+级别、全选清除、非法字段不查询、同条件不重建、清除/重置与 VM 错误字段）。
+> 全量实测主仓 **931/931**、Next **264/264**，无跳过。主仓覆盖率未重采；Rust 侧用例与覆盖率见 §6。
+
 > 2026-11-29 **rust-core-marks-persist**：930 → **931**（+1：`LogcoreBindingTests` 新增
 > `WarningEventParsesKindAndParams`，六类事件解析用例同步把 warning 纳入形状断言）。
 > 全量实测 Debug **931/931**、en-US **931/931**，无跳过；Next.Tests 146 → **147**

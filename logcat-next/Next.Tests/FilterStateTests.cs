@@ -415,6 +415,191 @@ public class FilterStateTests
         Assert.Equal(800, emptyController.ConsumeScrollRow());
     }
 
+    // ── 结构化条件（tasks 3.1/3.2） ──
+
+    /// <summary>结构化条件与正文、标记一起写入同一查询载荷。</summary>
+    [Fact]
+    public async Task StructuredConditionsBuildSinglePayload()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        controller.PidInput = "100 200";
+        controller.TidInput = "7";
+        controller.TagInput = "Activity";
+        controller.MinuteInput = "30";
+        controller.LevelMask = FilterConditions.MaskForCode(4) | FilterConditions.MaskForCode(5);
+        controller.MarkedOnly = true;
+
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(0, 100));
+
+        using var doc = JsonDocument.Parse(Assert.Single(opener.Payloads));
+        Assert.Equal([4, 5],
+            doc.RootElement.GetProperty("levels").EnumerateArray().Select(v => v.GetInt32()).ToArray());
+        Assert.Equal([100, 200],
+            doc.RootElement.GetProperty("pids").GetProperty("values")
+                .EnumerateArray().Select(v => v.GetInt32()).ToArray());
+        Assert.Equal([7],
+            doc.RootElement.GetProperty("tids").GetProperty("values")
+                .EnumerateArray().Select(v => v.GetInt32()).ToArray());
+        Assert.Equal([30],
+            doc.RootElement.GetProperty("minutes").EnumerateArray().Select(v => v.GetInt32()).ToArray());
+        Assert.Equal("substring", doc.RootElement.GetProperty("tags").GetProperty("match").GetString());
+        Assert.Equal("or", doc.RootElement.GetProperty("msg").GetProperty("op").GetString());
+        Assert.True(doc.RootElement.GetProperty("markedOnly").GetBoolean());
+        Assert.Equal(["hit"], controller.ActiveKeywords);
+    }
+
+    /// <summary>正文为空但级别条件存在时只应用其余条件，不算清除。</summary>
+    [Fact]
+    public async Task EmptyMessageWithLevelApplies()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.LevelMask = FilterConditions.MaskForCode(5);
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Applied, action);
+        Assert.True(controller.IsActive);
+        Assert.Empty(controller.ActiveKeywords);
+        Assert.Single(opener.Payloads);
+    }
+
+    /// <summary>七个级别全选等同未启用：空正文时按清除处理且不查询。</summary>
+    [Fact]
+    public async Task AllLevelsSelectedClearsWithoutQuery()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.LevelMask = FilterConditions.AllLevelsMask;
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Cleared, action);
+        Assert.Equal(0, opener.Opens);
+        Assert.Equal(FilterConditions.AllLevelsMask, controller.LevelMask);
+    }
+
+    /// <summary>非法 PID 保留原视图与输入，标出字段且不发起查询。</summary>
+    [Fact]
+    public async Task InvalidPidKeepsViewAndMarksField()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+        var view = controller.View;
+
+        controller.PidInput = "abc";
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.True(controller.HasError);
+        Assert.Equal(FilterConditions.PidInvalid, controller.ErrorReasonKey);
+        Assert.Equal(FilterField.Pid, controller.ErrorField);
+        Assert.Same(view, controller.View);
+        Assert.Equal("abc", controller.PidInput);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    /// <summary>数值非法时切换级别：级别选择保留并报错，不查询。</summary>
+    [Fact]
+    public async Task InvalidPidWithLevelKeepsSelection()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.PidInput = "abc";
+        controller.LevelMask = FilterConditions.MaskForCode(5);
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Equal(FilterConditions.MaskForCode(5), controller.LevelMask);
+        Assert.True(controller.HasError);
+        Assert.Equal(0, opener.Opens);
+    }
+
+    /// <summary>结构化条件顺序 / 大小写 / 重复值不同但归一化相同不重建视图。</summary>
+    [Fact]
+    public async Task SameStructuredConditionsDoNotRebuild()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.PidInput = "100 200";
+        controller.TagInput = "Activity";
+        controller.LevelMask = FilterConditions.MaskForCode(4);
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(0, 100));
+        var view = controller.View;
+
+        controller.PidInput = "0200 0100";
+        controller.TagInput = "activity";
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Same(view, controller.View);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    /// <summary>修改任一输入立即清除错误与字段标记。</summary>
+    [Fact]
+    public async Task ErrorClearsOnInputChange()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.MinuteInput = "60";
+        await controller.ApplyAsync(0, 100);
+        Assert.Equal(FilterField.Minute, controller.ErrorField);
+
+        controller.ClearErrorOnInputChange();
+
+        Assert.False(controller.HasError);
+        Assert.Null(controller.ErrorReasonKey);
+        Assert.Equal(FilterField.None, controller.ErrorField);
+    }
+
+    /// <summary>清除过滤同时清空正文、PID/TID/Tag/分钟与级别选择。</summary>
+    [Fact]
+    public async Task ClearResetsAllStructuredInputs()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        controller.PidInput = "100";
+        controller.TidInput = "7";
+        controller.TagInput = "Activity";
+        controller.MinuteInput = "30";
+        controller.LevelMask = FilterConditions.MaskForCode(5);
+        await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Cleared, controller.Clear(500));
+
+        Assert.Equal("", controller.Input);
+        Assert.Equal("", controller.PidInput);
+        Assert.Equal("", controller.TidInput);
+        Assert.Equal("", controller.TagInput);
+        Assert.Equal("", controller.MinuteInput);
+        Assert.Equal(0, controller.LevelMask);
+        Assert.Equal(0, controller.AppliedLevelMask);
+    }
+
+    /// <summary>装载新文件重置全部结构化条件。</summary>
+    [Fact]
+    public void ResetClearsAllStructuredInputs()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.PidInput = "100";
+        controller.TagInput = "Activity";
+        controller.LevelMask = FilterConditions.MaskForCode(5);
+
+        controller.Reset();
+
+        Assert.Equal("", controller.PidInput);
+        Assert.Equal("", controller.TagInput);
+        Assert.Equal(0, controller.LevelMask);
+    }
+
     // ── 视图模型接线 ──
 
     sealed class StubView : IViewRowSource
@@ -493,5 +678,65 @@ public class FilterStateTests
         Assert.Equal("过滤失败", vm.StatusText);
         Assert.Equal("", vm.CounterText);
         Assert.Equal("hit", vm.FilterText);
+    }
+
+    /// <summary>VM 暴露出错字段；修改输入立即清除错误与红框定位。</summary>
+    [Fact]
+    public async Task VmStructuredErrorFieldClearsOnEdit()
+    {
+        var opener = new Opener();
+        var vm = MakeViewModel(opener);
+        vm.PidText = "abc";
+
+        await vm.ApplyFilterAsync(0);
+
+        Assert.False(string.IsNullOrEmpty(vm.FilterErrorText));
+        Assert.Equal(FilterField.Pid, vm.FilterErrorField);
+
+        vm.PidText = "100";
+
+        Assert.Equal(FilterField.None, vm.FilterErrorField);
+        Assert.Null(vm.FilterErrorText);
+    }
+
+    /// <summary>级别面板 Esc 取消：恢复到已生效选择，不发起新查询。</summary>
+    [Fact]
+    public async Task VmRestoreAppliedLevels()
+    {
+        var opener = new Opener();
+        var vm = MakeViewModel(opener);
+        vm.LevelMask = FilterConditions.MaskForCode(4);
+        await vm.ApplyFilterAsync(0);
+        Assert.Equal(FilterConditions.MaskForCode(4), vm.AppliedLevelMask);
+
+        vm.LevelMask = FilterConditions.MaskForCode(5);
+        Assert.Equal("E Error", vm.LevelSummary);
+
+        vm.RestoreAppliedLevels();
+
+        Assert.Equal(FilterConditions.MaskForCode(4), vm.LevelMask);
+        Assert.Equal("W Warn", vm.LevelSummary);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    /// <summary>清除过滤同时清空结构化输入与级别选择。</summary>
+    [Fact]
+    public async Task VmClearResetsStructuredInputs()
+    {
+        var opener = new Opener();
+        var vm = MakeViewModel(opener);
+        vm.PidText = "100";
+        vm.TagText = "Activity";
+        vm.MinuteText = "30";
+        vm.LevelMask = FilterConditions.MaskForCode(5);
+        await vm.ApplyFilterAsync(0);
+
+        vm.ClearFilter(null);
+
+        Assert.Equal("", vm.PidText);
+        Assert.Equal("", vm.TagText);
+        Assert.Equal("", vm.MinuteText);
+        Assert.Equal(0, vm.LevelMask);
+        Assert.Equal(0, vm.AppliedLevelMask);
     }
 }

@@ -185,8 +185,111 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 return;
             }
             _filter.Input = value;
+            _filter.ClearErrorOnInputChange();
             Raise();
         }
+    }
+
+    /// <summary>PID 条件原文（design D2）。</summary>
+    public string PidText
+    {
+        get => _filter.PidInput;
+        set
+        {
+            if (_filter.PidInput == value)
+            {
+                return;
+            }
+            _filter.PidInput = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>TID 条件原文。</summary>
+    public string TidText
+    {
+        get => _filter.TidInput;
+        set
+        {
+            if (_filter.TidInput == value)
+            {
+                return;
+            }
+            _filter.TidInput = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>Tag 条件原文。</summary>
+    public string TagText
+    {
+        get => _filter.TagInput;
+        set
+        {
+            if (_filter.TagInput == value)
+            {
+                return;
+            }
+            _filter.TagInput = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>分钟条件原文（0–59）。</summary>
+    public string MinuteText
+    {
+        get => _filter.MinuteInput;
+        set
+        {
+            if (_filter.MinuteInput == value)
+            {
+                return;
+            }
+            _filter.MinuteInput = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>级别位掩码（双向绑定）；面板内切换只改这里，不发起查询。</summary>
+    public int LevelMask
+    {
+        get => _filter.LevelMask;
+        set
+        {
+            if (_filter.LevelMask == value)
+            {
+                return;
+            }
+            _filter.LevelMask = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+            Raise(nameof(LevelSummary));
+        }
+    }
+
+    /// <summary>已生效的级别位掩码；面板 Esc 取消时恢复到此值。</summary>
+    public int AppliedLevelMask => _filter.AppliedLevelMask;
+
+    /// <summary>级别按钮提示：已选级别英文全称；未启用为空。</summary>
+    public string LevelSummary => FilterConditions.LevelSummary(LevelMask);
+
+    /// <summary>出错字段（红框定位）；无错误为 None。</summary>
+    public FilterField FilterErrorField => _filter.ErrorField;
+
+    /// <summary>级别面板 Esc 取消：恢复已生效的级别选择，不发起查询。</summary>
+    public void RestoreAppliedLevels()
+    {
+        if (_filter.LevelMask == _filter.AppliedLevelMask)
+        {
+            return;
+        }
+        _filter.LevelMask = _filter.AppliedLevelMask;
+        Raise(nameof(LevelMask));
+        Raise(nameof(LevelSummary));
     }
 
     /// <summary>过滤套用 / 清除后的滚动目标（视图行号）；窗口据此移动滚动条。</summary>
@@ -506,6 +609,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Provider = _filter.View ?? _fullView;
         ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
         Raise(nameof(FilterText));
+        Raise(nameof(PidText));
+        Raise(nameof(TidText));
+        Raise(nameof(TagText));
+        Raise(nameof(MinuteText));
+        Raise(nameof(LevelMask));
+        Raise(nameof(AppliedLevelMask));
+        Raise(nameof(LevelSummary));
+        Raise(nameof(FilterErrorField));
         Raise(nameof(FilterEnabled));
         Raise(nameof(MarkedOnly));
         Raise(nameof(MarkedOnlyText));
@@ -532,6 +643,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(StatusText));
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
+        Raise(nameof(FilterErrorField));
+        Raise(nameof(LevelSummary));
         Raise(nameof(MarkedOnlyText));
         Raise(nameof(MarkedOnlyCheckText));
     }

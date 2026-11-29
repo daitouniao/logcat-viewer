@@ -8,6 +8,56 @@
         FontFamily="Microsoft YaHei UI, Segoe UI"
         FontSize="12">
 
+  <Window.Styles>
+    <Style Selector="TextBox.invalid">
+      <Setter Property="BorderBrush" Value="#D9534F" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <!-- 过滤行行高 24：Fluent 默认模板内固定 32 高的勾选框区域会超出行高被裁剪，
+         这里用紧凑模板（勾选框 20×20 顶部对齐），状态样式仍由主题按部件名生效 -->
+    <Style Selector="CheckBox#MarkedOnlyCheck">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid ColumnDefinitions="20,*">
+            <Border Name="PART_Border" Grid.ColumnSpan="2"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}" />
+            <Grid Width="20" Height="20" VerticalAlignment="Top">
+              <Border Name="NormalRectangle"
+                      Width="20" Height="20"
+                      BorderBrush="{DynamicResource CheckBoxCheckBackgroundStrokeUnchecked}"
+                      Background="{DynamicResource CheckBoxCheckBackgroundFillUnchecked}"
+                      BorderThickness="{DynamicResource CheckBoxBorderThemeThickness}"
+                      CornerRadius="{TemplateBinding CornerRadius}"
+                      UseLayoutRounding="False" />
+              <Viewbox UseLayoutRounding="False">
+                <Panel>
+                  <Panel Width="16" Height="16" />
+                  <Path Name="CheckGlyph"
+                        Opacity="0"
+                        Fill="{DynamicResource CheckBoxCheckGlyphForegroundUnchecked}"
+                        Stretch="Uniform"
+                        VerticalAlignment="Center"
+                        FlowDirection="LeftToRight" />
+                </Panel>
+              </Viewbox>
+            </Grid>
+            <ContentPresenter Name="PART_ContentPresenter" Grid.Column="1"
+                              Content="{TemplateBinding Content}"
+                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                              Margin="{TemplateBinding Padding}"
+                              RecognizesAccessKey="True"
+                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                              TextWrapping="Wrap" />
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+  </Window.Styles>
+
   <DockPanel>
 
     <Menu DockPanel.Dock="Top">
@@ -26,35 +76,68 @@
       </MenuItem>
     </Menu>
 
-    <!-- 过滤行（design D7）：位于列标题上方，输入框左端与宽度对齐 Message 列；
-         「仅看标记」复选框在行号列标题上。位置与宽度由代码按列布局计算。
+    <!-- 过滤行（design D1/D2）：位于列标题上方，各条件控件按列起点与列宽定位；
+         「仅看标记」在行号列，正文框在 Message 列。位置与宽度由代码按列布局计算。
          滚轮悬停时滚动目标仍是日志列表 -->
     <Border DockPanel.Dock="Top" Background="{DynamicResource Surface.Panel}"
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
+            ClipToBounds="True"
             PointerWheelChanged="OnChromeWheel">
-      <Grid x:Name="FilterRow" Height="24">
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="0" />
-          <ColumnDefinition Width="0" />
-          <ColumnDefinition Width="*" />
-        </Grid.ColumnDefinitions>
-        <CheckBox x:Name="MarkedOnlyCheck" Grid.Column="0"
+      <Canvas x:Name="FilterRow" Height="24" ClipToBounds="True">
+        <CheckBox x:Name="MarkedOnlyCheck"
+                  AutomationProperties.AutomationId="MarkedOnlyCheck"
+                  Canvas.Left="0" Canvas.Top="0"
                   Content="{Binding MarkedOnlyCheckText}"
                   HorizontalAlignment="Left" VerticalAlignment="Center"
-                  Height="20" MinWidth="0" Padding="0"
+                  Height="20" MinHeight="0" MinWidth="0" Padding="0"
                   IsChecked="{Binding MarkedOnly, Mode=TwoWay}"
                   IsEnabled="{Binding FilterEnabled}"
                   Focusable="False"
                   ToolTip.Tip="{Binding MarkedOnlyText}"
                   Click="OnMarkedOnlyClick" />
-        <TextBox x:Name="FilterBox" Grid.Column="1"
+        <TextBox x:Name="MinuteBox" Canvas.Top="0"
+                 Text="{Binding MinuteText, Mode=TwoWay}"
+                 IsEnabled="{Binding FilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Minute}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="PidBox" Canvas.Top="0"
+                 Text="{Binding PidText, Mode=TwoWay}"
+                 IsEnabled="{Binding FilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Pid}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="TidBox" Canvas.Top="0"
+                 Text="{Binding TidText, Mode=TwoWay}"
+                 IsEnabled="{Binding FilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Tid}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <Button x:Name="LevelButton" AutomationProperties.AutomationId="LevelButton"
+                Canvas.Top="0" Content="Lv"
+                Height="24" MinHeight="0" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                IsEnabled="{Binding FilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Level.Tooltip}"
+                Click="OnLevelButtonClick" />
+        <TextBox x:Name="TagBox" Canvas.Top="0"
+                 Text="{Binding TagText, Mode=TwoWay}"
+                 IsEnabled="{Binding FilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Tag}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="FilterBox" Canvas.Top="0"
                  Text="{Binding FilterText, Mode=TwoWay}"
                  IsEnabled="{Binding FilterEnabled}"
                  Watermark="{loc:Loc Key=Filter.Placeholder}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
                  Padding="6,0" />
-      </Grid>
+      </Canvas>
     </Border>
 
     <!-- 列标题：位置由 ColumnLayout 统一给出（与画布列起点同源，不走本地化，与旧查看器同口径）；
