@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -27,6 +27,7 @@ use crate::format;
 use crate::identity::Identity;
 use crate::locks;
 use crate::marks::Marks;
+use crate::marks_persist;
 use crate::parse::Indexer;
 use crate::page;
 use crate::probe;
@@ -229,7 +230,52 @@ struct Inner {
     sender: Option<Sender<Batch>>,
     consumer: Option<JoinHandle<()>>,
     loader: Option<JoinHandle<()>>,
+    marks_writer: Option<Arc<MarksWriter>>,
     plan_valid: bool,
+}
+
+#[derive(Default)]
+struct WriterSignal {
+    lock: Mutex<()>,
+    cv: Condvar,
+    stop: AtomicBool,
+    flush: AtomicBool,
+}
+
+struct MarksWriter {
+    signal: Arc<WriterSignal>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    warned: Arc<AtomicBool>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MarksWriter {
+    fn notify(&self) {
+        let _guard = self.signal.lock.lock().unwrap();
+        self.signal.cv.notify_all();
+    }
+
+    fn request_stop(&self, flush: bool) {
+        self.signal.flush.store(flush, Ordering::SeqCst);
+        let _guard = self.signal.lock.lock().unwrap();
+        self.signal.stop.store(true, Ordering::SeqCst);
+        self.signal.cv.notify_all();
+    }
+
+    /// 取消 / 失败 / 释放：只阻止新写，已开始的原子写允许完成，不 join。
+    fn stop_detached(&self) {
+        self.request_stop(false);
+        self.handle.lock().unwrap().take();
+    }
+
+    /// 关闭：脏集合同步写一次后退出；此次失败不告警。
+    fn stop_and_flush(&self) {
+        self.request_stop(true);
+        let handle = self.handle.lock().unwrap().take();
+        if let Some(join) = handle {
+            let _ = join.join();
+        }
+    }
 }
 
 /// 装载完成后交后台线程的 sidecar 落盘任务（Done 事件先发，失败静默）。
@@ -488,7 +534,8 @@ impl SourceHandle {
         self.set_state(State::Committing);
         let shared = self.shared.clone();
         let handle = self.inner.clone();
-        inner.loader = Some(std::thread::spawn(move || run_loader(handle, shared)));
+        let marks = Arc::clone(&self.marks);
+        inner.loader = Some(std::thread::spawn(move || run_loader(handle, shared, marks)));
     }
 
     fn accept_device(&self, inner: &mut Inner) {
@@ -638,6 +685,10 @@ impl SourceHandle {
         if let Some(join) = loader {
             let _ = join.join();
         }
+        let writer = self.inner.lock().unwrap().marks_writer.take();
+        if let Some(writer) = writer {
+            writer.stop_and_flush();
+        }
 
         let _life = self.lifecycle.lock().unwrap();
         let mut inner = self.inner.lock().unwrap();
@@ -752,28 +803,41 @@ impl SourceHandle {
     /// 标记一行：状态门禁先于参数校验；越界行不改集合。
     pub fn mark(&self, row: u32) -> CoreResult<()> {
         state::check(self.state(), Op::Mark)?;
-        let row_count = self.loaded_row_count()?;
+        let (row_count, writer) = self.marks_context()?;
         if row as usize >= row_count {
             return Err(CoreError::invalid_arg("row"));
         }
-        self.marks.mark(row);
+        if self.marks.mark(row) {
+            if let Some(writer) = writer {
+                writer.notify();
+            }
+        }
         Ok(())
     }
 
     /// 取消一行标记：状态门禁先于参数校验；越界行不改集合。
     pub fn unmark(&self, row: u32) -> CoreResult<()> {
         state::check(self.state(), Op::Unmark)?;
-        let row_count = self.loaded_row_count()?;
+        let (row_count, writer) = self.marks_context()?;
         if row as usize >= row_count {
             return Err(CoreError::invalid_arg("row"));
         }
-        self.marks.unmark(row);
+        if self.marks.unmark(row) {
+            if let Some(writer) = writer {
+                writer.notify();
+            }
+        }
         Ok(())
     }
 
     pub fn clear_marks(&self) -> CoreResult<()> {
         state::check(self.state(), Op::ClearMarks)?;
-        self.marks.clear();
+        let writer = self.inner.lock().unwrap().marks_writer.clone();
+        if self.marks.clear() {
+            if let Some(writer) = writer {
+                writer.notify();
+            }
+        }
         Ok(())
     }
 
@@ -819,7 +883,16 @@ impl SourceHandle {
         Ok(self.marks.bits(start as u32, &mut out[..write]))
     }
 
-    /// 标记路径只短暂取 `inner` 读行数，释放后才进 `marks` 锁（D7 锁顺序）。
+    /// 标记路径只短暂取 `inner` 读行数与写线程句柄，释放后才进 `marks` 锁（D9 锁顺序）。
+    fn marks_context(&self) -> CoreResult<(usize, Option<Arc<MarksWriter>>)> {
+        let g = self.inner.lock().unwrap();
+        let payload = g
+            .payload
+            .as_ref()
+            .ok_or_else(|| CoreError::new(INVALID_STATE))?;
+        Ok((payload.row_count(), g.marks_writer.clone()))
+    }
+
     fn loaded_row_count(&self) -> CoreResult<usize> {
         let g = self.inner.lock().unwrap();
         let payload = g
@@ -866,6 +939,10 @@ impl SourceHandle {
 
     pub fn has_source_handle(&self) -> bool {
         self.inner.lock().unwrap().source_file.is_some()
+    }
+
+    pub fn marks_writer_installed(&self) -> bool {
+        self.inner.lock().unwrap().marks_writer.is_some()
     }
 }
 
@@ -916,11 +993,15 @@ fn new_inner(req: Request) -> Inner {
         sender: None,
         consumer: None,
         loader: None,
+        marks_writer: None,
         plan_valid: true,
     }
 }
 
 fn cleanup_resources(inner: &mut Inner) {
+    if let Some(writer) = inner.marks_writer.take() {
+        writer.stop_detached();
+    }
     // 先释放源句柄，再删由句柄占用的临时产物（Windows 上占用会阻止删除）。
     inner.source_file.take();
     if let Some(mut lease) = inner.lease.take() {
@@ -1018,12 +1099,12 @@ fn parse_with_progress(
 
 // ── 装载线程 ──
 
-fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>) {
+fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) {
     shared.wait_loader_gate();
     enter_stage(&shared, Stage::Opening, None);
     let route = inner.lock().unwrap().route;
     let result = match route {
-        Route::LocalDirect => load_local(&inner, &shared),
+        Route::LocalDirect => load_local(&inner, &shared, &marks),
         Route::ProxySpool => load_proxy(&inner, &shared),
         Route::DeviceStream => Ok(()),
     };
@@ -1059,7 +1140,11 @@ fn check_cancel_hook(shared: &Shared) -> impl Fn() -> bool + '_ {
     move || shared.cancelled.load(Ordering::SeqCst)
 }
 
-fn load_local(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()> {
+fn load_local(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+) -> CoreResult<()> {
     let (display, open_path, plan_identity, cache, cache_hit) = {
         let mut g = inner.lock().unwrap();
         let display = g.request.path.clone().unwrap();
@@ -1107,7 +1192,14 @@ fn load_local(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()>
     };
 
     check_cancel(shared)?;
+    let for_restore = Arc::clone(&payload);
     store_result(inner, shared, payload, doc_size, file);
+    if let Some(cache) = cache.as_ref() {
+        let path = cache.marks_path(&display);
+        marks_persist::load_into(&path, &identity, &for_restore, marks);
+        check_cancel(shared)?;
+        install_marks_writer(inner, shared, marks, path, &identity, &for_restore);
+    }
     inner.lock().unwrap().pending_save = pending;
     Ok(())
 }
@@ -1271,6 +1363,152 @@ static FLUSH_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(test)]
 pub(crate) fn set_flush_delay_ms(ms: u64) {
     FLUSH_DELAY_MS.store(ms, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static MARKS_DEBOUNCE_MS: AtomicU64 = AtomicU64::new(500);
+
+#[cfg(test)]
+pub(crate) fn set_marks_debounce_ms(ms: u64) {
+    MARKS_DEBOUNCE_MS.store(ms, Ordering::SeqCst);
+}
+
+fn marks_debounce_ms() -> u64 {
+    #[cfg(test)]
+    {
+        MARKS_DEBOUNCE_MS.load(Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        500
+    }
+}
+
+/// 发布 `Loaded` 之前安装写线程；安装时再次检查取消，覆盖「装载期间才安装」的竞态。
+fn install_marks_writer(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+    path: PathBuf,
+    identity: &Identity,
+    payload: &Arc<Payload>,
+) {
+    let signal = Arc::new(WriterSignal::default());
+    let warned = Arc::new(AtomicBool::new(false));
+    let writer = Arc::new(MarksWriter {
+        signal: Arc::clone(&signal),
+        warned: Arc::clone(&warned),
+        handle: Mutex::new(None),
+    });
+    let mut g = inner.lock().unwrap();
+    if g.marks_writer.is_some() || shared.cancelled.load(Ordering::SeqCst) {
+        return;
+    }
+    let loop_marks = Arc::clone(marks);
+    let loop_payload = Arc::clone(payload);
+    let loop_shared = Arc::clone(shared);
+    let size = identity.size;
+    let head_hash = identity.head_hash;
+    let handle = std::thread::spawn(move || {
+        marks_writer_loop(
+            loop_marks,
+            loop_payload,
+            path,
+            size,
+            head_hash,
+            loop_shared,
+            signal,
+            warned,
+        )
+    });
+    *writer.handle.lock().unwrap() = Some(handle);
+    g.marks_writer = Some(writer);
+}
+
+fn marks_writer_loop(
+    marks: Arc<Marks>,
+    payload: Arc<Payload>,
+    path: PathBuf,
+    size: u64,
+    head_hash: u64,
+    shared: Arc<Shared>,
+    signal: Arc<WriterSignal>,
+    warned: Arc<AtomicBool>,
+) {
+    loop {
+        {
+            let mut guard = signal.lock.lock().unwrap();
+            while !signal.stop.load(Ordering::SeqCst) && !marks.is_dirty() {
+                guard = signal.cv.wait(guard).unwrap();
+            }
+        }
+        if signal.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let deadline = Instant::now() + Duration::from_millis(marks_debounce_ms());
+        let mut guard = signal.lock.lock().unwrap();
+        loop {
+            if signal.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = signal.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        drop(guard);
+        if signal.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(rows) = marks.take_dirty_snapshot() {
+            if let Err(e) = write_marks(&path, size, head_hash, &payload, &rows) {
+                if !warned.swap(true, Ordering::SeqCst) {
+                    shared.events.push(Event::Warning {
+                        kind: "marksPersistFailed",
+                        params: json!({
+                            "path": path.to_string_lossy(),
+                            "osError": e.raw_os_error().unwrap_or(0),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+    if signal.flush.load(Ordering::SeqCst) {
+        if let Some(rows) = marks.take_dirty_snapshot() {
+            let _ = write_marks(&path, size, head_hash, &payload, &rows);
+        }
+    }
+}
+
+fn write_marks(
+    path: &Path,
+    size: u64,
+    head_hash: u64,
+    payload: &Payload,
+    rows: &[u32],
+) -> std::io::Result<()> {
+    let entries: Vec<marks_persist::Entry> = rows
+        .iter()
+        .filter(|&&row| (row as usize) < payload.row_count())
+        .map(|&row| {
+            let i = row as usize;
+            marks_persist::Entry {
+                row,
+                offs: payload.offs[i],
+                len: payload.lens[i],
+            }
+        })
+        .collect();
+    marks_persist::save(
+        path,
+        size,
+        head_hash,
+        payload.row_count() as u32,
+        &entries,
+    )
 }
 
 // ── 消化线程 ──

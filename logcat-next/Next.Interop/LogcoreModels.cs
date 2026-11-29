@@ -43,16 +43,18 @@ public sealed record LogcoreProgress(string Stage, ulong Value, ulong? Total)
             : root.GetProperty("total").GetUInt64());
 }
 
-/// <summary>事件：stage / appended / stopped / done / error。</summary>
+/// <summary>事件：stage / appended / warning / stopped / done / error。</summary>
 public sealed class LogcoreEvent
 {
     public string Type { get; init; } = "";
+    public string? Kind { get; init; }
     public string? Stage { get; init; }
     public ulong? Value { get; init; }
     public ulong? Total { get; init; }
     public ulong? Rows { get; init; }
     public ulong? TotalRows { get; init; }
     public int? Code { get; init; }
+    public IReadOnlyDictionary<string, JsonElement>? Params { get; init; }
 
     public static LogcoreEvent Parse(JsonElement root)
     {
@@ -74,13 +76,33 @@ public sealed class LogcoreEvent
                 Rows = root.GetProperty("rows").GetUInt64(),
                 TotalRows = root.GetProperty("totalRows").GetUInt64(),
             },
+            "warning" => new LogcoreEvent
+            {
+                Type = type,
+                Kind = root.GetProperty("kind").GetString(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
+            },
             "error" => new LogcoreEvent
             {
                 Type = type,
                 Code = root.GetProperty("code").GetInt32(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
             },
             _ => new LogcoreEvent { Type = type },
         };
+    }
+
+    static IReadOnlyDictionary<string, JsonElement> ParseParams(JsonElement p)
+    {
+        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var item in p.EnumerateObject())
+            {
+                result[item.Name] = item.Value.Clone();
+            }
+        }
+        return result;
     }
 }
 

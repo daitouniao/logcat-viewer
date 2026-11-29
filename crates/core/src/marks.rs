@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 #[derive(Default)]
 pub struct Marks {
     rows: Mutex<BTreeSet<u32>>,
+    dirty: AtomicBool,
 }
 
 impl Marks {
@@ -16,16 +18,52 @@ impl Marks {
         Self::default()
     }
 
-    pub fn mark(&self, row: u32) {
-        self.rows.lock().unwrap().insert(row);
+    pub fn mark(&self, row: u32) -> bool {
+        let mut set = self.rows.lock().unwrap();
+        let changed = set.insert(row);
+        if changed {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        changed
     }
 
-    pub fn unmark(&self, row: u32) {
-        self.rows.lock().unwrap().remove(&row);
+    pub fn unmark(&self, row: u32) -> bool {
+        let mut set = self.rows.lock().unwrap();
+        let changed = set.remove(&row);
+        if changed {
+            self.dirty.store(true, Ordering::SeqCst);
+        }
+        changed
     }
 
-    pub fn clear(&self) {
-        self.rows.lock().unwrap().clear();
+    pub fn clear(&self) -> bool {
+        let mut set = self.rows.lock().unwrap();
+        if set.is_empty() {
+            return false;
+        }
+        set.clear();
+        self.dirty.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
+    }
+
+    /// 写线程入口：同一把集合锁内取快照并复位脏位；锁外写文件。
+    pub fn take_dirty_snapshot(&self) -> Option<Vec<u32>> {
+        let set = self.rows.lock().unwrap();
+        if !self.dirty.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        Some(set.iter().copied().collect())
+    }
+
+    /// 装载恢复入口：一次性整体替换，不保留旧成员。
+    pub fn replace_all(&self, rows: &[u32]) {
+        let mut set = self.rows.lock().unwrap();
+        set.clear();
+        set.extend(rows.iter().copied());
     }
 
     pub fn count(&self) -> u64 {
@@ -107,6 +145,34 @@ mod tests {
         marks.clear();
         assert_eq!(marks.count(), 0);
         marks.clear();
+        assert_eq!(marks.count(), 0);
+    }
+
+    #[test]
+    fn marks_reports_actual_changes_and_dirty_snapshot() {
+        let marks = Marks::new();
+        assert!(!marks.is_dirty());
+        assert!(marks.mark(3));
+        assert!(!marks.mark(3));
+        assert!(marks.is_dirty());
+        assert_eq!(marks.take_dirty_snapshot(), Some(vec![3]));
+        assert!(!marks.is_dirty());
+        assert_eq!(marks.take_dirty_snapshot(), None, "无新变更不重复写");
+        assert!(marks.clear());
+        assert!(!marks.clear());
+        assert_eq!(marks.take_dirty_snapshot(), Some(vec![]));
+        marks.replace_all(&[1, 2]);
+        assert!(!marks.is_dirty(), "恢复整体替换不置脏");
+    }
+
+    #[test]
+    fn marks_replace_all_overwrites() {
+        let marks = Marks::new();
+        marks.mark(1);
+        marks.mark(2);
+        marks.replace_all(&[7, 9, 9]);
+        assert_eq!(marks.snapshot_all(), HashSet::from([7u32, 9u32]));
+        marks.replace_all(&[]);
         assert_eq!(marks.count(), 0);
     }
 

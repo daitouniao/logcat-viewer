@@ -192,10 +192,11 @@ public sealed record LogcoreProgress(string Stage, ulong Value, ulong? Total)
             : root.GetProperty("total").GetUInt64());
 }
 
-/// <summary>事件（design D22）：stage / appended / stopped / done / error。</summary>
+/// <summary>事件（design D22）：stage / appended / warning / stopped / done / error。</summary>
 public sealed class LogcoreEvent
 {
     public string Type { get; init; } = "";
+    public string? Kind { get; init; }
     public string? Stage { get; init; }
     public ulong? Value { get; init; }
     public ulong? Total { get; init; }
@@ -223,6 +224,12 @@ public sealed class LogcoreEvent
                 Type = type,
                 Rows = root.GetProperty("rows").GetUInt64(),
                 TotalRows = root.GetProperty("totalRows").GetUInt64(),
+            },
+            "warning" => new LogcoreEvent
+            {
+                Type = type,
+                Kind = root.GetProperty("kind").GetString(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
             },
             "error" => new LogcoreEvent
             {
