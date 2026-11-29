@@ -12,6 +12,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use crate::crash;
+use crate::encoding::Encoding;
 use crate::parse::{is_banner, parse_line};
 use crate::sidecar::{CrashEntry, Payload};
 
@@ -51,6 +52,8 @@ struct PendingCrash {
 /// 段装配器：逐行追加列，按块冻结成段；字典与崩溃表全局共享。
 #[derive(Default)]
 pub struct Store {
+    /// 行文本归一编码：`Utf8` 零拷贝，`Gbk` 先解码再解析。
+    encoding: Encoding,
     tags: Vec<String>,
     tag_map: HashMap<String, i32>,
     exc_types: Vec<String>,
@@ -68,22 +71,32 @@ impl Store {
         Self::default()
     }
 
+    pub fn with_encoding(encoding: Encoding) -> Self {
+        Self {
+            encoding,
+            ..Self::default()
+        }
+    }
+
     /// 已索引行数（跨段累计）。
     pub fn rows(&self) -> usize {
         self.rows
     }
 
     /// 追加一行；空行 / 横幅返回 false（不成记录）。`offset` 为该行在文档中的起始字节。
-    pub fn push_line(&mut self, line: &[u8], offset: u64) -> bool {
+    /// 解析坐标取归一文本，`lens` 始终记文件字节长度。
+    pub fn push_line(&mut self, raw: &[u8], offset: u64) -> bool {
+        let raw_len = raw.len();
+        let text = self.encoding.normalize(raw);
+        let line: &[u8] = &text;
         self.feed_pending(line);
-        let len = line.len();
-        if len == 0 || is_banner(line) {
+        if line.is_empty() || is_banner(line) {
             return false;
         }
         let meta = parse_line(line);
-        let moff = meta.msg_offset.min(len) as i32;
+        let moff = meta.msg_offset.min(line.len()) as i32;
         self.current.offs.push(offset as i64);
-        self.current.lens.push(len as i32);
+        self.current.lens.push(raw_len as i32);
         self.current.moff.push(moff);
         self.current.minutes.push(meta.minute);
         self.current.pids.push(meta.pid);
@@ -590,5 +603,52 @@ mod tests {
             }
             assert_eq!(expect_start, whole.row_count(), "段覆盖全部行");
         }
+    }
+
+    // GBK 字面量：「标签」= B1 EA C7 A9，「中文」= D6 D0 CE C4。
+    const GBK_LINE: &[u8] = b"11-14 12:00:01.123  1  2 I \xb1\xea\xc7\xa9: \xd6\xd0\xce\xc4";
+
+    #[test]
+    fn gbk_tag_decoded_to_utf8() {
+        let mut store = Store::with_encoding(Encoding::Gbk);
+        assert!(store.push_line(GBK_LINE, 0));
+        let payload = store.into_payload();
+        assert_eq!(payload.tags, vec!["标签".to_string()], "tag 字典为归一 UTF-8");
+        assert_eq!(
+            payload.lens[0], GBK_LINE.len() as i32,
+            "lens 记文件字节长度"
+        );
+    }
+
+    #[test]
+    fn gbk_moff_points_to_message_in_normalized_text() {
+        let mut store = Store::with_encoding(Encoding::Gbk);
+        assert!(store.push_line(GBK_LINE, 0));
+        let payload = store.into_payload();
+        let normalized = Encoding::Gbk.decode(GBK_LINE);
+        let expect = normalized.find("中文").unwrap();
+        assert_eq!(payload.moff[0] as usize, expect, "moff 在归一文本坐标系");
+        assert!(payload.moff[0] as usize > GBK_LINE.len() - 4);
+    }
+
+    #[test]
+    fn gbk_crash_scan_uses_normalized_text() {
+        let lines: [&[u8]; 4] = [
+            b"11-14 12:00:01.123  1  2 E \xb1\xea\xc7\xa9: FATAL EXCEPTION: main",
+            b"11-14 12:00:01.124  1  2 E \xb1\xea\xc7\xa9: Process: com.example.app, PID: 869",
+            b"11-14 12:00:01.125  1  2 E \xb1\xea\xc7\xa9: java.lang.RuntimeException: \xd6\xd0\xce\xc4",
+            b"11-14 12:00:01.126  1  2 E \xb1\xea\xc7\xa9: next",
+        ];
+        let mut store = Store::with_encoding(Encoding::Gbk);
+        let mut off = 0u64;
+        for line in lines {
+            assert!(store.push_line(line, off));
+            off += line.len() as u64 + 1;
+        }
+        let payload = store.into_payload();
+        assert_eq!(payload.crashes.len(), 1, "归一文本上命中崩溃头");
+        assert_eq!(payload.crashes[0].kind, crash::KIND_JAVA);
+        assert_eq!(payload.exc_types[0], "java.lang.RuntimeException");
+        assert_eq!(payload.pkgs[0], "com.example.app");
     }
 }

@@ -11,6 +11,7 @@ use regex_syntax::hir::{Hir, HirKind};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::encoding::Encoding;
 use crate::error::{
     io_error, CoreError, CoreResult, REGEX_ERROR_INDEX_KEY, REGEX_INVALID, SUBSTR_ERROR_INDEX_KEY,
     SUBSTR_INVALID,
@@ -579,6 +580,7 @@ pub fn scan(
     display: &str,
     filter: &CompiledFilter,
     marks: Option<&Marks>,
+    encoding: Encoding,
 ) -> CoreResult<ResultSet> {
     let mut stats = ReadStats::default();
     scan_inner(
@@ -587,6 +589,7 @@ pub fn scan(
         display,
         filter,
         marks,
+        encoding,
         DEFAULT_CHUNK_BYTES,
         &mut stats,
     )
@@ -598,6 +601,7 @@ fn scan_inner(
     display: &str,
     filter: &CompiledFilter,
     marks: Option<&Marks>,
+    encoding: Encoding,
     chunk: usize,
     stats: &mut ReadStats,
 ) -> CoreResult<ResultSet> {
@@ -663,14 +667,31 @@ fn scan_inner(
             let hit = if msg.always_true {
                 true
             } else {
-                let (start, len) = body_range(payload, row);
-                if len == 0 {
-                    msg.matches(&[])
+                if encoding == Encoding::Utf8 {
+                    // `Utf8` 保持既有「从正文起点只读切片」路径与 lossy 口径。
+                    let (start, len) = body_range(payload, row);
+                    if len == 0 {
+                        msg.matches(&[])
+                    } else {
+                        let body = reader
+                            .read(start, len, doc_end)
+                            .map_err(|e| io_error(display.to_string(), &e))?;
+                        msg.matches(body)
+                    }
                 } else {
-                    let body = reader
-                        .read(start, len, doc_end)
-                        .map_err(|e| io_error(display.to_string(), &e))?;
-                    msg.matches(body)
+                    // `Gbk` 的 moff 在归一文本坐标系：整行解码后再裁正文。
+                    let (start, len) = row_span(payload, row);
+                    if len == 0 {
+                        msg.matches(&[])
+                    } else {
+                        let raw = reader
+                            .read(start, len, doc_end)
+                            .map_err(|e| io_error(display.to_string(), &e))?;
+                        let text = encoding.normalize(raw);
+                        let moff = (payload.moff.get(row).copied().unwrap_or(0).max(0) as usize)
+                            .min(text.len());
+                        msg.matches(&text[moff..])
+                    }
                 }
             };
             if hit == msg.exclude {
@@ -699,6 +720,12 @@ fn body_range(payload: &Payload, row: usize) -> (u64, usize) {
     let moff = payload.moff.get(row).copied().unwrap_or(0).max(0) as usize;
     let moff = moff.min(len);
     (offset.saturating_add(moff as u64), len - moff)
+}
+
+fn row_span(payload: &Payload, row: usize) -> (u64, usize) {
+    let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
+    let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
+    (offset, len)
 }
 
 #[derive(Default)]
@@ -764,7 +791,16 @@ fn scan_with_chunk(
     chunk: usize,
 ) -> CoreResult<ResultSet> {
     let mut stats = ReadStats::default();
-    scan_inner(payload, file, display, filter, None, chunk, &mut stats)
+    scan_inner(
+        payload,
+        file,
+        display,
+        filter,
+        None,
+        Encoding::Utf8,
+        chunk,
+        &mut stats,
+    )
 }
 
 #[cfg(test)]
@@ -776,7 +812,16 @@ fn scan_with_chunk_stats(
     chunk: usize,
 ) -> (CoreResult<ResultSet>, ReadStats) {
     let mut stats = ReadStats::default();
-    let result = scan_inner(payload, file, display, filter, None, chunk, &mut stats);
+    let result = scan_inner(
+        payload,
+        file,
+        display,
+        filter,
+        None,
+        Encoding::Utf8,
+        chunk,
+        &mut stats,
+    );
     (result, stats)
 }
 
@@ -858,7 +903,7 @@ mod tests {
         display: &str,
         filter: &CompiledFilter,
     ) -> CoreResult<ResultSet> {
-        super::scan(payload, file, display, filter, None)
+        super::scan(payload, file, display, filter, None, Encoding::Utf8)
     }
 
     fn assert_invalid(json: &str, field: &str) {
@@ -1393,13 +1438,14 @@ mod tests {
         let tf = TestFile::new("marked-absent", b"");
         let marks = Marks::new();
         marks.mark(1);
-        let absent = super::scan(&payload, tf.file(), "marked", &compile("{}"), Some(&marks)).unwrap();
+        let absent = super::scan(&payload, tf.file(), "marked", &compile("{}"), Some(&marks), Encoding::Utf8).unwrap();
         let disabled = super::scan(
             &payload,
             tf.file(),
             "marked",
             &compile(r#"{"markedOnly":false}"#),
             Some(&marks),
+            Encoding::Utf8,
         )
         .unwrap();
         assert_eq!(absent, ResultSet::identity(3));
@@ -1417,7 +1463,7 @@ mod tests {
         marks.mark(2);
         let filter = compile(r#"{"markedOnly":true}"#);
         assert!(!filter.is_identity());
-        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks), Encoding::Utf8).unwrap();
         assert_eq!(rows(&set), vec![0, 2]);
     }
 
@@ -1430,7 +1476,7 @@ mod tests {
         marks.mark(1);
         marks.mark(2);
         let filter = compile(r#"{"markedOnly":true,"pids":{"values":[100]}}"#);
-        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        let set = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks), Encoding::Utf8).unwrap();
         assert_eq!(rows(&set), vec![0, 2], "标记与结构化条件取交集");
     }
 
@@ -1441,12 +1487,12 @@ mod tests {
         let marks = Marks::new();
         marks.mark(1);
         let filter = compile(r#"{"markedOnly":true}"#);
-        let first = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        let first = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks), Encoding::Utf8).unwrap();
         assert_eq!(rows(&first), vec![1]);
         marks.mark(3);
         marks.unmark(1);
         assert_eq!(rows(&first), vec![1], "结果集不随标记变化");
-        let second = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks)).unwrap();
+        let second = super::scan(&payload, tf.file(), "marked", &filter, Some(&marks), Encoding::Utf8).unwrap();
         assert_eq!(rows(&second), vec![3], "重新扫描取新快照");
     }
 
@@ -1455,7 +1501,7 @@ mod tests {
         let payload = cols(&[3; 3], &[1; 3], &[1; 3], &[0; 3], &[-1; 3], &[]);
         let tf = TestFile::new("marked-empty", b"");
         let filter = compile(r#"{"markedOnly":true}"#);
-        let none = super::scan(&payload, tf.file(), "marked", &filter, None).unwrap();
+        let none = super::scan(&payload, tf.file(), "marked", &filter, None, Encoding::Utf8).unwrap();
         assert!(rows(&none).is_empty(), "无标记来源时按空集合");
         let empty = super::scan(
             &payload,
@@ -1463,6 +1509,7 @@ mod tests {
             "marked",
             &filter,
             Some(&Marks::new()),
+            Encoding::Utf8,
         )
         .unwrap();
         assert!(rows(&empty).is_empty());
@@ -1727,6 +1774,61 @@ mod tests {
             rows(&scan(&payload, tf.file(), "invalid-utf8", &filter).unwrap()),
             vec![0]
         );
+    }
+
+    #[test]
+    fn filter_utf8_invalid_bytes_unchanged() {
+        // 既有 lossy 口径：非法字节折叠为替换字符，不因编码通道改动
+        let mut data = b"11-14 12:00:00.000  100  200 I Tag: ".to_vec();
+        data.push(0xFF);
+        data.push(b'\n');
+        let (tf, payload) = fixture("utf8-invalid", &data);
+        let filter = compile(r#"{"msg":{"values":["\uFFFD"]}}"#);
+        let set = super::scan(
+            &payload,
+            tf.file(),
+            "utf8-invalid",
+            &filter,
+            None,
+            Encoding::Utf8,
+        )
+        .unwrap();
+        assert_eq!(rows(&set), vec![0]);
+    }
+
+    // GBK 字面量行：「标签」= B1 EA C7 A9，「日志」= C8 D5 D6 BE，「中文」= D6 D0 CE C4。
+    fn gbk_fixture(name: &str) -> (TestFile, Payload) {
+        let lines: [&[u8]; 3] = [
+            b"11-14 12:00:00.000  100  200 I \xb1\xea\xc7\xa9: \xc8\xd5\xd6\xbe",
+            b"11-14 12:00:01.000  100  200 I \xb1\xea\xc7\xa9: \xd6\xd0\xce\xc4",
+            b"11-14 12:00:02.000  100  200 I \xb1\xea\xc7\xa9: plain",
+        ];
+        let mut data = Vec::new();
+        let mut store = crate::segment::Store::with_encoding(Encoding::Gbk);
+        let mut off = 0u64;
+        for line in lines {
+            data.extend_from_slice(line);
+            data.push(b'\n');
+            assert!(store.push_line(line, off));
+            off += line.len() as u64 + 1;
+        }
+        (TestFile::new(name, &data), store.into_payload())
+    }
+
+    #[test]
+    fn filter_substring_chinese_hits_gbk() {
+        let (tf, payload) = gbk_fixture("gbk-substr");
+        let filter = compile(r#"{"msg":{"values":["中文"]}}"#);
+        let set = super::scan(&payload, tf.file(), "gbk", &filter, None, Encoding::Gbk).unwrap();
+        assert_eq!(rows(&set), vec![1]);
+    }
+
+    #[test]
+    fn filter_regex_chinese_hits_gbk() {
+        let (tf, payload) = gbk_fixture("gbk-regex");
+        let filter = compile(r#"{"msg":{"mode":"regex","values":["中文"]}}"#);
+        let set = super::scan(&payload, tf.file(), "gbk", &filter, None, Encoding::Gbk).unwrap();
+        assert_eq!(rows(&set), vec![1]);
     }
 
     #[test]

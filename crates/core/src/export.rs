@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::encoding::Encoding;
 use crate::error::{io_error, CoreError, CoreResult, INTERNAL};
 use crate::identity::read_exact_at;
 use crate::query::QueryHandle;
@@ -150,7 +151,7 @@ impl Drop for ExportJob {
 
 /// 在查询句柄上发起导出；校验与线程启动均在调用线程同步完成。
 pub fn begin(query: &QueryHandle, path: &str, overwrite: bool) -> CoreResult<ExportJob> {
-    let (payload, file, display, result) = query.export_snapshot();
+    let (payload, file, display, result, encoding) = query.export_snapshot();
     begin_with_snapshot(
         payload,
         file,
@@ -159,9 +160,11 @@ pub fn begin(query: &QueryHandle, path: &str, overwrite: bool) -> CoreResult<Exp
         path,
         overwrite,
         WARNING_THRESHOLD,
+        encoding,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn begin_with_snapshot(
     payload: Arc<Payload>,
     file: Arc<File>,
@@ -170,6 +173,7 @@ pub(crate) fn begin_with_snapshot(
     path: &str,
     overwrite: bool,
     warning_threshold: u64,
+    encoding: Encoding,
 ) -> CoreResult<ExportJob> {
     let target = validate_target(path, overwrite, &file, &display)?;
     let events = Arc::new(ExportEventQueue::default());
@@ -191,6 +195,7 @@ pub(crate) fn begin_with_snapshot(
                     &worker_events,
                     &worker_cancel,
                     warning_threshold,
+                    encoding,
                 )
             }));
             let terminal = match outcome {
@@ -235,6 +240,7 @@ fn run_export(
     events: &ExportEventQueue,
     cancel: &AtomicBool,
     warning_threshold: u64,
+    encoding: Encoding,
 ) -> Terminal {
     #[cfg(any(test, feature = "test-support"))]
     test_hook_start();
@@ -298,14 +304,16 @@ fn run_export(
             let doc = result.doc_row(k) as usize;
             let start = (payload.offs[doc].max(0) as u64).saturating_sub(first_off) as usize;
             let len = payload.lens[doc].max(0) as usize;
-            if let Err(e) = writer.write_all(&buffer[start..start + len]) {
+            // 记录原文按源编码归一：`Utf8` 写源字节区间，`Gbk` 写归一 UTF-8。
+            let text = encoding.normalize(&buffer[start..start + len]);
+            if let Err(e) = writer.write_all(&text) {
                 return Terminal::Failed(io_error(target_display.clone(), &e));
             }
             if let Err(e) = writer.write_all(b"\n") {
                 return Terminal::Failed(io_error(target_display.clone(), &e));
             }
             written_rows += 1;
-            written_bytes += len as u64 + 1;
+            written_bytes += text.len() as u64 + 1;
             if !warned && written_bytes > warning_threshold {
                 events.push(ExportEvent::Warning {
                     bytes: written_bytes,
@@ -557,6 +565,7 @@ mod tests {
         payload: Arc<Payload>,
         file: Arc<File>,
         display: String,
+        encoding: Encoding,
         result: Arc<ResultSet>,
     }
 
@@ -581,6 +590,35 @@ mod tests {
                 payload,
                 file,
                 display,
+                encoding: Encoding::Utf8,
+                result,
+            }
+        }
+
+        fn from_gbk(tag: &str, lines: &[&[u8]]) -> Self {
+            let dir = temp_dir(tag);
+            let source = dir.join("source.log");
+            let mut data = Vec::new();
+            let mut store = crate::segment::Store::with_encoding(Encoding::Gbk);
+            let mut off = 0u64;
+            for line in lines {
+                data.extend_from_slice(line);
+                data.push(b'\n');
+                store.push_line(line, off);
+                off += line.len() as u64 + 1;
+            }
+            fs::write(&source, &data).unwrap();
+            let payload = Arc::new(store.into_payload());
+            let file = Arc::new(File::open(&source).unwrap());
+            let display = source.to_string_lossy().into_owned();
+            let result = Arc::new(ResultSet::identity(payload.row_count() as u32));
+            Self {
+                dir,
+                source,
+                payload,
+                file,
+                display,
+                encoding: Encoding::Gbk,
                 result,
             }
         }
@@ -606,6 +644,7 @@ mod tests {
                 &target.to_string_lossy(),
                 overwrite,
                 1 << 30,
+                self.encoding,
             )
         }
     }
@@ -710,6 +749,62 @@ mod tests {
         wait_events(&job);
         let expected = format!("{}\n{}\n", lines[1], lines[4]);
         assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    }
+
+    // GBK 字面量：「标签」= B1 EA C7 A9，「日志」= C8 D5 D6 BE，「中文」= D6 D0 CE C4。
+    fn gbk_lines() -> Vec<&'static [u8]> {
+        vec![
+            b"11-14 12:00:01.000  100  200 I \xb1\xea\xc7\xa9: \xc8\xd5\xd6\xbe",
+            b"11-14 12:00:02.000  100  200 I \xb1\xea\xc7\xa9: \xd6\xd0\xce\xc4",
+        ]
+    }
+
+    #[test]
+    fn export_gbk_rows_written_as_utf8() {
+        let lines = gbk_lines();
+        let f = Fixture::from_gbk("export-gbk", &lines);
+        let target = f.target("out.log");
+        let job = f.begin(&target, false).unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "done");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "11-14 12:00:01.000  100  200 I 标签: 日志\n\
+11-14 12:00:02.000  100  200 I 标签: 中文\n"
+        );
+    }
+
+    #[test]
+    fn export_matches_page_text_bytes() {
+        let lines = gbk_lines();
+        let f = Fixture::from_gbk("export-page-bytes", &lines);
+        let target = f.target("out.log");
+        let job = f.begin(&target, false).unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "done");
+        let rows = f.result.len();
+        let page = crate::page::read_page_bytes(
+            &f.result,
+            &f.payload,
+            &f.file,
+            &f.display,
+            &crate::marks::Marks::new(),
+            Encoding::Gbk,
+            0,
+            rows,
+        )
+        .unwrap();
+        let text_bytes = u64::from_le_bytes(page[28..36].try_into().unwrap()) as usize;
+        let blob = &page[page.len() - text_bytes..];
+        let mut expected = Vec::new();
+        for k in 0..rows {
+            let at = crate::page::HEADER_BYTES + k * crate::page::ROW_RECORD_BYTES;
+            let off = u64::from_le_bytes(page[at + 28..at + 36].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(page[at + 36..at + 40].try_into().unwrap()) as usize;
+            expected.extend_from_slice(&blob[off..off + len]);
+            expected.push(b'\n');
+        }
+        assert_eq!(fs::read(&target).unwrap(), expected, "导出与分页原文逐字节一致");
     }
 
     #[test]
@@ -887,6 +982,7 @@ mod tests {
             &target.to_string_lossy(),
             false,
             1,
+            Encoding::Utf8,
         )
         .unwrap();
         let events = wait_events(&job);

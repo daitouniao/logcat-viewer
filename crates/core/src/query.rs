@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::sync::Arc;
 
+use crate::encoding::Encoding;
 use crate::error::{CoreError, CoreResult};
 use crate::filter::{self, FilterExpr};
 use crate::marks::Marks;
@@ -19,19 +20,21 @@ pub struct QueryHandle {
     file: Arc<File>,
     display: String,
     marks: Arc<Marks>,
+    encoding: Encoding,
     result: Arc<ResultSet>,
 }
 
 /// 开启查询：状态门禁先于过滤条件校验；扫描在调用线程同步完成。
 pub fn open(source: &SourceHandle, filter_json: &str) -> CoreResult<QueryHandle> {
-    let (payload, file, display, marks) = source.query_snapshot()?;
+    let (payload, file, display, marks, encoding) = source.query_snapshot()?;
     let compiled = FilterExpr::from_json(filter_json)?.compile()?;
-    let result = filter::scan(&payload, &file, &display, &compiled, Some(&marks))?;
+    let result = filter::scan(&payload, &file, &display, &compiled, Some(&marks), encoding)?;
     Ok(QueryHandle {
         payload,
         file,
         display,
         marks,
+        encoding,
         result: Arc::new(result),
     })
 }
@@ -78,6 +81,7 @@ impl QueryHandle {
             &self.file,
             &self.display,
             &self.marks,
+            self.encoding,
             ord,
             count as usize,
         )
@@ -89,12 +93,15 @@ impl QueryHandle {
     }
 
     /// 导出所需的开启时刻快照：装载索引、源文件、显示路径、结果集。
-    pub(crate) fn export_snapshot(&self) -> (Arc<Payload>, Arc<File>, String, Arc<ResultSet>) {
+    pub(crate) fn export_snapshot(
+        &self,
+    ) -> (Arc<Payload>, Arc<File>, String, Arc<ResultSet>, Encoding) {
         (
             Arc::clone(&self.payload),
             Arc::clone(&self.file),
             self.display.clone(),
             Arc::clone(&self.result),
+            self.encoding,
         )
     }
 
@@ -125,6 +132,7 @@ impl QueryHandle {
             &self.file,
             &self.display,
             &self.marks,
+            self.encoding,
             start,
             (count as usize).min(before),
         )
@@ -188,13 +196,14 @@ mod tests {
     }
 
     fn handle_with_result(f: &Fixture, doc_rows: Vec<u32>) -> QueryHandle {
-        let (payload, file, display, marks) = f.source.query_snapshot().unwrap();
+        let (payload, file, display, marks, encoding) = f.source.query_snapshot().unwrap();
         let doc_count = payload.row_count() as u32;
         QueryHandle {
             payload,
             file,
             display,
             marks,
+            encoding,
             result: Arc::new(ResultSet::from_rows(doc_rows, doc_count)),
         }
     }

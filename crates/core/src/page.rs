@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 
+use crate::encoding::Encoding;
 use crate::error::{io_error, CoreResult};
 use crate::marks::Marks;
 use crate::result::ResultSet;
@@ -61,6 +62,7 @@ pub fn read_page_bytes(
     file: &File,
     display: &str,
     marks: &Marks,
+    encoding: Encoding,
     ord_start: usize,
     count: usize,
 ) -> CoreResult<Vec<u8>> {
@@ -70,10 +72,11 @@ pub fn read_page_bytes(
         let i = row.doc_row as usize;
         let off = payload.offs[i].max(0) as u64;
         let len = payload.lens[i].max(0) as usize;
-        let mut text = vec![0u8; len];
-        crate::identity::read_exact_at(file, &mut text, off)
+        let mut raw = vec![0u8; len];
+        crate::identity::read_exact_at(file, &mut raw, off)
             .map_err(|e| io_error(display.to_string(), &e))?;
-        entries.push(row.with_text(text));
+        // 页原文按源编码归一：`Utf8` 保持源字节，`Gbk` 转码；时间区间与 moff 同在归一文本上。
+        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
     }
     Ok(encode_page(&entries, ord_start as u32))
 }
@@ -586,5 +589,104 @@ mod tests {
         let buf = encode_page(&[], 0);
         assert_eq!(buf.len(), HEADER_BYTES);
         assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
+    }
+
+    // GBK 字面量：「标签」= B1 EA C7 A9，「中文」= D6 D0 CE C4。
+    const GBK_PAGE_LINE: &[u8] = b"11-14 12:00:01.123  1  2 I \xb1\xea\xc7\xa9: \xd6\xd0\xce\xc4";
+
+    fn gbk_page_fixture(tag: &str) -> (Payload, std::path::PathBuf) {
+        let dir = crate::testutil::temp_dir(tag);
+        let path = dir.join("g.log");
+        std::fs::write(&path, GBK_PAGE_LINE).unwrap();
+        let mut store = crate::segment::Store::with_encoding(Encoding::Gbk);
+        assert!(store.push_line(GBK_PAGE_LINE, 0));
+        (store.into_payload(), path)
+    }
+
+    fn page_text_blob(buf: &[u8]) -> Vec<u8> {
+        let text_bytes = u64::from_le_bytes(buf[28..36].try_into().unwrap()) as usize;
+        buf[buf.len() - text_bytes..].to_vec()
+    }
+
+    #[test]
+    fn page_text_gbk_transcoded() {
+        let (payload, path) = gbk_page_fixture("page-gbk-text");
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let buf = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "g",
+            &Marks::new(),
+            Encoding::Gbk,
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            page_text_blob(&buf),
+            "11-14 12:00:01.123  1  2 I 标签: 中文".as_bytes(),
+            "页文本归一为 UTF-8"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn page_moff_in_normalized_text() {
+        let (payload, path) = gbk_page_fixture("page-gbk-moff");
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let buf = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "g",
+            &Marks::new(),
+            Encoding::Gbk,
+            0,
+            1,
+        )
+        .unwrap();
+        let row = HEADER_BYTES;
+        let moff = u32::from_le_bytes(buf[row + 16..row + 20].try_into().unwrap()) as usize;
+        let time_start = u32::from_le_bytes(buf[row + 20..row + 24].try_into().unwrap());
+        let time_len = u32::from_le_bytes(buf[row + 24..row + 28].try_into().unwrap());
+        let text_len = u32::from_le_bytes(buf[row + 36..row + 40].try_into().unwrap());
+        let normalized = Encoding::Gbk.decode(GBK_PAGE_LINE);
+        assert_eq!(moff, normalized.find("中文").unwrap(), "moff 在归一文本坐标系");
+        assert_eq!((time_start, time_len), (0, 18), "时间区间在归一文本上计算");
+        assert_eq!(text_len as usize, normalized.len());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn page_utf8_raw_bytes_preserved() {
+        let data = sample();
+        let payload = parse_bytes(&data);
+        let dir = crate::testutil::temp_dir("page-utf8-raw");
+        let path = dir.join("u.log");
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let buf = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "u",
+            &Marks::new(),
+            Encoding::Utf8,
+            0,
+            payload.row_count(),
+        )
+        .unwrap();
+        let mut expect = Vec::new();
+        for i in 0..payload.row_count() {
+            let off = payload.offs[i] as usize;
+            let len = payload.lens[i] as usize;
+            expect.extend_from_slice(&data[off..off + len]);
+        }
+        assert_eq!(page_text_blob(&buf), expect, "Utf8 源页原文保持源字节");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

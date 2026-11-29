@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 
+use crate::encoding::Encoding;
 use crate::identity::Identity;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,6 +97,7 @@ pub struct Descriptor {
     pub route: Route,
     pub identity: Option<Identity>,
     pub load_mode: LoadMode,
+    pub encoding: Encoding,
     pub row_count: u64,
     pub doc_size: u64,
     pub lease_id: Option<String>,
@@ -116,6 +118,7 @@ impl Descriptor {
             route,
             identity,
             load_mode,
+            encoding: Encoding::Utf8,
             row_count: 0,
             doc_size: 0,
             lease_id,
@@ -155,7 +158,7 @@ impl Descriptor {
         json!({
             "channel": self.route.channel(),
             "format": "Logcat",
-            "encoding": "Utf8",
+            "encoding": self.encoding.wire(),
             "columns": COLUMNS.iter().map(|c| json!({
                 "id": c.id,
                 "labelKey": c.label_key,

@@ -18,6 +18,7 @@ use crate::error::{
     CLOSED, DIRECT_OPEN_FAILED, FAILED, INVALID_ARG, INVALID_STATE, IO_ERROR, PROXY_DISCONNECT,
     STOPPED, UNSUPPORTED_FORMAT,
 };
+use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
 use crate::locks;
 use crate::proxy;
@@ -39,6 +40,24 @@ fn local_plan(dir: &Path, lines: &[&str]) -> (Box<SourceHandle>, PathBuf) {
         "Auto",
     );
     (SourceHandle::plan(&req).unwrap(), file)
+}
+
+/// GBK 字面量行（不经编码器生成）：标签「中文」= D6 D0 CE C4，消息「日志」= C8 D5 D6 BE。
+const GBK_LINE: &[u8] = b"11-14 12:00:01.123  1  2 I \xd6\xd0\xce\xc4: \xc8\xd5\xd6\xbe\n";
+
+fn gbk_file(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, GBK_LINE).unwrap();
+    path
+}
+
+fn gbk_lines(n: usize) -> Vec<u8> {
+    let mut data = Vec::new();
+    for i in 0..n {
+        data.extend_from_slice(format!("11-14 12:00:0{i}.123  1  2 I ").as_bytes());
+        data.extend_from_slice(b"\xb1\xea\xc7\xa9: \xd6\xd0\xce\xc4\n");
+    }
+    data
 }
 
 fn device_plan(dir: &Path) -> Box<SourceHandle> {
@@ -528,6 +547,156 @@ fn identity_null_for_proxy_spool() {
     assert!(h.descriptor_json().unwrap()["identity"].is_null());
     wait_state(&h, State::Loaded);
     assert!(h.descriptor_json().unwrap()["identity"].is_null());
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 2.2 编码接入获取链 ──
+
+#[test]
+fn descriptor_encoding_utf8_for_utf8_file() {
+    let dir = temp_dir("enc-utf8");
+    let (h, _file) = local_plan(&dir, &["11-14 12:00:01.123  1  2 I 标签: 中文日志"]);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf8");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descriptor_encoding_gbk_for_gbk_file() {
+    let dir = temp_dir("enc-gbk");
+    let file = gbk_file(&dir, "g.log");
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("enc-gbk"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["encoding"], "Gbk");
+    assert_eq!(desc["rowCount"], 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descriptor_encoding_updates_once_when_file_changed() {
+    let dir = temp_dir("enc-changed");
+    let file = text_file(&dir, "c.log", &["11-14 12:00:01.123  1  2 I 标签: 中文"]);
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("enc-changed"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_loader();
+    h.commit().unwrap();
+    fs::write(&file, GBK_LINE).unwrap();
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["encoding"], "Gbk", "文件已变，编码随身份更新");
+    assert_eq!(desc["loadMode"], "Progressive");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encoding_recheck_when_plan_window_unreadable() {
+    let dir = temp_dir("enc-recheck");
+    let file = gbk_file(&dir, "u.log");
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("enc-recheck"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    // plan 窗口不可读 → 无判定；装载开始按固定窗口补定一次
+    h.inner.lock().unwrap().plan_encoding = None;
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Gbk");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spool_gbk_detected_after_spool() {
+    let dir = temp_dir("enc-spool");
+    let file = gbk_file(&dir, "s.log");
+    let (h, _pipe) = proxy_plan(&dir, &file);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Gbk");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_encoding_is_always_utf8() {
+    let dir = temp_dir("enc-capture");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf8");
+    h.feed(vec![b"11-14 12:00:01.123  1  2 I T: x".to_vec()])
+        .unwrap();
+    h.stop().unwrap();
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf8");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gbk_file_row_count_and_columns() {
+    let dir = temp_dir("enc-it");
+    let file = dir.join("i.log");
+    fs::write(&file, gbk_lines(3)).unwrap();
+    let req = file_request(
+        &file,
+        &dir,
+        &dir.join("cache"),
+        &unique_pipe("enc-it"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    let (payload, _file, _display, _marks, _encoding) = h.query_snapshot().unwrap();
+    assert_eq!(payload.tags, vec!["标签".to_string()], "tag 字典归一为 UTF-8");
+    assert!(payload.tag_ids.iter().all(|id| *id == 0), "三行同 tag");
+    assert!(payload.lvls.iter().all(|lvl| *lvl == 3), "I 级 = 3");
+    let raw_len = GBK_LINE.len() as i32 - 1; // 不含行尾 \n
+    assert!(payload.lens.iter().all(|len| *len == raw_len), "lens 记文件字节长度");
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
@@ -1204,7 +1373,7 @@ fn done_before_sidecar_flush() {
     let h = SourceHandle::plan(&req).unwrap();
     h.commit().unwrap();
     wait_state(&h, State::Loaded);
-    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy()));
+    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy(), Encoding::Utf8));
     let absent = !entry.exists();
     let events = h.poll_events().unwrap();
     super::set_flush_delay_ms(0);
@@ -1277,7 +1446,7 @@ fn plan_header_hit_skips_decode() {
     warm.close().unwrap();
     drop(warm);
 
-    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy()));
+    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy(), Encoding::Utf8));
     let mut bytes = fs::read(&entry).unwrap();
     for b in bytes[crate::sidecar::HEADER_SIZE..].iter_mut() {
         *b = 0xff;
@@ -1297,6 +1466,142 @@ fn plan_header_hit_skips_decode() {
     assert_eq!(h.descriptor_json().unwrap()["rowCount"], 1, "列数据损坏降级重解析");
     h.close().unwrap();
     drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gbk_cached_open_hits_second_time() {
+    let dir = temp_dir("gbk-cache-hit");
+    let cache = dir.join("cache");
+    let file = dir.join("g.log");
+    fs::write(&file, gbk_lines(2)).unwrap();
+    let req = file_request(
+        &file,
+        &dir,
+        &cache,
+        &unique_pipe("gbk-hit"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let first = SourceHandle::plan(&req).unwrap();
+    first.commit().unwrap();
+    wait_state(&first, State::Loaded);
+    wait_lcs(&cache);
+    assert_eq!(first.descriptor_json().unwrap()["encoding"], "Gbk");
+    first.close().unwrap();
+    drop(first);
+
+    let second = SourceHandle::plan(&req).unwrap();
+    second.hold_loader();
+    second.commit().unwrap();
+    assert_eq!(
+        second.descriptor_json().unwrap()["loadMode"],
+        "OneShot",
+        "GBK 源按新键命中"
+    );
+    second.release_loader();
+    wait_state(&second, State::Loaded);
+    let events = second.poll_events().unwrap();
+    assert!(!stages(&events).contains(&"Indexing"), "命中跳过解析");
+    let desc = second.descriptor_json().unwrap();
+    assert_eq!(desc["rowCount"], 2);
+    assert_eq!(desc["encoding"], "Gbk");
+    second.close().unwrap();
+    drop(second);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gbk_does_not_hit_utf8_cache_key() {
+    let dir = temp_dir("gbk-no-utf8-key");
+    let cache = dir.join("cache");
+    let file = dir.join("g.log");
+    fs::write(&file, gbk_lines(2)).unwrap();
+    let req = file_request(
+        &file,
+        &dir,
+        &cache,
+        &unique_pipe("gbk-no-utf8"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let warm = SourceHandle::plan(&req).unwrap();
+    warm.commit().unwrap();
+    wait_state(&warm, State::Loaded);
+    wait_lcs(&cache);
+    warm.close().unwrap();
+    drop(warm);
+
+    // 把有效条目挪到 Utf8 旧键下：GBK 源不得凭旧键命中
+    let display = file.to_string_lossy().to_string();
+    let gbk_entry = cache.join(crate::sidecar::derive_name(&display, Encoding::Gbk));
+    let utf8_entry = cache.join(crate::sidecar::derive_name(&display, Encoding::Utf8));
+    fs::rename(&gbk_entry, &utf8_entry).unwrap();
+
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_loader();
+    h.commit().unwrap();
+    assert_eq!(
+        h.descriptor_json().unwrap()["loadMode"],
+        "Progressive",
+        "旧 Utf8 键不得被 GBK 源命中"
+    );
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    let events = h.poll_events().unwrap();
+    assert!(stages(&events).contains(&"Indexing"), "未命中走完整解析");
+    assert_eq!(h.descriptor_json().unwrap()["rowCount"], 2);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Gbk");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf8_legacy_cache_entry_still_hits() {
+    let dir = temp_dir("utf8-legacy-hit");
+    let cache = dir.join("cache");
+    let file = text_file(&dir, "u.log", &["11-14 12:00:01.123  1  2 I T: legacy"]);
+    let req = file_request(
+        &file,
+        &dir,
+        &cache,
+        &unique_pipe("utf8-legacy"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let first = SourceHandle::plan(&req).unwrap();
+    first.commit().unwrap();
+    wait_state(&first, State::Loaded);
+    wait_lcs(&cache);
+    first.close().unwrap();
+    drop(first);
+
+    let display = file.to_string_lossy().to_string();
+    let utf8_entry = cache.join(crate::sidecar::derive_name(&display, Encoding::Utf8));
+    let gbk_entry = cache.join(crate::sidecar::derive_name(&display, Encoding::Gbk));
+    assert!(utf8_entry.exists(), "Utf8 条目写在变更前的同名键下");
+    assert!(!gbk_entry.exists(), "Utf8 源不写 Gbk 键");
+
+    let second = SourceHandle::plan(&req).unwrap();
+    second.hold_loader();
+    second.commit().unwrap();
+    assert_eq!(
+        second.descriptor_json().unwrap()["loadMode"],
+        "OneShot",
+        "升级前写入的 Utf8 条目仍命中"
+    );
+    second.release_loader();
+    wait_state(&second, State::Loaded);
+    assert_eq!(second.descriptor_json().unwrap()["rowCount"], 1);
+    second.close().unwrap();
+    drop(second);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1329,7 +1634,7 @@ fn corrupt_payload_degrades_to_full_parse() {
     warm.close().unwrap();
     drop(warm);
 
-    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy()));
+    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy(), Encoding::Utf8));
     let mut bytes = fs::read(&entry).unwrap();
     for b in bytes[crate::sidecar::HEADER_SIZE..].iter_mut() {
         *b = 0xff;
@@ -3566,6 +3871,7 @@ fn stream_load_file(
         &file,
         &path.to_string_lossy(),
         limit,
+        crate::encoding::Encoding::Utf8,
         chunks,
         progress,
         &|| false,

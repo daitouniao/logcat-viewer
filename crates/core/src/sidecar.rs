@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use crate::encoding::Encoding;
 use crate::identity::{fnv1a, Identity};
 
 pub const FORMAT_VERSION: i32 = 1;
@@ -408,21 +409,30 @@ fn read_dict_r<R: Read>(r: &mut R) -> Result<Vec<String>, String> {
 }
 
 /// 键派生：可读前缀（文件名主干，≤24，非法字符→`_`）+ 全路径大写 FNV-1a 的 16 位小写十六进制。
-pub fn derive_name(source_path: &str) -> String {
-    derive_name_ext(source_path, EXTENSION)
+/// 编码判别盐并入哈希输入；`Utf8` 盐为空串，键与未区分编码时逐字节一致。
+pub fn derive_name(source_path: &str, encoding: Encoding) -> String {
+    derive_name_ext(source_path, EXTENSION, encoding)
 }
 
-/// 标记文件与索引同键，仅后缀不同。
+/// 标记文件与索引同键，仅后缀不同；不含编码判别（标记与编码无关）。
 pub fn derive_marks_name(source_path: &str) -> String {
-    derive_name_ext(source_path, MARKS_EXTENSION)
+    derive_name_ext(source_path, MARKS_EXTENSION, Encoding::Utf8)
 }
 
-fn derive_name_ext(source_path: &str, extension: &str) -> String {
+fn encoding_salt(encoding: Encoding) -> &'static str {
+    match encoding {
+        Encoding::Utf8 => "",
+        Encoding::Gbk => "|gbk",
+    }
+}
+
+fn derive_name_ext(source_path: &str, extension: &str, encoding: Encoding) -> String {
     let normalized = normalize_for_key(source_path);
     let stem = file_stem(&normalized);
     let prefix = sanitize_prefix(&stem);
-    let upper: String = normalized.to_uppercase();
-    let hash = fnv1a(upper.as_bytes());
+    let mut input = normalized.to_uppercase();
+    input.push_str(encoding_salt(encoding));
+    let hash = fnv1a(input.as_bytes());
     format!("{prefix}_{hash:016x}{extension}")
 }
 
@@ -477,8 +487,8 @@ impl CacheStore {
         }
     }
 
-    pub fn entry_path(&self, source_path: &str) -> PathBuf {
-        self.dir.join(derive_name(source_path))
+    pub fn entry_path(&self, source_path: &str, encoding: Encoding) -> PathBuf {
+        self.dir.join(derive_name(source_path, encoding))
     }
 
     pub fn marks_path(&self, source_path: &str) -> PathBuf {
@@ -486,29 +496,34 @@ impl CacheStore {
     }
 
     /// 装载开始解码条目（流式）；损坏返回 None（调用方降级完整解析）。
-    pub fn load(&self, source_path: &str, identity: &Identity) -> Option<Payload> {
-        decode_file(&self.entry_path(source_path), Some(identity)).ok()
+    pub fn load(&self, source_path: &str, identity: &Identity, encoding: Encoding) -> Option<Payload> {
+        decode_file(&self.entry_path(source_path, encoding), Some(identity)).ok()
     }
 
     /// plan 头部探测：只读定长头部（不读列数据），通过即登记在用。
-    pub fn probe_header(&self, source_path: &str, identity: &Identity) -> Option<Header> {
-        let entry = self.entry_path(source_path);
+    pub fn probe_header(
+        &self,
+        source_path: &str,
+        identity: &Identity,
+        encoding: Encoding,
+    ) -> Option<Header> {
+        let entry = self.entry_path(source_path, encoding);
         let file_len = fs::metadata(&entry).ok()?.len();
         let mut f = fs::File::open(&entry).ok()?;
         let mut buf = vec![0u8; HEADER_SIZE];
         f.read_exact(&mut buf).ok()?;
         let header = probe_header(&buf, file_len, identity)?;
-        self.mark_in_use(source_path);
+        self.mark_in_use(source_path, encoding);
         Some(header)
     }
 
-    pub fn mark_in_use(&self, source_path: &str) {
-        let key = self.entry_path(source_path);
+    pub fn mark_in_use(&self, source_path: &str, encoding: Encoding) {
+        let key = self.entry_path(source_path, encoding);
         *in_use_registry().lock().unwrap().entry(key).or_insert(0) += 1;
     }
 
-    pub fn unmark_in_use(&self, source_path: &str) {
-        let key = self.entry_path(source_path);
+    pub fn unmark_in_use(&self, source_path: &str, encoding: Encoding) {
+        let key = self.entry_path(source_path, encoding);
         let mut guard = in_use_registry().lock().unwrap();
         if let Some(count) = guard.get_mut(&key) {
             *count -= 1;
@@ -532,6 +547,7 @@ impl CacheStore {
         before: Option<&Identity>,
         after: &Identity,
         payload: &Payload,
+        encoding: Encoding,
     ) -> bool {
         if before != Some(after) {
             return false;
@@ -543,7 +559,7 @@ impl CacheStore {
         if fs::create_dir_all(&self.dir).is_err() {
             return false;
         }
-        let entry = self.entry_path(source_path);
+        let entry = self.entry_path(source_path, encoding);
 
         // 更高版本的条目不被覆盖
         if let Ok(mut f) = fs::File::open(&entry) {
@@ -745,8 +761,40 @@ pub mod tests {
         for item in vec.as_array().unwrap() {
             let path = item["path"].as_str().unwrap();
             let entry = item["entry"].as_str().unwrap();
-            assert_eq!(derive_name(path), entry, "键派生与 C# 实现不一致：{path}");
+            assert_eq!(
+                derive_name(path, Encoding::Utf8),
+                entry,
+                "键派生与 C# 实现不一致：{path}"
+            );
         }
+    }
+
+    #[test]
+    fn cache_name_utf8_matches_legacy() {
+        assert_eq!(
+            derive_name(r"C:\logs\sample.log", Encoding::Utf8),
+            "sample_8e462ca853aa200f.lcs",
+            "Utf8 盐为空串，键必须与未区分编码时逐字节一致"
+        );
+    }
+
+    #[test]
+    fn cache_name_gbk_differs() {
+        let path = r"C:\logs\sample.log";
+        let utf8 = derive_name(path, Encoding::Utf8);
+        let gbk = derive_name(path, Encoding::Gbk);
+        assert_ne!(utf8, gbk, "Gbk 判别盐必须改变哈希");
+        assert_eq!(&utf8[..utf8.len() - 20], &gbk[..gbk.len() - 20], "前缀不变，仅哈希不同");
+        assert_eq!(&utf8[utf8.len() - 4..], &gbk[gbk.len() - 4..], ".lcs");
+    }
+
+    #[test]
+    fn marks_name_ignores_encoding() {
+        let path = r"C:\logs\sample.log";
+        let marks = derive_marks_name(path);
+        let utf8 = derive_name(path, Encoding::Utf8);
+        assert_eq!(&marks[..marks.len() - 4], &utf8[..utf8.len() - 4], "标记键沿用 Utf8 键前缀与哈希");
+        assert_eq!(&marks[marks.len() - 4..], ".lcm");
     }
 
     #[test]
@@ -756,13 +804,16 @@ pub mod tests {
             r"c:/logs/With Space.LOG",
             r"\\server\share\temp\smbtest.log",
         ] {
-            let lcs = derive_name(path);
+            let lcs = derive_name(path, Encoding::Utf8);
             let lcm = derive_marks_name(path);
             assert_eq!(&lcm[..lcm.len() - 4], &lcs[..lcs.len() - 4]);
             assert_eq!(&lcs[lcs.len() - 4..], ".lcs");
             assert_eq!(&lcm[lcm.len() - 4..], ".lcm");
         }
-        assert_eq!(derive_marks_name(r"C:\logs\a.log").len(), derive_name(r"C:\logs\a.log").len());
+        assert_eq!(
+            derive_marks_name(r"C:\logs\a.log").len(),
+            derive_name(r"C:\logs\a.log", Encoding::Utf8).len()
+        );
     }
 
     #[test]
@@ -839,11 +890,13 @@ pub mod tests {
         for b in bytes[HEADER_SIZE..].iter_mut() {
             *b = 0xff; // 列数据全损坏：plan 仍命中、不入解析
         }
-        fs::write(store.entry_path(&src), &bytes).unwrap();
-        let h = store.probe_header(&src, &sample_identity()).expect("头部完好即命中");
+        fs::write(store.entry_path(&src, Encoding::Utf8), &bytes).unwrap();
+        let h = store
+            .probe_header(&src, &sample_identity(), Encoding::Utf8)
+            .expect("头部完好即命中");
         assert_eq!(h.rows, 3);
         assert_eq!(in_use_len(&dir), 1);
-        store.unmark_in_use(&src);
+        store.unmark_in_use(&src, Encoding::Utf8);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -906,7 +959,7 @@ pub mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
         let src = "C:\\logs\\hv.log".to_string();
-        let entry = store.entry_path(&src);
+        let entry = store.entry_path(&src, Encoding::Utf8);
         let mut bytes = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION);
         bytes[4..8].copy_from_slice(&(FORMAT_VERSION + 1).to_le_bytes());
         fs::write(&entry, &bytes).unwrap();
@@ -915,7 +968,8 @@ pub mod tests {
                 &src,
                 Some(&sample_identity()),
                 &sample_identity(),
-                &sample_payload()
+                &sample_payload(),
+                Encoding::Utf8
             ),
             "高版本条目必须拒绝写入"
         );
@@ -937,14 +991,14 @@ pub mod tests {
         let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
         let source = write_state(&dir, b"x");
         let src = source.to_string_lossy().to_string();
-        let entry = store.entry_path(&src);
+        let entry = store.entry_path(&src, Encoding::Utf8);
         fs::write(&entry, b"garbage").unwrap();
-        assert!(store.probe_header(&src, &sample_identity()).is_none());
+        assert!(store.probe_header(&src, &sample_identity(), Encoding::Utf8).is_none());
         // 结构损坏但 magic 正确、段长被截断
         let mut bytes = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION);
         bytes.truncate(bytes.len() - 3);
         fs::write(&entry, &bytes).unwrap();
-        assert!(store.probe_header(&src, &sample_identity()).is_none());
+        assert!(store.probe_header(&src, &sample_identity(), Encoding::Utf8).is_none());
     }
 
     #[test]
@@ -953,15 +1007,15 @@ pub mod tests {
         let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
         let id = sample_identity();
         let src = "C:\\logs\\identity.log".to_string();
-        assert!(store.save(&src, Some(&id), &id, &sample_payload()));
-        assert!(store.probe_header(&src, &id).is_some());
+        assert!(store.save(&src, Some(&id), &id, &sample_payload(), Encoding::Utf8));
+        assert!(store.probe_header(&src, &id, Encoding::Utf8).is_some());
         let mut changed = id.clone();
         changed.size += 1;
-        assert!(store.probe_header(&src, &changed).is_none());
+        assert!(store.probe_header(&src, &changed, Encoding::Utf8).is_none());
         let mut changed = id.clone();
         changed.tail_hash ^= 1;
         assert!(
-            store.probe_header(&src, &changed).is_none(),
+            store.probe_header(&src, &changed, Encoding::Utf8).is_none(),
             "尾指纹不一致必须未命中（证明读取了尾部指纹）"
         );
     }
@@ -972,7 +1026,7 @@ pub mod tests {
         let cache = dir.join("cache");
         let store = CacheStore::new(cache.clone(), 1 << 30, 4 << 30);
         let src = "C:\\logs\\nothing.log".to_string();
-        assert!(store.probe_header(&src, &sample_identity()).is_none());
+        assert!(store.probe_header(&src, &sample_identity(), Encoding::Utf8).is_none());
         assert!(!cache.exists(), "plan 探测不得创建目录");
     }
 
@@ -985,8 +1039,8 @@ pub mod tests {
         fs::write(&source, &bytes).unwrap();
         let src = source.to_string_lossy().to_string();
         let before = Identity::capture(&source).unwrap();
-        assert!(store.save(&src, Some(&before), &before, &sample_payload()));
-        assert!(store.probe_header(&src, &before).is_some());
+        assert!(store.save(&src, Some(&before), &before, &sample_payload(), Encoding::Utf8));
+        assert!(store.probe_header(&src, &before, Encoding::Utf8).is_some());
 
         let last = bytes.len() - 1;
         bytes[last] = b'z';
@@ -994,12 +1048,12 @@ pub mod tests {
         let after = Identity::capture(&source).unwrap();
         assert_eq!(before.head_hash, after.head_hash, "首段未变");
         assert_ne!(before.tail_hash, after.tail_hash, "尾部指纹必须变化");
-        assert!(store.probe_header(&src, &after).is_none(), "尾部变化必须未命中");
+        assert!(store.probe_header(&src, &after, Encoding::Utf8).is_none(), "尾部变化必须未命中");
 
         let mut forced = before.clone();
         forced.tail_hash = after.tail_hash;
         assert!(
-            store.probe_header(&src, &forced).is_none(),
+            store.probe_header(&src, &forced, Encoding::Utf8).is_none(),
             "仅尾指纹变化也必须未命中（证明探测读取了尾部）"
         );
     }
@@ -1010,8 +1064,8 @@ pub mod tests {
         let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
         let id = sample_identity();
         let src = "C:\\logs\\atomic.log".to_string();
-        assert!(store.save(&src, Some(&id), &id, &sample_payload()));
-        let entry = store.entry_path(&src);
+        assert!(store.save(&src, Some(&id), &id, &sample_payload(), Encoding::Utf8));
+        let entry = store.entry_path(&src, Encoding::Utf8);
         assert!(entry.exists());
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
@@ -1020,8 +1074,8 @@ pub mod tests {
             .collect();
         assert!(leftovers.is_empty(), "不得留下写入残留");
         // 覆盖写仍保持有效
-        assert!(store.save(&src, Some(&id), &id, &sample_payload()));
-        assert!(store.probe_header(&src, &id).is_some());
+        assert!(store.save(&src, Some(&id), &id, &sample_payload(), Encoding::Utf8));
+        assert!(store.probe_header(&src, &id, Encoding::Utf8).is_some());
     }
 
     #[test]
@@ -1035,14 +1089,14 @@ pub mod tests {
         let a = "C:\\logs\\a.log".to_string();
         let b = "C:\\logs\\b.log".to_string();
         let c = "C:\\logs\\c.log".to_string();
-        assert!(store.save(&a, Some(&id), &id, &payload));
-        assert!(store.save(&b, Some(&id), &id, &payload));
-        store.mark_in_use(&a);
+        assert!(store.save(&a, Some(&id), &id, &payload, Encoding::Utf8));
+        assert!(store.save(&b, Some(&id), &id, &payload, Encoding::Utf8));
+        store.mark_in_use(&a, Encoding::Utf8);
         // 写 c 触发淘汰：b 更旧且不在用 → 删 b；a 在用 → 保留
-        assert!(store.save(&c, Some(&id), &id, &payload));
-        assert!(store.entry_path(&a).exists(), "在用条目必须保留");
-        assert!(store.entry_path(&c).exists(), "新写条目必须保留");
-        assert!(!store.entry_path(&b).exists(), "最旧的非在用条目应被淘汰");
+        assert!(store.save(&c, Some(&id), &id, &payload, Encoding::Utf8));
+        assert!(store.entry_path(&a, Encoding::Utf8).exists(), "在用条目必须保留");
+        assert!(store.entry_path(&c, Encoding::Utf8).exists(), "新写条目必须保留");
+        assert!(!store.entry_path(&b, Encoding::Utf8).exists(), "最旧的非在用条目应被淘汰");
     }
 
     #[test]
@@ -1054,11 +1108,11 @@ pub mod tests {
         let id = sample_identity();
         let a = "C:\\logs\\a.log".to_string();
         let b = "C:\\logs\\b.log".to_string();
-        assert!(store.save(&a, Some(&id), &id, &payload));
+        assert!(store.save(&a, Some(&id), &id, &payload, Encoding::Utf8));
         let marks = dir.join(derive_marks_name(&a));
         fs::write(&marks, b"LCMM marks").unwrap();
-        assert!(store.save(&b, Some(&id), &id, &payload));
-        assert!(!store.entry_path(&a).exists(), "索引条目按上限回收");
+        assert!(store.save(&b, Some(&id), &id, &payload, Encoding::Utf8));
+        assert!(!store.entry_path(&a, Encoding::Utf8).exists(), "索引条目按上限回收");
         assert!(marks.exists(), "标记文件不参与容量回收");
     }
 
@@ -1072,12 +1126,12 @@ pub mod tests {
         let a = "C:\\logs\\a.log".to_string();
         let b = "C:\\logs\\b.log".to_string();
         let c = "C:\\logs\\c.log".to_string();
-        store.save(&a, Some(&id), &id, &payload);
-        store.save(&b, Some(&id), &id, &payload);
-        store.mark_in_use(&a);
-        store.unmark_in_use(&a);
-        store.save(&c, Some(&id), &id, &payload);
-        assert!(!store.entry_path(&a).exists(), "注销后应可被回收");
+        store.save(&a, Some(&id), &id, &payload, Encoding::Utf8);
+        store.save(&b, Some(&id), &id, &payload, Encoding::Utf8);
+        store.mark_in_use(&a, Encoding::Utf8);
+        store.unmark_in_use(&a, Encoding::Utf8);
+        store.save(&c, Some(&id), &id, &payload, Encoding::Utf8);
+        assert!(!store.entry_path(&a, Encoding::Utf8).exists(), "注销后应可被回收");
     }
 
     #[test]
@@ -1091,17 +1145,17 @@ pub mod tests {
             head_hash: 1,
             tail_hash: 2,
         };
-        assert!(store.save(&src, Some(&plan_id), &plan_id, &sample_payload()));
+        assert!(store.save(&src, Some(&plan_id), &plan_id, &sample_payload(), Encoding::Utf8));
         // plan 命中
-        assert!(store.probe_header(&src, &plan_id).is_some());
+        assert!(store.probe_header(&src, &plan_id, Encoding::Utf8).is_some());
         // 文件在 plan 后被改：commit 复核身份不同 → 未命中
         let recheck = Identity {
             size: 101,
             ..plan_id.clone()
         };
-        assert!(store.probe_header(&src, &recheck).is_none());
-        assert!(store.save(&src, Some(&recheck), &recheck, &sample_payload()));
-        assert!(store.probe_header(&src, &recheck).is_some());
+        assert!(store.probe_header(&src, &recheck, Encoding::Utf8).is_none());
+        assert!(store.save(&src, Some(&recheck), &recheck, &sample_payload(), Encoding::Utf8));
+        assert!(store.probe_header(&src, &recheck, Encoding::Utf8).is_some());
     }
 
     #[test]
@@ -1109,6 +1163,12 @@ pub mod tests {
         let dir = temp_dir("over-limit");
         let store = CacheStore::new(dir.clone(), 10, 4 << 30);
         let id = sample_identity();
-        assert!(!store.save("C:\\logs\\big.log", Some(&id), &id, &sample_payload()));
+        assert!(!store.save(
+            "C:\\logs\\big.log",
+            Some(&id),
+            &id,
+            &sample_payload(),
+            Encoding::Utf8
+        ));
     }
 }
