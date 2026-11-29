@@ -31,6 +31,10 @@ public static class LogcoreLibrary
     public delegate int QueryResolveFn(IntPtr query, long docRow, out long resolvedDocRow);
     public delegate int QueryPageFn(IntPtr query, long start, long count, out IntPtr buffer, out UIntPtr length);
     public delegate int FreeQueryFn(IntPtr query);
+    public delegate int QueryExportFn(IntPtr query, IntPtr path, int overwrite, out IntPtr job);
+    public delegate int ExportPollEventsFn(IntPtr job, out IntPtr json);
+    public delegate int ExportCancelFn(IntPtr job);
+    public delegate int ExportFreeFn(IntPtr job);
     public delegate void FreePageFn(IntPtr buffer, UIntPtr length);
     public delegate void FreeStringFn(IntPtr text);
     public delegate int TakeErrorFn(out IntPtr json);
@@ -169,6 +173,10 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.QueryPageFn QueryPage { get; }
     public LogcoreLibrary.QueryPageFn QueryPageBackward { get; }
     public LogcoreLibrary.FreeQueryFn FreeQuery { get; }
+    public LogcoreLibrary.QueryExportFn QueryExport { get; }
+    public LogcoreLibrary.ExportPollEventsFn ExportPollEvents { get; }
+    public LogcoreLibrary.ExportCancelFn ExportCancel { get; }
+    public LogcoreLibrary.ExportFreeFn ExportFree { get; }
     public LogcoreLibrary.FreePageFn FreePage { get; }
     public LogcoreLibrary.HandleFn FreeHandle { get; }
     public LogcoreLibrary.FreeStringFn FreeString { get; }
@@ -201,6 +209,10 @@ public sealed class Exports : IDisposable
             QueryPage = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page");
             QueryPageBackward = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page_backward");
             FreeQuery = Bind<LogcoreLibrary.FreeQueryFn>("logcore_free_query");
+            QueryExport = Bind<LogcoreLibrary.QueryExportFn>("logcore_query_export");
+            ExportPollEvents = Bind<LogcoreLibrary.ExportPollEventsFn>("logcore_export_poll_events");
+            ExportCancel = Bind<LogcoreLibrary.ExportCancelFn>("logcore_export_cancel");
+            ExportFree = Bind<LogcoreLibrary.ExportFreeFn>("logcore_export_free");
             FreePage = Bind<LogcoreLibrary.FreePageFn>("logcore_free_page");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");

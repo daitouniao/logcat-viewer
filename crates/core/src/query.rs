@@ -19,7 +19,7 @@ pub struct QueryHandle {
     file: Arc<File>,
     display: String,
     marks: Arc<Marks>,
-    result: ResultSet,
+    result: Arc<ResultSet>,
 }
 
 /// 开启查询：状态门禁先于过滤条件校验；扫描在调用线程同步完成。
@@ -32,7 +32,7 @@ pub fn open(source: &SourceHandle, filter_json: &str) -> CoreResult<QueryHandle>
         file,
         display,
         marks,
-        result,
+        result: Arc::new(result),
     })
 }
 
@@ -80,6 +80,21 @@ impl QueryHandle {
             &self.marks,
             ord,
             count as usize,
+        )
+    }
+
+    /// 导出：在查询结果集上发起异步写盘作业（见 `export` 模块）。
+    pub fn export(&self, path: &str, overwrite: bool) -> CoreResult<crate::export::ExportJob> {
+        crate::export::begin(self, path, overwrite)
+    }
+
+    /// 导出所需的开启时刻快照：装载索引、源文件、显示路径、结果集。
+    pub(crate) fn export_snapshot(&self) -> (Arc<Payload>, Arc<File>, String, Arc<ResultSet>) {
+        (
+            Arc::clone(&self.payload),
+            Arc::clone(&self.file),
+            self.display.clone(),
+            Arc::clone(&self.result),
         )
     }
 
@@ -180,7 +195,7 @@ mod tests {
             file,
             display,
             marks,
-            result: ResultSet::from_rows(doc_rows, doc_count),
+            result: Arc::new(ResultSet::from_rows(doc_rows, doc_count)),
         }
     }
 
@@ -221,7 +236,7 @@ mod tests {
     fn query_open_empty_filter_is_identity() {
         let f = Fixture::new("q-identity", &lines());
         let query = open(&f.source, "{}").unwrap();
-        assert_eq!(query.result, ResultSet::identity(3));
+        assert_eq!(*query.result, ResultSet::identity(3));
         assert_eq!(query.row_count(), 3);
     }
 

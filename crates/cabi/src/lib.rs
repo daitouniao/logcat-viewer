@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use logcore_core::error::{CoreError, CoreResult, INTERNAL, INVALID_STATE, OK};
 use logcore_core::events::events_json;
+use logcore_core::export::ExportJob;
 use logcore_core::maintain;
 use logcore_core::proxy;
 use logcore_core::query::{self, QueryHandle};
@@ -571,6 +572,79 @@ pub extern "C" fn logcore_free_query(query: *mut QueryHandle) -> i32 {
             return OK;
         }
         drop(unsafe { Box::from_raw(query) });
+        OK
+    })
+}
+
+/// 发起导出：查询句柄有效即可（源可已关闭）；受理即返，失败时先清空 `out_job`。
+#[no_mangle]
+pub extern "C" fn logcore_query_export(
+    query: *mut QueryHandle,
+    path: *const c_char,
+    overwrite: i32,
+    out_job: *mut *mut ExportJob,
+) -> i32 {
+    guard(|| {
+        if !out_job.is_null() {
+            unsafe { *out_job = std::ptr::null_mut() };
+        }
+        let Some(q) = (unsafe { query.as_ref() }) else {
+            return record(CoreError::invalid_arg("query"));
+        };
+        if out_job.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        let result = (|| -> CoreResult<*mut ExportJob> {
+            let path = unsafe { text_arg(path, "path")? };
+            Ok(Box::into_raw(Box::new(q.export(path, overwrite != 0)?)))
+        })();
+        match result {
+            Ok(job) => {
+                unsafe { *out_job = job };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 一次取走全部待处理导出事件（JSON 数组字符串；空数组合法）。
+#[no_mangle]
+pub extern "C" fn logcore_export_poll_events(
+    job: *mut ExportJob,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        let Some(j) = (unsafe { job.as_ref() }) else {
+            return record(CoreError::invalid_arg("job"));
+        };
+        match write_json_out(out_json, &j.poll_events()) {
+            Ok(()) => OK,
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 取消导出：置位即返回，终态事件由工作线程上报。
+#[no_mangle]
+pub extern "C" fn logcore_export_cancel(job: *mut ExportJob) -> i32 {
+    guard(|| {
+        let Some(j) = (unsafe { job.as_ref() }) else {
+            return record(CoreError::invalid_arg("job"));
+        };
+        j.cancel();
+        OK
+    })
+}
+
+/// 释放作业句柄：null 安全；先取消并等待工作线程结束再销毁。
+#[no_mangle]
+pub extern "C" fn logcore_export_free(job: *mut ExportJob) -> i32 {
+    guard(|| {
+        if job.is_null() {
+            return OK;
+        }
+        drop(unsafe { Box::from_raw(job) });
         OK
     })
 }
@@ -1466,6 +1540,228 @@ mod tests {
             CLOSED
         );
         assert_eq!(written, 0);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    // ── 导出 ──
+
+    fn export_begin(
+        query: *mut QueryHandle,
+        target: &std::path::Path,
+        overwrite: bool,
+    ) -> (i32, *mut ExportJob) {
+        let text = CString::new(target.to_string_lossy().as_bytes()).unwrap();
+        let mut job: *mut ExportJob = std::ptr::null_mut();
+        let code = logcore_query_export(query, text.as_ptr(), i32::from(overwrite), &mut job);
+        (code, job)
+    }
+
+    fn poll_export(job: *mut ExportJob) -> Value {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let code = logcore_export_poll_events(job, &mut out);
+        read_json(code, out)
+    }
+
+    fn wait_export(job: *mut ExportJob) -> Vec<Value> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut all: Vec<Value> = Vec::new();
+        loop {
+            for event in poll_export(job).as_array().cloned().unwrap_or_default() {
+                all.push(event);
+            }
+            if all.iter().any(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some("done") | Some("cancelled") | Some("error")
+                )
+            }) {
+                return all;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "等待导出终态超时：{all:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn no_temp_files(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(".logcore-export-"))
+    }
+
+    fn large_fixture(tag: &str, rows: usize) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = temp_dir(tag);
+        let lines: Vec<String> = (0..rows)
+            .map(|i| {
+                format!(
+                    "11-14 12:00:{:02}.{:03}  1  2 I Tag: line {i}",
+                    i / 1000 % 60,
+                    i % 1000
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let file = text_file(&dir, "big.log", &refs);
+        (dir, file)
+    }
+
+    struct ExportHooks;
+
+    impl Drop for ExportHooks {
+        fn drop(&mut self) {
+            logcore_core::export::test_hooks::reset();
+        }
+    }
+
+    #[test]
+    fn cabi_query_export_roundtrip() {
+        let (dir, file) = paging_fixture("ffi-export-roundtrip");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ex", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let (code, job) = export_begin(query, &target, false);
+        assert_eq!(code, OK);
+        let events = wait_export(job);
+        let done = events.last().unwrap();
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["rows"], 3);
+        assert_eq!(
+            done["bytes"].as_u64(),
+            Some(std::fs::metadata(&target).unwrap().len())
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&file).unwrap(),
+            "无过滤导出与源内容一致"
+        );
+        assert_eq!(logcore_export_free(job), OK);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_export_poll_events_schema() {
+        let (dir, file) = paging_fixture("ffi-export-schema");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-es", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let (code, job) = export_begin(query, &target, false);
+        assert_eq!(code, OK);
+        let events = wait_export(job);
+        assert_eq!(events[0]["type"], "progress", "首条为进度");
+        assert_eq!(events[0]["writtenRows"], 0);
+        assert_eq!(events[0]["totalRows"], 3);
+        let done = events.last().unwrap();
+        assert_eq!(done["type"], "done");
+        assert!(done["rows"].is_u64() && done["bytes"].is_u64());
+        assert_eq!(poll_export(job), Value::Array(Vec::new()));
+        assert_eq!(logcore_export_free(job), OK);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_export_cancel_roundtrip() {
+        let _hooks = ExportHooks;
+        logcore_core::export::test_hooks::set_chunk_delay(50);
+        let (dir, file) = paging_fixture("ffi-export-cancel");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ec", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let (code, job) = export_begin(query, &target, false);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_export_cancel(job), OK);
+        let events = wait_export(job);
+        assert_eq!(events.last().unwrap()["type"], "cancelled");
+        assert!(!target.exists(), "取消不产出目标文件");
+        assert!(no_temp_files(&dir));
+        assert_eq!(logcore_export_free(job), OK);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_export_begin_clears_out_on_error() {
+        let (dir, file) = paging_fixture("ffi-export-clear");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ecl", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+
+        let relative = CString::new("out.log").unwrap();
+        let mut job: *mut ExportJob = 1 as *mut ExportJob;
+        assert_eq!(
+            logcore_query_export(query, relative.as_ptr(), 0, &mut job),
+            logcore_core::error::INVALID_ARG
+        );
+        assert!(job.is_null(), "失败路径清空作业指针");
+        assert_eq!(take_error()["params"]["field"], "path");
+
+        let target = dir.join("out.log");
+        let abs = CString::new(target.to_string_lossy().as_bytes()).unwrap();
+        let mut job: *mut ExportJob = 1 as *mut ExportJob;
+        assert_eq!(
+            logcore_query_export(std::ptr::null_mut(), abs.as_ptr(), 0, &mut job),
+            logcore_core::error::INVALID_ARG
+        );
+        assert!(job.is_null());
+        assert_eq!(take_error()["params"]["field"], "query");
+
+        let mut job: *mut ExportJob = 1 as *mut ExportJob;
+        assert_eq!(
+            logcore_query_export(query, std::ptr::null(), 0, &mut job),
+            logcore_core::error::INVALID_ARG
+        );
+        assert!(job.is_null());
+        assert_eq!(take_error()["params"]["field"], "path");
+
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_export_free_null_safe() {
+        assert_eq!(logcore_export_free(std::ptr::null_mut()), OK);
+        assert_eq!(logcore_export_cancel(std::ptr::null_mut()), logcore_core::error::INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "job");
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            logcore_export_poll_events(std::ptr::null_mut(), &mut out),
+            logcore_core::error::INVALID_ARG
+        );
+        assert_eq!(take_error()["params"]["field"], "job");
+    }
+
+    #[test]
+    fn cabi_export_free_waits_cancel() {
+        let _hooks = ExportHooks;
+        logcore_core::export::test_hooks::set_chunk_delay(20);
+        let (dir, file) = large_fixture("ffi-export-free", 300_000);
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ef", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let (code, job) = export_begin(query, &target, false);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_export_free(job), OK, "释放阻塞至工作线程结束");
+        assert!(!target.exists(), "释放后目标不存在");
+        assert!(no_temp_files(&dir), "释放后无临时文件");
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
     }
 }
