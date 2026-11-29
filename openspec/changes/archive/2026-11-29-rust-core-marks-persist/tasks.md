@@ -36,7 +36,7 @@
 
 - [x] 7.1 Rust 全量：`cargo build` + `cargo test --workspace -- --test-threads=1`，相对基线 522 条无新增失败；新增用例数同步 `docs/TESTING.md` §6；验证：构建与串行测试输出全绿，文档数字与实测一致
 - [x] 7.2 C# 全量：`dotnet test` 与 `bash scripts/run-tests-en-us.sh` 双语各跑一遍，相对基线 C# 930 / Next 146 无新增失败；测试数字变化时同批更新 `docs/TESTING.md` §0/§8 与 README 数字/徽章；验证：两次输出全绿，文档数字与实测一致
-- [ ] 7.3 wt 合入目标分支：把 `wt/rust-core-marks-persist` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交
+- [x] 7.3 wt 合入目标分支：把 `wt/rust-core-marks-persist` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交
 
 ## Workflow follow-up
 
