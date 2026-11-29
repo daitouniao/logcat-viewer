@@ -1,0 +1,87 @@
+import { z } from 'zod';
+
+import { ToolErrorCode } from '../contract.js';
+import { ToolError } from '../tool-error.js';
+import { MAX_PAGE_ROWS, rowSchema, truncateRow } from './rows.js';
+import type { DocumentManager, OpenContext } from '../docs/manager.js';
+import type { ToolContext } from '../tool-context.js';
+
+/** 前窗 / 后窗缺省行数（design D1：围绕锚点的语境取小值，与 rows 的批量缺省 500 区分）。 */
+export const DEFAULT_CONTEXT_ROWS = 50;
+
+export const contextOutputSchema = z.object({
+  rows: z.array(rowSchema),
+  /** 回显请求的锚点行号。 */
+  anchor: z.number().int().positive(),
+  /** 实际返回的窗口起止行号（边界收缩后的真值）。 */
+  windowStart: z.number().int().positive(),
+  windowEnd: z.number().int().positive(),
+  returned: z.number().int().nonnegative(),
+  elapsedMs: z.number().nonnegative(),
+});
+
+export type ContextOutput = z.infer<typeof contextOutputSchema>;
+
+export const contextInputSchema = z.object({
+  /** 文档标识；缺省作用于当前驻留文档（与 rows / search 一致）。 */
+  doc: z.string().optional(),
+  /** 锚点行号（1 基，必填，必须不大于文档总行数）。 */
+  anchor: z.number().int().positive(),
+  /** 前窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
+  before: z.number().int().nonnegative().max(MAX_PAGE_ROWS).optional(),
+  /** 后窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
+  after: z.number().int().nonnegative().max(MAX_PAGE_ROWS).optional(),
+});
+
+export const contextToolTitle = 'Read surrounding rows of an anchor line';
+
+export const contextToolDescription =
+  'Read the surrounding lines of a specific row (context window) from the open document. ' +
+  '"anchor" is the required 1-based line number at the center of the window (must not exceed ' +
+  'the total row count). "before"/"after" set how many rows to include on each side of the ' +
+  'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +
+  'negative values are rejected. The window is clipped to the document bounds automatically — ' +
+  'near the first or last row the returned range shrinks instead of erroring. Returns rows in ' +
+  'ascending line order (same row shape as "rows"; message text longer than the server limit ' +
+  'is truncated and flagged) plus "anchor", the actual "windowStart"/"windowEnd" after ' +
+  'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +
+  'around a hit found via "search".';
+
+export function createContextTool(manager: DocumentManager): {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: z.ZodType;
+  outputSchema: z.ZodType;
+  handle(args: Record<string, unknown>, ctx: ToolContext): Promise<ContextOutput>;
+} {
+  return {
+    name: 'context',
+    title: contextToolTitle,
+    description: contextToolDescription,
+    inputSchema: contextInputSchema,
+    outputSchema: contextOutputSchema,
+    async handle(args, ctx) {
+      const anchor = args['anchor'] as number;
+      const before = typeof args['before'] === 'number' ? args['before'] : DEFAULT_CONTEXT_ROWS;
+      const after = typeof args['after'] === 'number' ? args['after'] : DEFAULT_CONTEXT_ROWS;
+
+      const resident = manager.current();
+      const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
+      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
+        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+      }
+
+      const openCtx: OpenContext = { signal: ctx.signal };
+      const result = await manager.window({ anchor, before, after }, openCtx);
+      return {
+        rows: result.rows.map(truncateRow) as ContextOutput['rows'],
+        anchor: result.anchor,
+        windowStart: result.windowStart,
+        windowEnd: result.windowEnd,
+        returned: result.returned,
+        elapsedMs: result.elapsedMs,
+      };
+    },
+  };
+}

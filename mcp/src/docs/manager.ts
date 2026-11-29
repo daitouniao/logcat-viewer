@@ -10,6 +10,7 @@ import { stat as statPath } from 'node:fs/promises';
 
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
+import { MAX_PAGE_ROWS } from '../tools/rows.js';
 import type { LogcoreEngine } from '../logcore/engine.js';
 
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
@@ -437,6 +438,67 @@ export class DocumentManager {
     if (start > 0) return start;
     const base = total + start + 1;
     return Math.max(base, 1);
+  }
+
+  /**
+   * 上下文窗口读取（context 工具 design D3/D4）：以锚点行号取前后窗口，
+   * 区间在文档边界收缩（前界 ≥1、后界 ≤ 总行数），收缩是正常结果非错误。
+   * 窗口合计可达 before+after+1 行，超过引擎单次页上限时按上限分批顺序
+   * 拼接，对调用方仍是一次读取、一份行序列；不新增引擎 FFI。
+   */
+  async window(
+    args: { anchor: number; before: number; after: number },
+    ctx: OpenContext = {},
+  ): Promise<{
+    rows: Array<Record<string, unknown>>;
+    anchor: number;
+    windowStart: number;
+    windowEnd: number;
+    returned: number;
+    elapsedMs: number;
+  }> {
+    const started = Date.now();
+    // 校验在此兜底（工具层 schema 为主）：锚点必须 ≥1 的整数，前后窗非负整数。
+    if (!Number.isInteger(args.anchor) || args.anchor < 1) {
+      throw new ToolError(ToolErrorCode.Failed, 'anchor must be an integer line number >= 1');
+    }
+    if (!Number.isInteger(args.before) || args.before < 0) {
+      throw new ToolError(ToolErrorCode.Failed, 'before must be a non-negative integer');
+    }
+    if (!Number.isInteger(args.after) || args.after < 0) {
+      throw new ToolError(ToolErrorCode.Failed, 'after must be a non-negative integer');
+    }
+
+    const doc = await this.ensureFresh(ctx);
+    const total = doc.rowCount;
+    if (args.anchor > total) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `anchor line ${args.anchor} is beyond the document (total rows: ${total})`,
+      );
+    }
+
+    const windowStart = Math.max(1, args.anchor - args.before);
+    const windowEnd = Math.min(total, args.anchor + args.after);
+    const rows: Array<Record<string, unknown>> = [];
+    // 引擎 page 为 0 基起点；按服务端单次页上限分批（上限口径与 rows 一致）。
+    for (let start = windowStart; start <= windowEnd; start += MAX_PAGE_ROWS) {
+      const batchRows = Math.min(MAX_PAGE_ROWS, windowEnd - start + 1);
+      const decoded = await this.engine
+        .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start - 1, count: batchRows })
+        .catch((error: unknown) => {
+          throw normalizeEngineError(error);
+        });
+      rows.push(...decoded.map((row) => this.presentRow(row)));
+    }
+    return {
+      rows,
+      anchor: args.anchor,
+      windowStart,
+      windowEnd,
+      returned: rows.length,
+      elapsedMs: Date.now() - started,
+    };
   }
 
   /** 引擎行记录 → 对外行记录（行号 1 基；字段镜像引擎行结构）。 */

@@ -65,7 +65,7 @@ describe('工具注册与列举', () => {
 
     assert.deepEqual(
       tools.map((tool) => tool?.name).sort(),
-      ['info', 'list', 'rows', 'search'],
+      ['context', 'info', 'list', 'rows', 'search'],
     );
     const tool = tools.find((candidate) => candidate?.name === 'info');
     assert.equal(typeof tool?.title, 'string');

@@ -9,10 +9,11 @@ import type { ToolContext } from '../tool-context.js';
 /** 单行消息文本上限（design D7：固定值不入参，超限截断并显式标记）。 */
 export const MAX_TEXT_CHARS = 2000;
 
-/** 页大小上限（design D7：缺省 500、上限 2000，超限拒绝不静默截断）。 */
+/** 页大小上限（design D7：缺省 500、上限 2000，超限拒绝不静默截断）。
+ *  供 context 工具复用为单侧窗口上限与分批读取批大小（上限口径单一事实源）。 */
 export const MAX_PAGE_ROWS = 2000;
 
-const rowSchema = z
+export const rowSchema = z
   .object({
     /** 行号（1 基，与文档总行数口径一致）。 */
     line: z.number().int().nonnegative(),
@@ -62,11 +63,13 @@ export const rowsToolDescription =
   'through hits by line number. An empty "filter" (no valid condition) is rejected with an ' +
   'error rather than falling back to paging all rows. Each row carries its line number, ' +
   'level, pid/tid, tag and the raw line text; message text longer than the server limit is ' +
-  'truncated and flagged ("truncated": true with "originalLength"). Page size defaults to ' +
+  'truncated and flagged ("truncated": true with "originalLength"). To read the surrounding ' +
+  'lines of a specific hit, prefer the "context" tool. Page size defaults to ' +
   '500 and is capped at 2000.';
 
-/** 截断单行消息文本并追加显式标记（design D7：截断必须可观察）。 */
-function truncateRow(row: Record<string, unknown>): Record<string, unknown> {
+/** 截断单行消息文本并追加显式标记（design D7：截断必须可观察）。
+ *  context 工具复用同一截断口径（行记录形状一致）。 */
+export function truncateRow(row: Record<string, unknown>): Record<string, unknown> {
   const text = typeof row['text'] === 'string' ? row['text'] : '';
   if (text.length <= MAX_TEXT_CHARS) return row;
   return {

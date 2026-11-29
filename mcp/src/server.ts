@@ -18,6 +18,7 @@ import {
 import { createListTool } from './tools/list.js';
 import { createSearchTool } from './tools/search.js';
 import { createRowsTool } from './tools/rows.js';
+import { createContextTool } from './tools/context.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
 export const SERVER_NAME = 'logcat-mcp';
@@ -239,7 +240,12 @@ export function createAppServer(options: ServerOptions): AppServer {
       const engine = new LogcoreEngine();
       const manager = new DocumentManager(engine, roots.tempDir, roots.cacheDir);
       dispose = () => manager.dispose();
-      tools.push(createListTool(manager), createSearchTool(manager), createRowsTool(manager));
+      tools.push(
+        createListTool(manager),
+        createSearchTool(manager),
+        createRowsTool(manager),
+        createContextTool(manager),
+      );
     }
     return tools;
   }, options);
