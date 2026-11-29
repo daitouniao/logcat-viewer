@@ -156,12 +156,13 @@ public sealed class BindingCommitShapeTests
 public sealed class BindingEventsMarshalingTests
 {
     [Fact]
-    public void All_five_event_types_parse()
+    public void All_six_event_types_parse()
     {
         const string json = """
         [
           {"type":"stage","stage":"Draining","value":0,"total":5},
           {"type":"appended","rows":2,"totalRows":7},
+          {"type":"warning","kind":"marksPersistFailed","params":{"path":"C:\\cache\\a.lcm","osError":5}},
           {"type":"stopped"},
           {"type":"done"},
           {"type":"error","code":12,"params":{"path":"C:\\gone.log"}}
@@ -169,13 +170,29 @@ public sealed class BindingEventsMarshalingTests
         """;
         using var doc = JsonDocument.Parse(json);
         var events = doc.RootElement.EnumerateArray().Select(LogcoreEvent.Parse).ToArray();
-        Assert.Equal(new[] { "stage", "appended", "stopped", "done", "error" }, events.Select(e => e.Type));
+        Assert.Equal(
+            new[] { "stage", "appended", "warning", "stopped", "done", "error" },
+            events.Select(e => e.Type));
         Assert.Equal("Draining", events[0].Stage);
         Assert.Equal((ulong?)5, events[0].Total);
         Assert.Equal((ulong?)2, events[1].Rows);
         Assert.Equal((ulong?)7, events[1].TotalRows);
-        Assert.Equal(12, events[4].Code);
-        Assert.Equal("C:\\gone.log", events[4].Params!["path"].GetString());
+        Assert.Equal("marksPersistFailed", events[2].Kind);
+        Assert.Equal(12, events[5].Code);
+        Assert.Equal("C:\\gone.log", events[5].Params!["path"].GetString());
+    }
+
+    [Fact]
+    public void WarningEventParsesKindAndParams()
+    {
+        using var doc = JsonDocument.Parse("""
+        {"type":"warning","kind":"marksPersistFailed","params":{"path":"C:\\cache\\a.lcm","osError":5}}
+        """);
+        var e = LogcoreEvent.Parse(doc.RootElement);
+        Assert.Equal("warning", e.Type);
+        Assert.Equal("marksPersistFailed", e.Kind);
+        Assert.Equal("C:\\cache\\a.lcm", e.Params!["path"].GetString());
+        Assert.Equal(5, e.Params["osError"].GetInt32());
     }
 
     [Fact]

@@ -400,6 +400,41 @@ mod tests {
     }
 
     #[test]
+    fn maintain_keeps_marks_file() {
+        let cache = temp_dir("maint-marks-keep");
+        let temp = temp_dir("maint-marks-keep-temp");
+        write_entry(&cache, "good_0123456789abcdef.lcs", &encode(&id(), &sample_payload(), FORMAT_VERSION));
+        write_entry(&cache, "good_0123456789abcdef.lcm", b"LCMM marks");
+        let stats = run(&cache, &temp, DEFAULT_ENTRY_LIMIT, DEFAULT_DIR_LIMIT);
+        assert_eq!(stats.kept, 1, "标记文件不计入索引条目统计");
+        assert!(cache.join("good_0123456789abcdef.lcm").exists());
+        assert!(cache.join("good_0123456789abcdef.lcs").exists());
+    }
+
+    #[test]
+    fn maintain_keeps_orphan_marks_file() {
+        let cache = temp_dir("maint-marks-orphan");
+        let temp = temp_dir("maint-marks-orphan-temp");
+        write_entry(&cache, "orphan_0123456789abcdef.lcm", b"LCMM orphan");
+        let stats = run(&cache, &temp, DEFAULT_ENTRY_LIMIT, DEFAULT_DIR_LIMIT);
+        assert_eq!(stats.kept, 0);
+        assert_eq!(stats.removed_corrupt, 0);
+        assert!(cache.join("orphan_0123456789abcdef.lcm").exists());
+    }
+
+    #[test]
+    fn maintain_removes_marks_temp_residue() {
+        let cache = temp_dir("maint-marks-temp");
+        let temp = temp_dir("maint-marks-temp-temp");
+        write_entry(&cache, "good_0123456789abcdef.lcm", b"LCMM marks");
+        write_entry(&cache, "good_0123456789abcdef.lcm.tmp-9", b"LCMM half");
+        let stats = run(&cache, &temp, DEFAULT_ENTRY_LIMIT, DEFAULT_DIR_LIMIT);
+        assert_eq!(stats.removed_temp_writes, 1);
+        assert!(!cache.join("good_0123456789abcdef.lcm.tmp-9").exists());
+        assert!(cache.join("good_0123456789abcdef.lcm").exists());
+    }
+
+    #[test]
     fn maintain_cleans_orphan_temp_artifacts() {
         let cache = temp_dir("maint-orphan-cache");
         let temp = temp_dir("maint-orphan-temp");

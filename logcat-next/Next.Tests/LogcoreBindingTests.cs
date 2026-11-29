@@ -1,4 +1,5 @@
-﻿using Xunit;
+﻿using System.Text.Json;
+using Xunit;
 using Next.Interop;
 
 namespace Next.Tests;
@@ -34,5 +35,18 @@ public class LogcoreBindingTests
         var bogus = Path.Combine(Path.GetTempPath(), "no-such-logcore.dll");
         var ex = Assert.Throws<LogcoreUnavailableException>(() => LogcoreLibrary.UseLibrary(bogus));
         Assert.Contains("cargo build", ex.Message);
+    }
+
+    [Fact]
+    public void WarningEventParsesKindAndParams()
+    {
+        using var doc = JsonDocument.Parse("""
+        {"type":"warning","kind":"marksPersistFailed","params":{"path":"C:\\cache\\a.lcm","osError":5}}
+        """);
+        var e = LogcoreEvent.Parse(doc.RootElement);
+        Assert.Equal("warning", e.Type);
+        Assert.Equal("marksPersistFailed", e.Kind);
+        Assert.Equal("C:\\cache\\a.lcm", e.Params!["path"].GetString());
+        Assert.Equal(5, e.Params["osError"].GetInt32());
     }
 }

@@ -21,6 +21,7 @@ const MAX_STRING_BYTES: i32 = 1 << 20;
 const TEMP_INFIX: &str = ".tmp-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const EXTENSION: &str = ".lcs";
+pub const MARKS_EXTENSION: &str = ".lcm";
 const MAX_PREFIX_LEN: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,12 +409,21 @@ fn read_dict_r<R: Read>(r: &mut R) -> Result<Vec<String>, String> {
 
 /// 键派生：可读前缀（文件名主干，≤24，非法字符→`_`）+ 全路径大写 FNV-1a 的 16 位小写十六进制。
 pub fn derive_name(source_path: &str) -> String {
+    derive_name_ext(source_path, EXTENSION)
+}
+
+/// 标记文件与索引同键，仅后缀不同。
+pub fn derive_marks_name(source_path: &str) -> String {
+    derive_name_ext(source_path, MARKS_EXTENSION)
+}
+
+fn derive_name_ext(source_path: &str, extension: &str) -> String {
     let normalized = normalize_for_key(source_path);
     let stem = file_stem(&normalized);
     let prefix = sanitize_prefix(&stem);
     let upper: String = normalized.to_uppercase();
     let hash = fnv1a(upper.as_bytes());
-    format!("{prefix}_{hash:016x}{EXTENSION}")
+    format!("{prefix}_{hash:016x}{extension}")
 }
 
 /// 仅用于键派生：统一分隔符（与 C# `Path.GetFullPath` 的可读输出对齐）。
@@ -469,6 +479,10 @@ impl CacheStore {
 
     pub fn entry_path(&self, source_path: &str) -> PathBuf {
         self.dir.join(derive_name(source_path))
+    }
+
+    pub fn marks_path(&self, source_path: &str) -> PathBuf {
+        self.dir.join(derive_marks_name(source_path))
     }
 
     /// 装载开始解码条目（流式）；损坏返回 None（调用方降级完整解析）。
@@ -733,6 +747,22 @@ pub mod tests {
             let entry = item["entry"].as_str().unwrap();
             assert_eq!(derive_name(path), entry, "键派生与 C# 实现不一致：{path}");
         }
+    }
+
+    #[test]
+    fn marks_key_shares_sidecar_prefix_and_hash() {
+        for path in [
+            r"C:\logs\a.log",
+            r"c:/logs/With Space.LOG",
+            r"\\server\share\temp\smbtest.log",
+        ] {
+            let lcs = derive_name(path);
+            let lcm = derive_marks_name(path);
+            assert_eq!(&lcm[..lcm.len() - 4], &lcs[..lcs.len() - 4]);
+            assert_eq!(&lcs[lcs.len() - 4..], ".lcs");
+            assert_eq!(&lcm[lcm.len() - 4..], ".lcm");
+        }
+        assert_eq!(derive_marks_name(r"C:\logs\a.log").len(), derive_name(r"C:\logs\a.log").len());
     }
 
     #[test]
@@ -1013,6 +1043,23 @@ pub mod tests {
         assert!(store.entry_path(&a).exists(), "在用条目必须保留");
         assert!(store.entry_path(&c).exists(), "新写条目必须保留");
         assert!(!store.entry_path(&b).exists(), "最旧的非在用条目应被淘汰");
+    }
+
+    #[test]
+    fn sidecar_eviction_keeps_marks_file() {
+        let dir = temp_dir("evict-marks");
+        let payload = sample_payload();
+        let entry_len = encode(&sample_identity(), &payload, FORMAT_VERSION).len() as u64;
+        let store = CacheStore::new(dir.clone(), 1 << 30, entry_len);
+        let id = sample_identity();
+        let a = "C:\\logs\\a.log".to_string();
+        let b = "C:\\logs\\b.log".to_string();
+        assert!(store.save(&a, Some(&id), &id, &payload));
+        let marks = dir.join(derive_marks_name(&a));
+        fs::write(&marks, b"LCMM marks").unwrap();
+        assert!(store.save(&b, Some(&id), &id, &payload));
+        assert!(!store.entry_path(&a).exists(), "索引条目按上限回收");
+        assert!(marks.exists(), "标记文件不参与容量回收");
     }
 
     #[test]

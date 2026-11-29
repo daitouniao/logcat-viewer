@@ -12,6 +12,8 @@ use super::{
     create_capture, planned_capture_path, reserve_spool, set_seq_for_test, SourceHandle,
     MAX_FEED_LINES,
 };
+use crate::identity::Identity;
+use crate::marks_persist;
 use crate::error::{
     CLOSED, DIRECT_OPEN_FAILED, FAILED, INVALID_ARG, INVALID_STATE, IO_ERROR, PROXY_DISCONNECT,
     STOPPED, UNSUPPORTED_FORMAT,
@@ -3008,6 +3010,503 @@ fn mark_bits_argument_errors() {
     assert_eq!(out, [1, 1]);
 
     h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn save_marks_fixture(h: &SourceHandle, file: &Path) {
+    let cache = h.inner.lock().unwrap().cache.clone().expect("缓存目录");
+    let display = file.to_string_lossy().to_string();
+    let identity = Identity::capture(file).unwrap();
+    let payload = h.inner.lock().unwrap().payload.clone().unwrap();
+    let entry = marks_persist::Entry {
+        row: 1,
+        offs: payload.offs[1],
+        len: payload.lens[1],
+    };
+    marks_persist::save(
+        &cache.marks_path(&display),
+        identity.size,
+        identity.head_hash,
+        payload.row_count() as u32,
+        &[entry],
+    )
+    .unwrap();
+}
+
+fn reopen(dir: &Path, file: &Path) -> Box<SourceHandle> {
+    let req = file_request(
+        file,
+        dir,
+        &dir.join("cache"),
+        &unique_pipe("restore"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    SourceHandle::plan(&req).unwrap()
+}
+
+const RESTORE_LINES: [&str; 4] = [
+    "11-14 12:00:01.123  1  2 I T: a",
+    "11-14 12:00:01.124  1  2 I T: b",
+    "11-14 12:00:01.125  1  2 I T: c",
+    "11-14 12:00:01.126  1  2 I T: d",
+];
+
+#[test]
+fn marks_restored_by_done() {
+    let dir = temp_dir("marks-restored-done");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+
+    let h2 = reopen(&dir, &file);
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.mark_count().unwrap(), 1, "Loaded 可见时恢复必须已完成");
+    assert_eq!(h2.next_mark(-1).unwrap(), Some(1));
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_restored_on_cache_hit() {
+    let dir = temp_dir("marks-restored-cache-hit");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    wait_lcs(&dir.join("cache"));
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+
+    let h2 = reopen(&dir, &file);
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.inner.lock().unwrap().descriptor.as_ref().unwrap().load_mode, crate::descriptor::LoadMode::OneShot);
+    assert_eq!(h2.mark_count().unwrap(), 1);
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_restored_after_full_parse() {
+    let dir = temp_dir("marks-restored-full-parse");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    wait_lcs(&dir.join("cache"));
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+    for entry in fs::read_dir(dir.join("cache")).unwrap().flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("lcs") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+
+    let h2 = reopen(&dir, &file);
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.mark_count().unwrap(), 1);
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn marks_path_of(h: &SourceHandle, file: &Path) -> PathBuf {
+    let cache = h.inner.lock().unwrap().cache.clone().expect("缓存目录");
+    cache.marks_path(&file.to_string_lossy())
+}
+
+fn marks_rows(path: &Path) -> Option<Vec<u32>> {
+    marks_persist::load(path).map(|(_, entries)| entries.into_iter().map(|e| e.row).collect())
+}
+
+fn wait_marks_rows(path: &Path, rows: &[u32]) {
+    assert!(
+        wait_until(|| marks_rows(path).as_deref() == Some(rows)),
+        "标记文件未出现期望行：{:?}",
+        marks_rows(path)
+    );
+}
+
+fn warning_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::Warning { .. }))
+        .count()
+}
+
+fn close_in_background(h: &SourceHandle) -> std::thread::JoinHandle<bool> {
+    let ptr = h as *const SourceHandle as usize;
+    std::thread::spawn(move || unsafe { (&*(ptr as *const SourceHandle)).close().is_ok() })
+}
+
+#[test]
+fn marks_persist_debounce_coalesces() {
+    crate::source::set_marks_debounce_ms(120);
+    let dir = temp_dir("marks-debounce");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(0).unwrap();
+    h.mark(1).unwrap();
+    h.mark(2).unwrap();
+    wait_marks_rows(&path, &[0, 1, 2]);
+    assert_eq!(marks_persist::writes_to(&path), 1, "窗口内合并为一次写");
+    h.close().unwrap();
+    drop(h);
+    crate::source::set_marks_debounce_ms(500);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_mark_triggers_write() {
+    let dir = temp_dir("marks-trigger");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(2).unwrap();
+    wait_marks_rows(&path, &[2]);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_close_flushes() {
+    let dir = temp_dir("marks-close-flush");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(1).unwrap();
+    h.close().unwrap();
+    assert_eq!(marks_rows(&path), Some(vec![1]), "关闭前同步补写");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_clear_writes_empty() {
+    let dir = temp_dir("marks-clear-empty");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(0).unwrap();
+    wait_marks_rows(&path, &[0]);
+    h.clear_marks().unwrap();
+    wait_marks_rows(&path, &[]);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_atomic_no_temp_left() {
+    let dir = temp_dir("marks-atomic");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(3).unwrap();
+    wait_marks_rows(&path, &[3]);
+    h.close().unwrap();
+    let leftovers: Vec<String> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_creates_cache_dir() {
+    crate::source::set_flush_delay_ms(3000);
+    let dir = temp_dir("marks-create-dir");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let cache = dir.join("cache");
+    let path = marks_path_of(&h, &file);
+    let _ = fs::remove_dir_all(&cache);
+    assert!(!cache.exists());
+    h.mark(0).unwrap();
+    wait_marks_rows(&path, &[0]);
+    assert!(cache.exists(), "写入前创建缓存目录");
+    h.close().unwrap();
+    drop(h);
+    crate::source::set_flush_delay_ms(0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_unknown_version_overwritten() {
+    let dir = temp_dir("marks-version-overwrite");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    let mut bytes = marks_persist::encode(1, 2, 0, &[]);
+    bytes[4..8].copy_from_slice(&2i32.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    h.mark(0).unwrap();
+    wait_marks_rows(&path, &[0]);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_failure_warns_once() {
+    let dir = temp_dir("marks-warn-once");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    fs::create_dir_all(&path).unwrap();
+    h.mark(0).unwrap();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    assert!(wait_until(|| {
+        seen.fetch_add(warning_count(&h.poll_events().unwrap()), Ordering::SeqCst);
+        seen.load(Ordering::SeqCst) >= 1
+    }));
+    h.mark(1).unwrap();
+    assert!(wait_until(|| marks_persist::writes_to(&path) >= 2));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(warning_count(&h.poll_events().unwrap()), 0, "同源只告警一次");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_state_stays_loaded_after_failure() {
+    let dir = temp_dir("marks-failure-state");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    fs::create_dir_all(&path).unwrap();
+    h.mark(0).unwrap();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    assert!(wait_until(|| {
+        seen.fetch_add(warning_count(&h.poll_events().unwrap()), Ordering::SeqCst);
+        seen.load(Ordering::SeqCst) >= 1
+    }));
+    assert_eq!(h.state(), State::Loaded);
+    assert_eq!(h.mark_count().unwrap(), 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_close_keeps_file() {
+    let dir = temp_dir("marks-close-keeps");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    assert!(path.is_file());
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_close_failure_still_ok() {
+    let dir = temp_dir("marks-close-fail");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    fs::create_dir_all(&path).unwrap();
+    h.mark(0).unwrap();
+    assert!(h.close().is_ok(), "写入失败不影响关闭返回");
+    assert!(path.is_dir(), "关闭不删除标记路径");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_close_failure_no_warning() {
+    let dir = temp_dir("marks-close-fail-warn");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    let writer = h.inner.lock().unwrap().marks_writer.clone().unwrap();
+    fs::create_dir_all(&path).unwrap();
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    assert!(!writer.warned.load(Ordering::SeqCst), "关闭时最后写入失败不告警");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn cancel_in_background(h: &SourceHandle) -> std::thread::JoinHandle<bool> {
+    let ptr = h as *const SourceHandle as usize;
+    std::thread::spawn(move || unsafe { (&*(ptr as *const SourceHandle)).cancel().is_ok() })
+}
+
+#[test]
+fn marks_persist_cancel_stops_writer() {
+    let dir = temp_dir("marks-cancel");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    let path = marks_path_of(&h, &file);
+    h.hold_loader();
+    h.commit().unwrap();
+    let canceller = cancel_in_background(&h);
+    h.release_loader();
+    assert!(canceller.join().unwrap());
+    assert!(!h.marks_writer_installed(), "取消后不得遗留写线程");
+    assert!(!path.exists(), "取消不做最后一次写");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_drop_stops_writer() {
+    let dir = temp_dir("marks-drop");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let path = marks_path_of(&h, &file);
+    h.mark(0).unwrap();
+    drop(h);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!path.exists(), "未关闭释放不做最后一次写");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_close_during_load_stops_writer() {
+    let dir = temp_dir("marks-close-load");
+    let (h, _file) = local_plan(&dir, &RESTORE_LINES);
+    h.hold_loader();
+    h.commit().unwrap();
+    let closer = close_in_background(&h);
+    h.release_loader();
+    assert!(closer.join().unwrap());
+    assert!(!h.marks_writer_installed(), "关闭后不得遗留写线程");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_last_writer_wins() {
+    let dir = temp_dir("marks-last-wins");
+    let (h1, file) = local_plan(&dir, &RESTORE_LINES);
+    h1.commit().unwrap();
+    wait_state(&h1, State::Loaded);
+    let path = marks_path_of(&h1, &file);
+    let h2 = reopen(&dir, &file);
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    h1.mark(0).unwrap();
+    h2.mark(1).unwrap();
+    h2.close().unwrap();
+    h1.close().unwrap();
+    assert_eq!(marks_rows(&path), Some(vec![0]), "后完成者整体覆盖，不合并");
+    drop(h2);
+    drop(h1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_persist_no_cache_dir_no_file() {
+    let dir = temp_dir("marks-no-cache");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    {
+        let mut g = h.inner.lock().unwrap();
+        g.cache = None;
+        g.cache_hit = None;
+    }
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert!(!h.marks_writer_installed());
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    let files: Vec<String> = walk(&dir)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| p.contains(".lcm"))
+        .collect();
+    assert!(files.is_empty(), "无缓存目录不写标记：{files:?}");
+
+    let h2 = reopen(&dir, &file);
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.mark_count().unwrap(), 0);
+    h2.close().unwrap();
+    drop(h2);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn proxy_source_no_marks_file() {
+    let dir = temp_dir("marks-proxy");
+    let file = text_file(&dir, "a.log", &RESTORE_LINES);
+    let (h, _pipe) = proxy_plan(&dir, &file);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert!(!h.marks_writer_installed());
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    let files: Vec<String> = walk(&dir)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| p.contains(".lcm"))
+        .collect();
+    assert!(files.is_empty(), "代理暂存不写标记：{files:?}");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_source_no_marks_file() {
+    let dir = temp_dir("marks-capture");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("c", 2)).unwrap();
+    wait_rows(&h, 2);
+    assert!(!h.marks_writer_installed());
+    h.close().unwrap();
+    let files: Vec<String> = walk(&dir)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| p.contains(".lcm"))
+        .collect();
+    assert!(files.is_empty(), "采集源不写标记：{files:?}");
     drop(h);
     let _ = fs::remove_dir_all(&dir);
 }

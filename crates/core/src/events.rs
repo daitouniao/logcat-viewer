@@ -120,6 +120,10 @@ pub enum Event {
         rows: u64,
         total_rows: u64,
     },
+    Warning {
+        kind: &'static str,
+        params: Value,
+    },
     Stopped,
     Done,
     Error(CoreError),
@@ -143,6 +147,11 @@ impl Event {
                 "rows": rows,
                 "totalRows": total_rows,
             }),
+            Event::Warning { kind, params } => json!({
+                "type": "warning",
+                "kind": kind,
+                "params": params,
+            }),
             Event::Stopped => json!({ "type": "stopped" }),
             Event::Done => json!({ "type": "done" }),
             Event::Error(e) => json!({ "type": "error", "code": e.code, "params": e.params }),
@@ -157,6 +166,7 @@ impl Event {
         match self {
             Event::Stage { .. } => "stage",
             Event::Appended { .. } => "appended",
+            Event::Warning { .. } => "warning",
             Event::Stopped => "stopped",
             Event::Done => "done",
             Event::Error(_) => "error",
@@ -282,16 +292,36 @@ mod tests {
     }
 
     #[test]
-    fn event_types_are_five() {
-        // D22：事件清单只有 stage / appended / stopped / done / error
+    fn event_types_are_six() {
         let kinds = [
             Event::Stage { stage: Stage::Opening, value: 0, total: None }.kind(),
             Event::Appended { rows: 1, total_rows: 1 }.kind(),
+            Event::Warning { kind: "marksPersistFailed", params: json!({}) }.kind(),
             Event::Stopped.kind(),
             Event::Done.kind(),
             Event::Error(CoreError::new(IO_ERROR)).kind(),
         ];
-        assert_eq!(kinds, ["stage", "appended", "stopped", "done", "error"]);
+        assert_eq!(
+            kinds,
+            ["stage", "appended", "warning", "stopped", "done", "error"]
+        );
+    }
+
+    #[test]
+    fn warning_event_json_shape() {
+        let e = Event::Warning {
+            kind: "marksPersistFailed",
+            params: json!({"path": "C:\\c\\a.lcm", "osError": 5}),
+        };
+        assert_eq!(
+            e.to_json(),
+            json!({
+                "type": "warning",
+                "kind": "marksPersistFailed",
+                "params": {"path": "C:\\c\\a.lcm", "osError": 5},
+            })
+        );
+        assert!(!e.is_terminal());
     }
 
     #[test]
