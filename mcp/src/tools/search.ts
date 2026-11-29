@@ -36,8 +36,11 @@ export const searchToolDescription =
   '"op" combines multiple values within the column); "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
   '"exclude":bool}; "levels"/"minutes" — plain numeric arrays, e.g. {"levels":[3]}; ' +
-  '"markedOnly" — boolean (the server provides no mark source in this release, so it always ' +
-  'yields 0 hits today). The query must contain at least one valid condition: an empty query ' +
+  '"markedOnly" — boolean; true matches rows marked in the document. Marks come from the ' +
+  'companion mark file restored when the document was opened (written by a desktop shell ' +
+  'session — this server never writes marks); a document without restorable marks yields 0 ' +
+  'hits. Check "markedCount" via "list" first, then page the marked rows with "rows". ' +
+  'The query must contain at least one valid condition: an empty query ' +
   'or one whose every column is empty is rejected with an error (total row count is ' +
   'available via "list"). Invalid regexes are rejected by the engine and surfaced as errors. ' +
   'This tool returns only a count — no row text; use "rows" to read matching lines.';

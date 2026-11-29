@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
-import { MAX_PAGE_ROWS, rowSchema, truncateRow } from './rows.js';
+import { MAX_PAGE_ROWS, contextRowSchema, truncateRow } from './rows.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -10,7 +10,7 @@ import type { ToolContext } from '../tool-context.js';
 export const DEFAULT_CONTEXT_ROWS = 50;
 
 export const contextOutputSchema = z.object({
-  rows: z.array(rowSchema),
+  rows: z.array(contextRowSchema),
   /** 回显请求的锚点行号。 */
   anchor: z.number().int().positive(),
   /** 实际返回的窗口起止行号（边界收缩后的真值）。 */
@@ -42,8 +42,9 @@ export const contextToolDescription =
   'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +
   'negative values are rejected. The window is clipped to the document bounds automatically — ' +
   'near the first or last row the returned range shrinks instead of erroring. Returns rows in ' +
-  'ascending line order (same row shape as "rows"; message text longer than the server limit ' +
-  'is truncated and flagged) plus "anchor", the actual "windowStart"/"windowEnd" after ' +
+  'ascending line order (same row shape as "rows" except without the "marked" field; message ' +
+  'text longer than the server limit is truncated and flagged) plus "anchor", the actual ' +
+  '"windowStart"/"windowEnd" after ' +
   'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +
   'around a hit found via "search".';
 

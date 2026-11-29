@@ -80,6 +80,10 @@ export class LogcoreBinding {
         'int32_t logcore_get_descriptor(SourceHandle *handle, _Out_ LogcoreStr *out_json)',
       ),
       rowCount: lib.func('int32_t logcore_row_count(SourceHandle *handle, _Out_ uint64_t *out_rows)'),
+      markCount: lib.func('int32_t logcore_mark_count(SourceHandle *handle, _Out_ uint64_t *out_count)'),
+      markBits: lib.func(
+        'int32_t logcore_mark_bits(SourceHandle *handle, int64_t start, int64_t count, uint8_t *out, size_t cap, _Out_ size_t *written)',
+      ),
       page: lib.func(
         'int32_t logcore_page(SourceHandle *handle, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
@@ -90,6 +94,9 @@ export class LogcoreBinding {
       queryRowCount: lib.func('int32_t logcore_query_row_count(QueryHandle *query, _Out_ uint64_t *out_rows)'),
       queryPage: lib.func(
         'int32_t logcore_query_page(QueryHandle *query, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
+      ),
+      queryPageBackward: lib.func(
+        'int32_t logcore_query_page_backward(QueryHandle *query, int64_t end, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
       freeQuery: lib.func('int32_t logcore_free_query(QueryHandle *query)'),
       freeHandle: lib.func('int32_t logcore_free_handle(SourceHandle *handle)'),
@@ -239,6 +246,32 @@ export class LogcoreBinding {
     return Number(out[0]);
   }
 
+  /** mark_count：文档打开时从侧车恢复的标记行数；仅在 Loaded 后可用。 */
+  markCount(slot: SlotId): number {
+    const out = [0n];
+    this.invoke('markCount', this.slotHandle(slot, 'source'), out);
+    return Number(out[0]);
+  }
+
+  /**
+   * mark_bits：`[start, start + count)` 区间（0 基）逐行标记状态，一字节一行。
+   * 返回按实际写出行数截取的字节数组（引擎对越界区间收缩，见失败路径 written 清 0）。
+   */
+  markBits(slot: SlotId, start: number, count: number): Uint8Array {
+    const buffer = Buffer.allocUnsafe(count);
+    const written = [0n];
+    this.invoke(
+      'markBits',
+      this.slotHandle(slot, 'source'),
+      BigInt(start),
+      BigInt(count),
+      buffer,
+      BigInt(count),
+      written,
+    );
+    return buffer.subarray(0, Number(written[0]));
+  }
+
   // ── 数据面 ──
 
   /**
@@ -281,6 +314,32 @@ export class LogcoreBinding {
       'queryPage',
       this.slotHandle(querySlot, 'query'),
       BigInt(start),
+      BigInt(count),
+      outPtr,
+      outLen,
+    );
+    const length = Number(outLen[0]);
+    try {
+      if (outPtr[0] === null || length === 0) return [];
+      const view = koffi.view(outPtr[0], length);
+      return decodePage(new Uint8Array(view));
+    } finally {
+      this.fn('freePage')(outPtr[0], BigInt(length));
+    }
+  }
+
+  /**
+   * query_page_backward：反向取页——终点 `end` 为排他文档行号（0 基），
+   * 取文档行号小于 `end` 的命中行中自终点向前计数的 `count` 行，页内升序。
+   * 缓冲取回即释放（与 queryPage 同一口径）。
+   */
+  queryPageBackward(querySlot: SlotId, end: number, count: number): ReturnType<typeof decodePage> {
+    const outPtr = [null];
+    const outLen = [0n];
+    this.invoke(
+      'queryPageBackward',
+      this.slotHandle(querySlot, 'query'),
+      BigInt(end),
       BigInt(count),
       outPtr,
       outLen,

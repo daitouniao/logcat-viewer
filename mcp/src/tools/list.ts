@@ -14,6 +14,8 @@ export const listOutputSchema = z.object({
       path: z.string(),
       rowCount: z.number().int().nonnegative(),
       encoding: z.string(),
+      /** 文档打开时从侧车恢复的标记行数（无恢复标记为 0）。 */
+      markedCount: z.number().int().nonnegative(),
       identity: z.union([z.null(), z.record(z.string(), z.unknown())]),
       elapsedMs: z.number().nonnegative(),
     }),
@@ -34,11 +36,14 @@ export const listToolTitle = 'Open or inspect the log document';
  */
 export const listToolDescription =
   'Open a log file by absolute path and return its metadata (document id, path, total row ' +
-  'count, encoding, file identity), or omit "path" to inspect the currently open document. ' +
-  'Files are opened read-only; this tool never modifies the file. Only UTF-8 text logs are ' +
-  'supported: non-UTF-8 text (e.g. GBK) opens without error but its content will show ' +
-  'mojibake, and binary files are rejected. Opening a large file may take a while (progress ' +
-  'is reported when supported); cancellation is honored.';
+  'count, encoding, restored mark count, file identity), or omit "path" to inspect the ' +
+  'currently open document. The restored mark count ("markedCount") reflects rows marked in ' +
+  'a desktop shell session and persisted in the companion mark file; marks are read-only ' +
+  'here — query them with "rows" using a filter {"markedOnly": true}. Files are opened ' +
+  'read-only; this tool never modifies the file. Only UTF-8 text logs are supported: ' +
+  'non-UTF-8 text (e.g. GBK) opens without error but its content will show mojibake, and ' +
+  'binary files are rejected. Opening a large file may take a while (progress is reported ' +
+  'when supported); cancellation is honored.';
 
 /** 构造 list 工具的元信息条目（无驻留文档时 docs 为空数组）。 */
 function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
@@ -47,6 +52,7 @@ function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
     path: meta.path,
     rowCount: meta.rowCount,
     encoding: meta.encoding,
+    markedCount: meta.markedCount,
     identity: (meta.identity as Record<string, unknown> | null) ?? null,
     elapsedMs: meta.elapsedMs,
   };

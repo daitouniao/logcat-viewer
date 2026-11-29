@@ -26,6 +26,8 @@ export interface DocMeta {
   path: string;
   rowCount: number;
   encoding: string;
+  /** 文档打开时从侧车恢复的标记行数（无恢复标记为 0）。 */
+  markedCount: number;
   identity: DocIdentity | null;
   elapsedMs: number;
 }
@@ -36,6 +38,7 @@ interface ResidentDoc {
   slot: number;
   rowCount: number;
   encoding: string;
+  markedCount: number;
   identity: DocIdentity | null;
 }
 
@@ -44,6 +47,15 @@ export interface OpenContext {
   progress?(stage: string, value: number, total: number | null): void;
   /** 取消信号：中止打开（或中止查询触发的重建）。 */
   signal?: AbortSignal;
+}
+
+/** rows 分页结果的统一形状（正向与反向共用）。 */
+interface RowsPage {
+  rows: Array<Record<string, unknown>>;
+  start: number;
+  returned: number;
+  hitCount: number | null;
+  elapsedMs: number;
 }
 
 const OPEN_TICK_MS = 25;
@@ -98,6 +110,7 @@ export class DocumentManager {
       path: doc.path,
       rowCount: doc.rowCount,
       encoding: doc.encoding,
+      markedCount: doc.markedCount,
       identity: doc.identity,
       elapsedMs: 0,
     };
@@ -193,6 +206,7 @@ export class DocumentManager {
       path: doc.path,
       rowCount: doc.rowCount,
       encoding: doc.encoding,
+      markedCount: doc.markedCount,
       identity: doc.identity,
       elapsedMs: 0,
     };
@@ -224,12 +238,18 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
+      const markedCount = await this.engine
+        .call<number>('markCount', { slot })
+        .catch((error: unknown) => {
+          throw normalizeEngineError(error);
+        });
       return {
         docId: reuseDocId ?? `doc-${this.nextDocNumber++}`,
         path,
         slot,
         rowCount,
         encoding: typeof descriptor['encoding'] === 'string' ? descriptor['encoding'] : 'Utf8',
+        markedCount,
         identity: {
           size: stat.size,
           mtimeMs: stat.mtimeMs,
@@ -358,29 +378,41 @@ export class DocumentManager {
 
   /**
    * 分页读行（design D7）：
-   * - 无 filter：`start`（1 基行号，负数自尾倒数）起读 `count` 行文档行。
-   * - 有 filter：返回文档行号 ≥ `start` 的前 `count` 条命中行（引擎
-   *   query_page 为行号锚点语义——2026-11-28 实测钉死，序号式分页引擎
-   *   不支持；契约随实测调整为行号锚点，见 spec）。
+   * - 正向（start）：无 filter 自文档行读取；有 filter 返回文档行号 ≥ start
+   *   的前 count 条命中行（引擎 query_page 为行号锚点语义——2026-11-28 实测
+   *   钉死，序号式分页引擎不支持；契约随实测调整为行号锚点，见 spec）。
+   * - 反向（end）：排他终点行号（1 基），返回行集内文档行号小于终点行的行中
+   *   自终点向前计数的 count 行，页内升序。有 filter 走引擎 query_page_backward
+   *   （0 基排他终点 = end - 1）；无 filter 的行集为连续文档行，经正向 page
+   *   窗口换算完成，不加引擎调用。
+   * - 行记录附 marked 标记状态（design D5）：文档无恢复标记时整体标注 false
+   *   （零引擎调用）；有标记时按行跨度经 mark_bits 分块读取——引擎单次
+   *   count 上限 4096（同 core 分页上限），过滤命中跨度可远超，必须分块。
    */
   async rows(
     args: {
       start?: number;
+      end?: number;
       count: number;
       filter?: Record<string, unknown>;
     },
     ctx: OpenContext = {},
-  ): Promise<{
-    rows: Array<Record<string, unknown>>;
-    start: number;
-    returned: number;
-    hitCount: number | null;
-    elapsedMs: number;
-  }> {
+  ): Promise<RowsPage> {
     const started = Date.now();
     const doc = await this.ensureFresh(ctx);
 
     const filter = args.filter;
+    // 反向取页（end 与 start 互斥在工具层 schema + handle 校验，此处兜底）。
+    if (args.end !== undefined) {
+      if (!Number.isInteger(args.end) || args.end < 1) {
+        throw new ToolError(ToolErrorCode.Failed, 'end must be an integer line number >= 1');
+      }
+      if (filter === undefined) {
+        return this.rowsBackwardFull(doc, args.end, args.count, started);
+      }
+      return this.rowsBackwardFiltered(doc, args.end, args.count, filter, started);
+    }
+
     if (filter === undefined) {
       const total = doc.rowCount;
       const base = this.resolveStart(args.start, total);
@@ -390,8 +422,9 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
+      const rows = await this.decorateMarked(doc, decoded);
       return {
-        rows: decoded.map((row) => this.presentRow(row)),
+        rows,
         start: base,
         returned: decoded.length,
         hitCount: null,
@@ -417,8 +450,9 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
+      const rows = await this.decorateMarked(doc, decoded);
       return {
-        rows: decoded.map((row) => this.presentRow(row)),
+        rows,
         start: base,
         returned: decoded.length,
         hitCount,
@@ -427,6 +461,111 @@ export class DocumentManager {
     } finally {
       await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
     }
+  }
+
+  /** 反向取页·全量行：行集为 [1, min(end-1, 总行数)) 的连续文档行，正向 page 窗口换算。 */
+  private async rowsBackwardFull(
+    doc: ResidentDoc,
+    end: number,
+    count: number,
+    started: number,
+  ): Promise<RowsPage> {
+    const lastLine = Math.min(end - 1, doc.rowCount); // 期望窗口的末行（1 基）；终点越界截到文档末行
+    const wanted = Math.min(count, lastLine);
+    if (wanted <= 0) {
+      return { rows: [], start: end, returned: 0, hitCount: null, elapsedMs: Date.now() - started };
+    }
+    const start0 = lastLine - wanted; // 0 基窗口起点，不越文档边界
+    const decoded = await this.engine
+      .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start0, count: wanted })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    const rows = await this.decorateMarked(doc, decoded);
+    return {
+      rows,
+      start: decoded.length > 0 ? start0 + 1 : end,
+      returned: decoded.length,
+      hitCount: null,
+      elapsedMs: Date.now() - started,
+    };
+  }
+
+  /** 反向取页·过滤命中：引擎 query_page_backward，0 基排他终点 = end - 1。 */
+  private async rowsBackwardFiltered(
+    doc: ResidentDoc,
+    end: number,
+    count: number,
+    filter: Record<string, unknown>,
+    started: number,
+  ): Promise<RowsPage> {
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(filter) })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
+      if (end <= 1) {
+        // 终点行 1：行集内无文档行号小于 1 的行，返回空页而非错误（spec 口径）。
+        return { rows: [], start: end, returned: 0, hitCount, elapsedMs: Date.now() - started };
+      }
+      const decoded = await this.engine
+        .call<Array<Record<string, unknown>>>('queryPageBackward', {
+          querySlot,
+          end: end - 1, // docRow < end - 1 ⇔ line < end
+          count,
+        })
+        .catch((error: unknown) => {
+          throw normalizeEngineError(error);
+        });
+      const rows = await this.decorateMarked(doc, decoded);
+      const first0 = decoded.length > 0 && typeof decoded[0]?.['engineRow'] === 'number'
+        ? (decoded[0] as { engineRow: number })['engineRow']
+        : end - 2;
+      return {
+        rows,
+        start: decoded.length > 0 ? first0 + 1 : end,
+        returned: decoded.length,
+        hitCount,
+        elapsedMs: Date.now() - started,
+      };
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 行记录附标记状态（design D5）：无恢复标记直接标注 false（零引擎调用）；
+   * 有标记时按行跨度经 mark_bits 分块读取。位图偏移以页内首行引擎行号为基准。
+   */
+  private async decorateMarked(
+    doc: ResidentDoc,
+    decoded: Array<Record<string, unknown>>,
+  ): Promise<Array<Record<string, unknown>>> {
+    if (decoded.length === 0) return [];
+    if (doc.markedCount === 0) {
+      return decoded.map((row) => ({ ...this.presentRow(row), marked: false }));
+    }
+    const engineRows = decoded.map((row) =>
+      typeof row['engineRow'] === 'number' ? row['engineRow'] : 0,
+    );
+    const first0 = engineRows[0] ?? 0;
+    const last0 = engineRows[engineRows.length - 1] ?? first0;
+    const span = last0 - first0 + 1;
+    const bits = new Uint8Array(span);
+    const CHUNK = 4096; // 引擎 mark_bits 单次 count 上限（同 core 分页上限）
+    for (let off = 0; off < span; off += CHUNK) {
+      const chunk = Math.min(CHUNK, span - off);
+      const part = await this.engine
+        .markBits(doc.slot, first0 + off, chunk)
+        .catch(() => new Uint8Array(0));
+      bits.set(part.subarray(0, Math.min(chunk, part.length)), off);
+    }
+    return decoded.map((row, i) => ({
+      ...this.presentRow(row),
+      marked: (bits[(engineRows[i] ?? first0) - first0] ?? 0) === 1,
+    }));
   }
 
   /** 起始行解析：缺省 1；负数自尾倒数；0 视为参数错误（design D7）。 */

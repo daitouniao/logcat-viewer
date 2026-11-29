@@ -21,6 +21,7 @@ import { after, before, describe, it } from 'node:test';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
+import { sidecarPathFor, writeMarksSidecar } from './helpers/marks-sidecar.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -76,6 +77,8 @@ function logLine(n: number): string {
 let fixtureDir: string;
 let fixturePath: string;
 let bigPath: string;
+/** 夹具逐行字节长度（侧车夹具的行偏移复验口径）。 */
+let fixtureLineBytes: number[] = [];
 
 const bigLineCount = 5_000_000;
 
@@ -87,6 +90,7 @@ before(() => {
     lines.push(logLine(n));
   }
   appendFileSync(fixturePath, `${lines.join('\n')}\n`, 'utf8');
+  fixtureLineBytes = lines.map((line) => Buffer.byteLength(line, 'utf8'));
 
   // 大样本（打开取消/进度用）：约 1.2M 行，装载耗时以秒计，给取消留窗口。
   bigPath = path.join(fixtureDir, 'big.log');
@@ -402,6 +406,32 @@ describe('rows tool', () => {
       await initialize(server, 1);
       const result = await callTool(server, 2, 'rows', { doc: 'doc-999', count: 10 });
       assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('rows_backward_rejects_start_and_end: start 与 end 互斥，返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rows', { start: 1, end: 5 });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('rows_backward_rejects_invalid_end: end 为 0、负数或非整数返回 TOOL_FAILED', async () => {
+    const server = startServer();
+    try {
+      await initialize(server, 1);
+      let id = 2;
+      for (const end of [0, -3, 2.5]) {
+        const result = await callTool(server, id, 'rows', { end });
+        assertFailure(result, 'TOOL_FAILED');
+        id += 1;
+      }
     } finally {
       server.kill();
     }
@@ -842,6 +872,227 @@ describe('log access e2e', () => {
 });
 
 // ── context e2e（窗口读取端到端，spec「上下文窗口读取」） ──
+
+describe('marks e2e', () => {
+  // 标记侧车夹具：缓存目录经 LOCALAPPDATA 注入（resolveStorageRoots 口径）。
+  // 夹具标记行覆盖中文行（8）、超长行（21）与 ANR 行（37）。
+  const MARKED_LINES = [3, 8, 21, 37];
+  let marksRoot: string;
+  let emptyRoot: string;
+
+  before(() => {
+    marksRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-'));
+    writeMarksSidecar(fixturePath, path.join(marksRoot, 'logcat-mcp', 'cache'), fixtureLineBytes, MARKED_LINES);
+    emptyRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-nomarks-'));
+  });
+
+  after(() => {
+    rmSync(marksRoot, { recursive: true, force: true });
+    rmSync(emptyRoot, { recursive: true, force: true });
+  });
+
+  /** 拉起带独立缓存目录的服务端；marks=false 时缓存目录为空（无侧车）。 */
+  function startMarksServer(marks: boolean): ServerProcess {
+    return startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOCALAPPDATA: marks ? marksRoot : emptyRoot,
+    });
+  }
+
+  it('meta_info_reports_marked_count_with_sidecar: 元信息含恢复的标记行数', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const doc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.markedCount, MARKED_LINES.length, '打开返回的元信息携带恢复标记行数');
+      const again = assertSuccess(await callTool(server, 3, 'list', {}));
+      const resident = (again.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(resident?.markedCount, MARKED_LINES.length, '无路径元信息查询同样携带');
+      assert.equal(resident?.docId, doc?.docId, '两次元信息同源');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('meta_info_reports_zero_without_sidecar: 无侧车时标记行数为 0 且打开成功', dllGate, async () => {
+    const server = startMarksServer(false);
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const doc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.rowCount, FIXTURE_ROW_COUNT);
+      assert.equal(doc?.markedCount, 0, '无恢复标记时标记行数为 0，不构成打开失败');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_marked_only_count_restores_sidecar_marks: markedOnly 计数命中恢复标记', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(
+        await callTool(server, 3, 'search', { mode: 'count', query: { markedOnly: true } }),
+      );
+      assert.equal(result.count, MARKED_LINES.length);
+      assert.equal(result.scannedRows, FIXTURE_ROW_COUNT);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_marked_only_count_without_sidecar_is_zero: 无侧车时 markedOnly 计数为 0（成功非错误）', dllGate, async () => {
+    const server = startMarksServer(false);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(
+        await callTool(server, 3, 'search', { mode: 'count', query: { markedOnly: true } }),
+      );
+      assert.equal(result.count, 0);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_rows_marked_only_returns_marked_rows: markedOnly 分页只返回标记行', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(
+        await callTool(server, 3, 'rows', { filter: { markedOnly: true } }),
+      );
+      const rows = result.rows as Array<{ line: number; marked: boolean }>;
+      assert.deepEqual(rows.map((r) => r.line), MARKED_LINES, '恢复标记行按行号升序返回');
+      for (const row of rows) assert.equal(row.marked, true, '标记行的行记录标记状态为已标记');
+      assert.equal(result.hitCount, MARKED_LINES.length);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_rows_mark_state_matches_sidecar: 行记录标记状态与侧车一致（含过滤页稀疏命中）', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const full = assertSuccess(await callTool(server, 3, 'rows', { count: FIXTURE_ROW_COUNT }));
+      const rows = full.rows as Array<{ line: number; marked: boolean }>;
+      assert.equal(rows.length, FIXTURE_ROW_COUNT);
+      for (const row of rows) {
+        assert.equal(row.marked, MARKED_LINES.includes(row.line), `行 ${row.line} 标记状态`);
+      }
+
+      // 过滤页：命中 [5,12,19,26,33,37]，标记 [3,8,21,37] → 仅行 37 为已标记。
+      const filtered = assertSuccess(
+        await callTool(server, 4, 'rows', { filter: { msg: { values: ['ANR'], mode: 'substring' } } }),
+      );
+      const hits = filtered.rows as Array<{ line: number; marked: boolean }>;
+      assert.deepEqual(hits.map((r) => r.line), ANR_LINES);
+      for (const row of hits) {
+        assert.equal(row.marked, MARKED_LINES.includes(row.line), `命中行 ${row.line} 标记状态`);
+      }
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_rows_unmarked_document_all_false: 无侧车文档所有行标记为 false', dllGate, async () => {
+    const server = startMarksServer(false);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      const result = assertSuccess(await callTool(server, 3, 'rows', { count: FIXTURE_ROW_COUNT }));
+      const rows = result.rows as Array<{ marked: boolean }>;
+      assert.equal(rows.length, FIXTURE_ROW_COUNT);
+      for (const row of rows) assert.equal(row.marked, false);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_rows_backward_paging_full_document: 反向取页（全量行）终点排他 / 空页 / 越界末段', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      const page = assertSuccess(await callTool(server, 3, 'rows', { end: 21, count: 10 }));
+      const rows = page.rows as Array<{ line: number }>;
+      assert.deepEqual(rows.map((r) => r.line), [11, 12, 13, 14, 15, 16, 17, 18, 19, 20], '终点排他且页内升序');
+      assert.equal(page.start, 11);
+
+      const empty = assertSuccess(await callTool(server, 4, 'rows', { end: 1 }));
+      assert.deepEqual(empty.rows, [], '终点行 1 返回空页而非错误');
+      assert.equal(empty.returned, 0);
+
+      const tail = assertSuccess(await callTool(server, 5, 'rows', { end: 100, count: 10 }));
+      assert.deepEqual(
+        (tail.rows as Array<{ line: number }>).map((r) => r.line),
+        [31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+        '终点越界返回行集末段',
+      );
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_rows_backward_paging_over_hits: 过滤命中集反向连续翻页至起点', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      // 命中 [5,12,19,26,33,37]：end=37 → [26,33]；end=26 → [12,19]；end=12 → [5]；end=5 → 空页。
+      const steps: Array<{ end: number; expected: number[] }> = [
+        { end: 37, expected: [26, 33] },
+        { end: 26, expected: [12, 19] },
+        { end: 12, expected: [5] },
+        { end: 5, expected: [] },
+      ];
+      let id = 3;
+      for (const step of steps) {
+        const result = assertSuccess(
+          await callTool(server, id, 'rows', { end: step.end, count: 2, filter: { msg: { values: ['ANR'], mode: 'substring' } } }),
+        );
+        const rows = result.rows as Array<{ line: number }>;
+        assert.deepEqual(rows.map((r) => r.line), step.expected, `end=${step.end} 反向页`);
+        assert.equal(result.hitCount, ANR_LINES.length, '命中总数不受反向翻页影响');
+        id += 1;
+      }
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('e2e_open_with_sidecar_leaves_files_unchanged: 打开与查询不改动源文件与侧车（只读边界）', dllGate, async () => {
+    const server = startMarksServer(true);
+    try {
+      const cacheDir = path.join(marksRoot, 'logcat-mcp', 'cache');
+      const sidecar = sidecarPathFor(fixturePath, cacheDir);
+      const logBefore = statSync(fixturePath);
+      const sideBefore = statSync(sidecar);
+
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+      await callTool(server, 3, 'search', { mode: 'count', query: { markedOnly: true } });
+      await callTool(server, 4, 'rows', { count: FIXTURE_ROW_COUNT });
+
+      const logAfter = statSync(fixturePath);
+      const sideAfter = statSync(sidecar);
+      assert.equal(logAfter.size, logBefore.size, '源文件大小不变');
+      assert.equal(logAfter.mtimeMs, logBefore.mtimeMs, '源文件修改时间不变');
+      assert.equal(sideAfter.size, sideBefore.size, '侧车文件大小不变');
+      assert.equal(sideAfter.mtimeMs, sideBefore.mtimeMs, '侧车文件修改时间不变');
+    } finally {
+      server.kill();
+    }
+  });
+});
 
 describe('context e2e', () => {
   it('对称窗口含锚点行，行号升序连续，起止为收缩前真值', dllGate, async () => {

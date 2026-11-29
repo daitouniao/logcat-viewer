@@ -58,6 +58,10 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.getDescriptor(a['slot'] as SlotId);
     case 'rowCount':
       return binding.rowCount(a['slot'] as SlotId);
+    case 'markCount':
+      return binding.markCount(a['slot'] as SlotId);
+    case 'markBits':
+      return binding.markBits(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
     case 'page':
       return binding.page(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
     case 'openQuery':
@@ -66,6 +70,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.queryRowCount(a['querySlot'] as SlotId);
     case 'queryPage':
       return binding.queryPage(a['querySlot'] as SlotId, a['start'] as number, a['count'] as number);
+    case 'queryPageBackward':
+      return binding.queryPageBackward(a['querySlot'] as SlotId, a['end'] as number, a['count'] as number);
     case 'freeQuery':
       binding.freeQuery(a['querySlot'] as SlotId);
       return null;
