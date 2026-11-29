@@ -32,7 +32,7 @@
 
 ## 6. 合入
 
-- [ ] 6.1 将 `wt/logcore-export` 合入 `master`（`git merge`），合入后在主工作树重跑 5.2 的全部命令并确认结果一致。
+- [x] 6.1 将 `wt/logcore-export` 合入 `master`（`git merge`），合入后在主工作树重跑 5.2 的全部命令并确认结果一致。
 
 ## Workflow follow-up
 
