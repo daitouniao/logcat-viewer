@@ -75,6 +75,20 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
     case 'freeQuery':
       binding.freeQuery(a['querySlot'] as SlotId);
       return null;
+    case 'queryExport':
+      return binding.queryExport(
+        a['querySlot'] as SlotId,
+        a['path'] as string,
+        a['overwrite'] as boolean,
+      );
+    case 'exportPollEvents':
+      return binding.exportPollEvents(a['jobSlot'] as SlotId);
+    case 'exportCancel':
+      binding.exportCancel(a['jobSlot'] as SlotId);
+      return null;
+    case 'exportFree':
+      binding.exportFree(a['jobSlot'] as SlotId);
+      return null;
     case 'disposeAll':
       binding.disposeAll();
       return null;

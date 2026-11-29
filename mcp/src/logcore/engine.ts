@@ -132,6 +132,29 @@ export class LogcoreEngine {
     return this.call('queryPageBackward', { querySlot, end, count });
   }
 
+  /**
+   * query_export：查询结果集上受理导出作业，返回作业槽位（design D2）。
+   * 受理守卫拒绝（路径/覆盖/源文件目标）已在 worker 内映射为带码 ToolError。
+   */
+  queryExport(querySlot: number, path: string, overwrite: boolean): Promise<number> {
+    return this.call<number>('queryExport', { querySlot, path, overwrite });
+  }
+
+  /** export_poll_events：取走待处理导出事件数组（空数组表示暂无新事件）。 */
+  exportPollEvents(jobSlot: number): Promise<Array<Record<string, unknown>>> {
+    return this.call('exportPollEvents', { jobSlot });
+  }
+
+  /** export_cancel：置位即返回，终态事件由工作线程上报；对终态作业幂等。 */
+  exportCancel(jobSlot: number): Promise<void> {
+    return this.call<void>('exportCancel', { jobSlot });
+  }
+
+  /** export_free：作业槽位收回；释放即取消并等待写盘停止；幂等。 */
+  exportFree(jobSlot: number): Promise<void> {
+    return this.call<void>('exportFree', { jobSlot });
+  }
+
   /** 引擎是否可用（只探测一次，结果缓存）。 */
   async isAvailable(): Promise<boolean> {
     try {

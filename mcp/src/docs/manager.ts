@@ -58,6 +58,21 @@ interface RowsPage {
   elapsedMs: number;
 }
 
+/** 导出警示摘要（引擎 sizeThreshold 警示事件的回显；阈值由 core 固定，D5/D12）。 */
+export interface ExportWarning {
+  bytes: number;
+  thresholdBytes: number;
+}
+
+/** 导出成功终态结果（spec：目标路径回显 + 最终写出行数 + 目标文件字节数）。 */
+export interface ExportResult {
+  path: string;
+  rows: number;
+  bytes: number;
+  warnings: ExportWarning[];
+  elapsedMs: number;
+}
+
 const OPEN_TICK_MS = 25;
 /** plan 请求 JSON（design D2：形状镜像 C# LogFileLoader，proxy 为形状占位）。 */
 function buildRequestJson(path: string, tempDir: string, cacheDir: string): string {
@@ -638,6 +653,137 @@ export class DocumentManager {
       returned: rows.length,
       elapsedMs: Date.now() - started,
     };
+  }
+
+  /**
+   * 查询结果集导出（mcp/export spec；design D1–D6、D13、D14）。
+   *
+   * 编排：ensureFresh → openQuery（filter 缺省/空对象传 `{}`——引擎恒等查询
+   * 即全量导出，D3，不套 search 的空条件拒绝口径）→ query_export 受理 →
+   * 立即释放查询句柄（D6：作业持快照，源/查询关闭不影响导出）→ 轮询作业
+   * 事件至终态（25ms tick，同 OPEN_TICK_MS）→ export_free 兜底（D2：作业
+   * 句柄生命周期收敛单次调用，释放即取消等待）。
+   *
+   * 终态映射（D4/D5/D14）：done → 成功（路径回显 + 行数 + 字节数 + 警示摘要）；
+   * cancelled → TOOL_CANCELLED（消息含已写出行数）；error → TOOL_FAILED
+   * （消息含失败路径与系统错误）。客户端取消经 AbortSignal → export_cancel
+   * 置位 → 继续轮询至取消终态再返回。受理守卫拒绝（引擎统一 InvalidArg
+   * field=path，宿主不预校验，D4/D13）映射为带路径回显的拒绝消息。
+   */
+  async export(
+    args: { filter?: Record<string, unknown>; path: string; overwrite: boolean },
+    ctx: OpenContext = {},
+  ): Promise<ExportResult> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    const filterJson = JSON.stringify(args.filter ?? {});
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    let jobSlot: number | null = null;
+    try {
+      try {
+        jobSlot = await this.engine.call<number>('queryExport', {
+          querySlot,
+          path: args.path,
+          overwrite: args.overwrite,
+        });
+      } catch (error) {
+        if (error instanceof ToolError && error.code === ToolErrorCode.Failed) {
+          // 引擎受理守卫一律 InvalidArg(field=path)（不分具体原因，design D4）：
+          // 拒绝消息指明目标路径字段并回显路径，具体原因由调用方自查参数。
+          throw new ToolError(
+            ToolErrorCode.Failed,
+            `Export target rejected: ${args.path} (field: path)`,
+          );
+        }
+        throw normalizeEngineError(error);
+      } finally {
+        await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+      }
+
+      // 取消观察（spec R4）：注册监听 + 显式补查 aborted 状态——abort 事件
+      // 只在 abort() 时刻派发一次，受理阶段（监听注册前）已中止的信号不会
+      // 触发监听，必须显式补查，否则取消落在受理窗口内会被整个错过。
+      let cancelRequested = ctx.signal?.aborted === true;
+      const onCancel = () => {
+        cancelRequested = true;
+      };
+      ctx.signal?.addEventListener('abort', onCancel, { once: true });
+      try {
+        let cancelSent = false;
+        const warnings: ExportWarning[] = [];
+        for (;;) {
+          // 事件轮询失败直接上抛（finally 释放作业）：作业槽位失效属不可恢复。
+          const events = await this.engine.call<Array<Record<string, unknown>>>(
+            'exportPollEvents',
+            { jobSlot },
+          );
+          for (const event of events) {
+            const type = event['type'];
+            if (type === 'progress') {
+              // 进度转发（D14）：已写行数/总行数；节流在进度回调侧归并。
+              ctx.progress?.(
+                'export',
+                typeof event['writtenRows'] === 'number' ? event['writtenRows'] : 0,
+                typeof event['totalRows'] === 'number' ? event['totalRows'] : null,
+              );
+            } else if (type === 'warning') {
+              const params = (event['params'] ?? {}) as Record<string, unknown>;
+              warnings.push({
+                bytes: typeof params['bytes'] === 'number' ? params['bytes'] : 0,
+                thresholdBytes:
+                  typeof params['thresholdBytes'] === 'number' ? params['thresholdBytes'] : 0,
+              });
+            } else if (type === 'done') {
+              return {
+                path: args.path,
+                rows: typeof event['rows'] === 'number' ? event['rows'] : 0,
+                bytes: typeof event['bytes'] === 'number' ? event['bytes'] : 0,
+                warnings,
+                elapsedMs: Date.now() - started,
+              };
+            } else if (type === 'cancelled') {
+              const written = typeof event['writtenRows'] === 'number' ? event['writtenRows'] : 0;
+              throw new ToolError(
+                ToolErrorCode.Cancelled,
+                `Export cancelled by the client (wrote ${written} rows before cancellation)`,
+              );
+            } else if (type === 'error') {
+              throw this.exportErrorToToolError(event);
+            }
+            // 终态事件恰为数组最后一条（引擎契约），命中即返回/上抛。
+          }
+          if (cancelRequested && !cancelSent) {
+            cancelSent = true;
+            await this.engine.call('exportCancel', { jobSlot }).catch(() => undefined);
+          }
+          await sleep(OPEN_TICK_MS);
+        }
+      } finally {
+        ctx.signal?.removeEventListener('abort', onCancel);
+      }
+    } finally {
+      if (jobSlot !== null) {
+        await this.engine.call('exportFree', { jobSlot }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** 导出运行期失败终态事件 → 工具层带码失败（错误口径：TOOL_FAILED + 路径与系统错误）。 */
+  private exportErrorToToolError(event: Record<string, unknown>): ToolError {
+    const code = typeof event['code'] === 'number' ? event['code'] : -1;
+    const params = (event['params'] ?? {}) as Record<string, unknown>;
+    if (code === 15) {
+      // IO_ERROR：params {path, osError(raw int)}（crates/core/src/error.rs）。
+      const path = typeof params['path'] === 'string' ? params['path'] : '(unknown path)';
+      const osError =
+        typeof params['osError'] === 'number' ? `os error ${params['osError']}` : 'unknown error';
+      return new ToolError(ToolErrorCode.Failed, `Export failed: ${path} (${osError})`);
+    }
+    return new ToolError(ToolErrorCode.Failed, `Export failed (engine code ${code})`);
   }
 
   /** 引擎行记录 → 对外行记录（行号 1 基；字段镜像引擎行结构）。 */

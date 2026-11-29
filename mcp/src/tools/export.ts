@@ -1,0 +1,100 @@
+import { z } from 'zod';
+
+import { ToolErrorCode } from '../contract.js';
+import { ToolError } from '../tool-error.js';
+import type { DocumentManager, OpenContext } from '../docs/manager.js';
+import type { ToolContext } from '../tool-context.js';
+import { logFilterSchema } from './search.js';
+
+export const exportOutputSchema = z.object({
+  path: z.string().min(1),
+  rows: z.number().int().nonnegative(),
+  bytes: z.number().int().nonnegative(),
+  warnings: z
+    .array(
+      z.object({
+        bytes: z.number().nonnegative(),
+        thresholdBytes: z.number().nonnegative(),
+      }),
+    )
+    .optional(),
+  elapsedMs: z.number().nonnegative(),
+});
+
+export type ExportOutput = z.infer<typeof exportOutputSchema>;
+
+export const exportInputSchema = z.object({
+  /** 文档标识；缺省作用于当前驻留文档。 */
+  doc: z.string().optional(),
+  /** 导出目标文件：必填，绝对路径由引擎受理守卫校验（design D4：宿主不预校验）。 */
+  path: z.string().min(1),
+  /** 目标已存在时是否覆盖；缺省 false（已存在目标未声明覆盖会被拒绝）。 */
+  overwrite: z.boolean().optional(),
+  /**
+   * 匹配条件：与 "search" 的 query 同一形状与有效性口径。省略或空对象 =
+   * 导出全量文档（design D3：本工具不沿用 search 对空条件的拒绝口径）。
+   */
+  filter: logFilterSchema.optional(),
+});
+
+export const exportToolTitle = 'Export log rows to a file';
+
+export const exportToolDescription =
+  'Export log rows from the open document to a plain-text file. Each row is written as its ' +
+  'raw record text followed by a newline, in ascending document order — byte-identical to ' +
+  'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
+  'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
+  'tags/pids/tids/levels/minutes, markedOnly). If "filter" is omitted or empty the WHOLE ' +
+  'document is exported — unlike "search"/"rows", an empty condition is intentional here, ' +
+  'not rejected. The call blocks until the export job reaches a terminal state, then returns ' +
+  'the target path, written row count and output byte size; progress notifications are ' +
+  'emitted while waiting, and a size-threshold warning summary is included in the result ' +
+  'when the output exceeds the engine threshold. Guards are enforced by the engine: target ' +
+  'must be an absolute path, its parent directory must exist, an existing target requires ' +
+  '"overwrite":true, the target must be a regular file, and the target must not be the open ' +
+  'source file itself; a rejected target yields an error naming the path field and echoing ' +
+  'the path. The server applies no directory restrictions — the target is written exactly ' +
+  'as requested, replacing existing content when overwrite is set. Concurrent exports to ' +
+  'the same target path have undefined results. Use this when a result set is too large to ' +
+  'page through with "rows".';
+
+export function createExportTool(manager: DocumentManager): {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: z.ZodType;
+  outputSchema: z.ZodType;
+  handle(args: Record<string, unknown>, ctx: ToolContext): Promise<ExportOutput>;
+} {
+  return {
+    name: 'export',
+    title: exportToolTitle,
+    description: exportToolDescription,
+    inputSchema: exportInputSchema,
+    outputSchema: exportOutputSchema,
+    async handle(args, ctx) {
+      const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
+      const resident = manager.current();
+      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
+        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+      }
+
+      const openCtx: OpenContext = { signal: ctx.signal };
+      const result = await manager.export(
+        {
+          filter: args['filter'] as Record<string, unknown> | undefined,
+          path: args['path'] as string,
+          overwrite: args['overwrite'] === true,
+        },
+        openCtx,
+      );
+      return {
+        path: result.path,
+        rows: result.rows,
+        bytes: result.bytes,
+        ...(result.warnings.length > 0 ? { warnings: result.warnings } : {}),
+        elapsedMs: result.elapsedMs,
+      };
+    },
+  };
+}
