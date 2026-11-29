@@ -93,6 +93,12 @@ public sealed class LocalizationService : INotifyPropertyChanged
         : _zh.TryGetValue(key, out var zh) ? zh
         : key;
 
+    /// <summary>键是否存在（错误码映射用）：任一语言有译文即存在。</summary>
+    public string? Find(string key) =>
+        _zh.TryGetValue(key, out var zh) ? zh
+        : _en.TryGetValue(key, out var en) ? en
+        : null;
+
     /// <summary>从输出目录 Strings\ 下加载语言目录（csproj 以 Link 复制到此）。</summary>
     public static IReadOnlyDictionary<string, string> LoadStrings(string assemblyDirectory, string fileName)
     {

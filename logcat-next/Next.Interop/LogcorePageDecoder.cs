@@ -18,10 +18,14 @@ public static class LogcorePageDecoder
 
     /// <summary>解码并释放。解析抛异常时缓冲仍被释放（finally 保证）。释放委托与导出签名同型。</summary>
     public static LogcorePageRow[] DecodeAndRelease(IntPtr buffer, UIntPtr length, LogcoreLibrary.FreePageFn free)
+        => DecodePageAndRelease(buffer, length, free).Rows;
+
+    /// <summary>解码出页头首行序号并释放缓冲；解析失败同样保证释放。</summary>
+    public static LogcorePage DecodePageAndRelease(IntPtr buffer, UIntPtr length, LogcoreLibrary.FreePageFn free)
     {
         try
         {
-            return Decode(buffer, length);
+            return DecodePage(buffer, length);
         }
         finally
         {
@@ -30,21 +34,29 @@ public static class LogcorePageDecoder
     }
 
     /// <summary>纯解码，不释放缓冲。</summary>
-    public static LogcorePageRow[] Decode(IntPtr buffer, UIntPtr length)
+    public static LogcorePageRow[] Decode(IntPtr buffer, UIntPtr length) => DecodePage(buffer, length).Rows;
+
+    /// <summary>纯解码（含页头首行序号），不释放缓冲。</summary>
+    public static LogcorePage DecodePage(IntPtr buffer, UIntPtr length)
     {
         var data = new byte[checked((int)(ulong)length)];
         Marshal.Copy(buffer, data, 0, data.Length);
-        return Decode(data);
+        return DecodePage(data);
     }
 
     /// <summary>纯解码托管副本（测试直接喂字节用）。</summary>
-    public static LogcorePageRow[] Decode(ReadOnlySpan<byte> span)
+    public static LogcorePageRow[] Decode(ReadOnlySpan<byte> span) => DecodePage(span).Rows;
+
+    /// <summary>纯解码托管副本（含页头首行序号）。</summary>
+    public static LogcorePage DecodePage(ReadOnlySpan<byte> span)
     {
         if (span.Length < HeaderBytes)
         {
             throw new ArgumentException("页缓冲不足 36 字节头", nameof(span));
         }
         var rows = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[8..]);
+        // 页头第 4 字段（偏移 12）= 本页首行的结果集序号；空页为 0（core 既定行为）
+        var firstOrd = BinaryPrimitives.ReadUInt32LittleEndian(span[12..]);
         var tagCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[16..]);
         var excCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[20..]);
         var pkgCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
@@ -83,7 +95,7 @@ public static class LogcorePageDecoder
                     raw.Length),
             };
         }
-        return result;
+        return new LogcorePage(result, firstOrd);
     }
 
     static string[] ReadTable(ReadOnlySpan<byte> data, ref int at, int count)

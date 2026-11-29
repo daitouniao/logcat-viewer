@@ -1,0 +1,137 @@
+using System.Runtime.InteropServices;
+
+namespace Next.Interop;
+
+/// <summary>
+/// 命中视图可用的查询读面（design D2/D4）：结果行数、定位、向后 / 向前取页。
+/// 对外坐标一律为真实文档行号；页记录携带页头首行结果集序号。
+/// </summary>
+public interface IQueryPageSource
+{
+    ulong RowCount { get; }
+
+    /// <summary>最近结果行的文档行号；空结果集返回 null，负锚点取首条。</summary>
+    long? Resolve(long docRow);
+
+    /// <summary>向后取页：起点为真实文档行号，页首是文档行号不小于起点的第一条结果。</summary>
+    LogcorePage GetPage(long start, int count);
+
+    /// <summary>向上取页：终点为排他文档行号，页内升序。</summary>
+    LogcorePage GetPageBackward(long end, int count);
+}
+
+/// <summary>
+/// 查询句柄（design D2）：开启时已固化结果集，之后只读；与源句柄解耦，
+/// 源关闭后仍读开启时的装载内容。实例内独立串行门，不与源句柄的取页门互相嵌套。
+/// </summary>
+public sealed class LogcoreQuery : IQueryPageSource, IDisposable
+{
+    readonly Exports _native;
+    readonly SemaphoreSlim _gate = new(1, 1);
+    IntPtr _handle;
+
+    internal LogcoreQuery(Exports native, IntPtr handle)
+    {
+        _native = native;
+        _handle = handle;
+    }
+
+    public ulong RowCount
+    {
+        get
+        {
+            _gate.Wait();
+            try
+            {
+                var code = _native.QueryRowCount(Handle, out var rows);
+                LogcoreSource.ThrowIfError(_native, code);
+                return rows;
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
+    public long? Resolve(long docRow)
+    {
+        _gate.Wait();
+        try
+        {
+            var code = _native.QueryResolve(Handle, docRow, out var resolved);
+            LogcoreSource.ThrowIfError(_native, code);
+            return resolved < 0 ? null : resolved;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public LogcorePage GetPage(long start, int count)
+    {
+        _gate.Wait();
+        try
+        {
+            var code = _native.QueryPage(Handle, start, count, out var buffer, out var length);
+            return ReadPage(code, buffer, length);
+        }
+        finally { _gate.Release(); }
+    }
+
+    public LogcorePage GetPageBackward(long end, int count)
+    {
+        _gate.Wait();
+        try
+        {
+            var code = _native.QueryPageBackward(Handle, end, count, out var buffer, out var length);
+            return ReadPage(code, buffer, length);
+        }
+        finally { _gate.Release(); }
+    }
+
+    LogcorePage ReadPage(int code, IntPtr buffer, UIntPtr length)
+    {
+        try
+        {
+            LogcoreSource.ThrowIfError(_native, code);
+            return buffer == IntPtr.Zero
+                ? LogcorePage.Empty
+                : LogcorePageDecoder.DecodePage(buffer, length);
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero)
+            {
+                _native.FreePage(buffer, length);
+            }
+        }
+    }
+
+    /// <summary>释放查询句柄：幂等；不持有源句柄，无需先关源。</summary>
+    public void Free()
+    {
+        var query = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (query == IntPtr.Zero)
+        {
+            return;
+        }
+        // 等待在途取页结束（design D6）：串行门内的调用完成后才释放句柄
+        _gate.Wait();
+        try
+        {
+            LogcoreSource.ThrowIfError(_native, _native.FreeQuery(query));
+        }
+        finally { _gate.Release(); }
+    }
+
+    public void Dispose() => Free();
+
+    IntPtr Handle
+    {
+        get
+        {
+            var query = _handle;
+            if (query == IntPtr.Zero)
+            {
+                throw new ObjectDisposedException(nameof(LogcoreQuery));
+            }
+            return query;
+        }
+    }
+}

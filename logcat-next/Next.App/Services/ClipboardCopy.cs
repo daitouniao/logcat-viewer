@@ -30,7 +30,7 @@ internal static class ClipboardCopy
 {
     internal static async Task<CopyResult> CopyAsync(
         RowSelection selection,
-        LogPageProvider provider,
+        IViewRowSource provider,
         IClipboardSink clipboard)
     {
         if (selection.IsEmpty)

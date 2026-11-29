@@ -77,6 +77,18 @@ public class PageDecodeTests
         Assert.Equal("12:00:01.123", rows[0].Time);
     }
 
+    /// <summary>页头首行序号（第 4 字段）解码为 FirstOrd；行数组入口行为不变。</summary>
+    [Fact]
+    public void DecodesPageFirstOrd()
+    {
+        var page = LogcorePageDecoder.DecodePage(BuildPage(rowCount: 2, firstOrd: 41));
+        Assert.Equal(41u, page.FirstOrd);
+        Assert.Equal([10u, 11u], page.Rows.Select(r => r.Ord));
+
+        // 空页按 core 约定序号为 0
+        Assert.Equal(0u, LogcorePageDecoder.DecodePage(BuildPage(rowCount: 0)).FirstOrd);
+    }
+
     /// <summary>长度不足 36 字节头的缓冲抛明确异常。</summary>
     [Fact]
     public void RejectsTruncatedHeader()
@@ -84,11 +96,20 @@ public class PageDecodeTests
         Assert.ThrowsAny<Exception>(() => LogcorePageDecoder.Decode(new byte[8]));
     }
 
+    /// <summary>页缓冲长度小于头字段声明的正文长度时仍拒绝。</summary>
+    [Fact]
+    public void RejectsBufferShorterThanHeaderClaims()
+    {
+        var data = BuildPage(rowCount: 1);
+        var truncated = data.AsSpan(0, data.Length - 1).ToArray();
+        Assert.ThrowsAny<Exception>(() => LogcorePageDecoder.DecodePage(truncated));
+    }
+
     /// <summary>
     /// 手工构造布局 v1 页缓冲（手写期望，不用实现回填）：头 36 + 行 52×n +
     /// tag 表（可选）+ 正文 blob。行文本 = 时间 + 空格 + 消息。
     /// </summary>
-    public static byte[] BuildPage(int rowCount, bool noTag = false)
+    public static byte[] BuildPage(int rowCount, bool noTag = false, uint firstOrd = 0)
     {
         string[] tags = ["Alpha", "Beta"];
         var lines = new string[rowCount];
@@ -106,6 +127,7 @@ public class PageDecodeTests
         var data = new byte[header + rowsArea + tableArea + textBytes];
 
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), (uint)rowCount);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), firstOrd);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(16), (uint)tagBytes.Length);
         BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(28), (ulong)textBytes);
 
