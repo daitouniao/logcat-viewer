@@ -47,4 +47,3 @@ LOGCAT_LOGCORE_DLL=<dll 路径> node dev/probe-cancel.mjs <大于 100MB 的日�
 - `src/` — 壳层本体；FFI 收敛在 `src/logcore/`（其余源码不触碰 koffi/dll）
 - `test/` — node:test 用例；`helpers/server-process.ts` 以子进程拉起真实服务端
 - `dev/` — 验证性探针与本地 harness（不入发布面）
-- `proxy/` — 独立的聚合代理工程（`npm --prefix proxy test`）
