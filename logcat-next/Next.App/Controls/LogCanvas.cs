@@ -27,6 +27,12 @@ public class LogCanvas : Control
     /// <summary>文字左内边距；表头定位也用它，保证与数据列同起点。</summary>
     public const double TextPadding = 8;
 
+    /// <summary>行号列左侧的崩溃角标槽位宽度（design D2）。</summary>
+    public const double BadgeSlotWidth = 13;
+
+    /// <summary>行号数字与 # 列表头的文本起点：常规内边距 + 角标槽位。</summary>
+    public const double NumberTextInset = TextPadding + BadgeSlotWidth;
+
     /// <summary>未注入布局时的兜底：全部默认列宽（起点仍是同一份布局）。</summary>
     static readonly ColumnLayout DefaultLayout = new();
 
@@ -196,6 +202,13 @@ public class LogCanvas : Control
         var selectionBrush = TryBrush("Surface.Selection");
         var markRowBrush = TryBrush("Mark.Row");
         var markTextBrush = TryBrush("Mark.Foreground") ?? muted;
+        // 每帧缓存五类崩溃的底色与角标画刷，避免逐行查资源字典（design D3）
+        var crashBrushes = new (IBrush? Row, IBrush? Badge)[5];
+        for (var k = 0; k < crashBrushes.Length; k++)
+        {
+            var kind = (CrashBadgeKind)(k + 1);
+            crashBrushes[k] = (TryBrush(CrashBadge.RowBrushKey(kind)!), TryBrush(CrashBadge.BadgeBrushKey(kind)!));
+        }
         var selection = Selection;
         var markView = MarkView;
         var layout = Layout ?? DefaultLayout;
@@ -212,8 +225,24 @@ public class LogCanvas : Control
             }
             var y = index * RowHeight - OffsetY;
             var row = provider.TryGetRow(index);
-            // 标记底色先铺、选中底色后铺；占位行（数据未就绪）不显示标记（design D3）
-            var marked = row is not null && markView?.IsMarked(row.Ord, row.IsMarked) == true;
+            if (row is null)
+            {
+                // 页未就绪：画占位行号，数据到达后经 Changed 重绘
+                DrawCell(context, layout, 0, y, (index + 1).ToString(), muted, NumberTextInset);
+                continue;
+            }
+
+            // 崩溃底色先铺，其后标记底色、选中底色按既有顺序覆盖；角标最后单独绘制（design D4）
+            var paint = CrashPaint.For(row.CrashKind);
+            if (paint.IsCrash)
+            {
+                var crashRowBrush = crashBrushes[(int)CrashBadge.FromKind(row.CrashKind) - 1].Row;
+                if (crashRowBrush is not null)
+                {
+                    context.FillRectangle(crashRowBrush, new Rect(0, y, Bounds.Width, RowHeight));
+                }
+            }
+            var marked = markView?.IsMarked(row.Ord, row.IsMarked) == true;
             if (marked && markRowBrush is not null)
             {
                 context.FillRectangle(markRowBrush, new Rect(0, y, Bounds.Width, RowHeight));
@@ -223,15 +252,14 @@ public class LogCanvas : Control
                 // 选中底色铺满整行（含 Message 右侧留白），文字颜色不变（design D5）
                 context.FillRectangle(selectionBrush, new Rect(0, y, Bounds.Width, RowHeight));
             }
-            if (row is null)
-            {
-                // 页未就绪：画占位行号，数据到达后经 Changed 重绘
-                DrawCell(context, layout, 0, y, (index + 1).ToString(), muted);
-                continue;
-            }
 
-            var ordText = marked ? "● " + (row.Ord + 1) : (row.Ord + 1).ToString();
-            DrawCell(context, layout, 0, y, ordText, marked ? markTextBrush : muted);
+            if (paint.IsCrash)
+            {
+                var badgeBrush = crashBrushes[(int)CrashBadge.FromKind(row.CrashKind) - 1].Badge ?? muted;
+                DrawCrashBadge(context, layout, y, paint.BadgeGlyph!, badgeBrush);
+            }
+            var ordText = CrashPaint.NumberLabel(marked, row.Ord);
+            DrawCell(context, layout, 0, y, ordText, marked ? markTextBrush : muted, NumberTextInset);
             DrawCell(context, layout, 1, y, row.Time, primary);
             DrawCell(context, layout, 2, y, row.Pid.ToString(), muted);
             DrawCell(context, layout, 3, y, row.Tid.ToString(), muted);
@@ -242,12 +270,23 @@ public class LogCanvas : Control
         }
     }
 
+    /// <summary>行号列左侧槽位内绘制崩溃类别角标（design D2）。</summary>
+    void DrawCrashBadge(DrawingContext context, ColumnLayout layout, double y, string glyph, IBrush? brush)
+    {
+        using (context.PushClip(CellRect(layout, 0, y)))
+        {
+            Draw(context, glyph, layout.Start(0), y, brush, TextPadding);
+        }
+    }
+
     /// <summary>按列裁剪后绘制：超宽 TAG 截断在列内，不再覆盖 Message。</summary>
-    void DrawCell(DrawingContext context, ColumnLayout layout, int column, double y, string text, IBrush? brush)
+    void DrawCell(
+        DrawingContext context, ColumnLayout layout, int column, double y, string text, IBrush? brush,
+        double leftInset = TextPadding)
     {
         using (context.PushClip(CellRect(layout, column, y)))
         {
-            Draw(context, text, layout.Start(column), y, brush);
+            Draw(context, text, layout.Start(column), y, brush, leftInset);
         }
     }
 
@@ -261,7 +300,7 @@ public class LogCanvas : Control
         return new Rect(start, y, Math.Max(0, end - start), RowHeight);
     }
 
-    static void Draw(DrawingContext context, string text, double x, double y, IBrush? brush)
+    static void Draw(DrawingContext context, string text, double x, double y, IBrush? brush, double leftInset)
     {
         if (string.IsNullOrEmpty(text) || brush is null)
         {
@@ -274,7 +313,7 @@ public class LogCanvas : Control
             TextTypeface,
             FontSize,
             brush);
-        context.DrawText(formatted, new Point(TextPadding + x, y + PadTop));
+        context.DrawText(formatted, new Point(leftInset + x, y + PadTop));
     }
 
     static string LevelName(byte level) => level switch

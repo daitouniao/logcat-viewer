@@ -193,4 +193,13 @@ public sealed class LogcorePageRow
     public string Time { get; init; } = "";
     public string Message { get; init; } = "";
     public bool IsMarked { get; init; }
+
+    /// <summary>崩溃类别（core 取值 0=Java、1=原生、2=ANR、3=Tombstone）；非崩溃为 null。</summary>
+    public byte? CrashKind { get; init; }
+
+    /// <summary>崩溃异常类型；非崩溃或 core 未提供时为 null。</summary>
+    public string? ExceptionType { get; init; }
+
+    /// <summary>崩溃包名；非崩溃或 core 未提供时为 null。</summary>
+    public string? Package { get; init; }
 }

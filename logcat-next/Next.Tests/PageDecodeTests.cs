@@ -105,11 +105,60 @@ public class PageDecodeTests
         Assert.ThrowsAny<Exception>(() => LogcorePageDecoder.DecodePage(truncated));
     }
 
+    /// <summary>崩溃行解码：类别、异常类型与包名；非崩溃行三者为空。</summary>
+    [Fact]
+    public void CrashRowFieldsDecoded()
+    {
+        var rows = LogcorePageDecoder.Decode(BuildPage(
+            rowCount: 2, crashRow: 0, crashKind: 2,
+            exception: "java.lang.RuntimeException", package: "com.example.app"));
+
+        Assert.Equal((byte?)2, rows[0].CrashKind);
+        Assert.Equal("java.lang.RuntimeException", rows[0].ExceptionType);
+        Assert.Equal("com.example.app", rows[0].Package);
+        Assert.Null(rows[1].CrashKind);
+        Assert.Null(rows[1].ExceptionType);
+        Assert.Null(rows[1].Package);
+    }
+
+    /// <summary>非崩溃行即使表中有值也不暴露崩溃字段。</summary>
+    [Fact]
+    public void NonCrashRowCrashFieldsEmpty()
+    {
+        var rows = LogcorePageDecoder.Decode(BuildPage(
+            rowCount: 1, exception: "java.lang.RuntimeException", package: "com.example.app"));
+
+        Assert.Null(rows[0].CrashKind);
+        Assert.Null(rows[0].ExceptionType);
+        Assert.Null(rows[0].Package);
+    }
+
+    /// <summary>崩溃行但异常/包名下标为无值时对应字段为 null。</summary>
+    [Fact]
+    public void MissingExceptionAndPackageAreNull()
+    {
+        var rows = LogcorePageDecoder.Decode(BuildPage(rowCount: 1, crashRow: 0, crashKind: 3));
+
+        Assert.Equal((byte?)3, rows[0].CrashKind);
+        Assert.Null(rows[0].ExceptionType);
+        Assert.Null(rows[0].Package);
+    }
+
+    /// <summary>超出已支持范围的类别值在解码层原样保留，不抛错。</summary>
+    [Fact]
+    public void UnknownCrashKindTolerated()
+    {
+        var rows = LogcorePageDecoder.Decode(BuildPage(rowCount: 1, crashRow: 0, crashKind: 9));
+        Assert.Equal((byte?)9, rows[0].CrashKind);
+    }
+
     /// <summary>
     /// 手工构造布局 v1 页缓冲（手写期望，不用实现回填）：头 36 + 行 52×n +
-    /// tag 表（可选）+ 正文 blob。行文本 = 时间 + 空格 + 消息。
+    /// tag 表（可选）+ 异常表 / 包名表（可选）+ 正文 blob。行文本 = 时间 + 空格 + 消息。
     /// </summary>
-    public static byte[] BuildPage(int rowCount, bool noTag = false, uint firstOrd = 0)
+    public static byte[] BuildPage(
+        int rowCount, bool noTag = false, uint firstOrd = 0,
+        int crashRow = -1, byte crashKind = 0, string? exception = null, string? package = null)
     {
         string[] tags = ["Alpha", "Beta"];
         var lines = new string[rowCount];
@@ -118,17 +167,23 @@ public class PageDecodeTests
             lines[i] = $"12:00:{(i + 1):D2}.{123 + i:D3} msg-{i}";
         }
         var tagBytes = noTag ? [] : tags.Select(Encoding.UTF8.GetBytes).ToArray();
+        byte[][] excBytes = exception is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(exception)];
+        byte[][] pkgBytes = package is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(package)];
         var lineBytes = lines.Select(Encoding.UTF8.GetBytes).ToArray();
         var textBytes = lineBytes.Sum(l => l.Length);
 
         var header = 36;
         var rowsArea = rowCount * 52;
-        var tableArea = tagBytes.Sum(b => 4 + b.Length);
+        var tableArea = tagBytes.Sum(b => 4 + b.Length)
+            + excBytes.Sum(b => 4 + b.Length)
+            + pkgBytes.Sum(b => 4 + b.Length);
         var data = new byte[header + rowsArea + tableArea + textBytes];
 
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), (uint)rowCount);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), firstOrd);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(16), (uint)tagBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(20), (uint)excBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(24), (uint)pkgBytes.Length);
         BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(28), (ulong)textBytes);
 
         var tableAt = header + rowsArea;
@@ -139,6 +194,13 @@ public class PageDecodeTests
             tag.CopyTo(data, tableAt);
             tableAt += tag.Length;
         }
+        foreach (var value in excBytes.Concat(pkgBytes))
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(tableAt), (uint)value.Length);
+            tableAt += 4;
+            value.CopyTo(data, tableAt);
+            tableAt += value.Length;
+        }
         var blobStart = tableAt;
 
         for (var i = 0; i < rowCount; i++)
@@ -147,10 +209,12 @@ public class PageDecodeTests
             var line = lineBytes[i];
             const int timeLen = 12;   // "12:00:01.123" 定长
             var msgOff = timeLen + 1; // 空格之后
+            var isCrash = i == crashRow;
 
             BinaryPrimitives.WriteUInt32LittleEndian(rec, (uint)(10 + i));          // ord
             rec[4] = (byte)(3 + i * 2);                                             // level
-            rec[5] = 0; rec[6] = 0;                                                 // flags / crash kind
+            rec[5] = isCrash ? (byte)0x01 : (byte)0;                                // flags
+            rec[6] = isCrash ? crashKind : (byte)0;                                 // crash kind
             BinaryPrimitives.WriteInt32LittleEndian(rec[8..], 1000 + i);            // pid
             BinaryPrimitives.WriteInt32LittleEndian(rec[12..], 2000 + i);           // tid
             BinaryPrimitives.WriteUInt32LittleEndian(rec[16..], (uint)msgOff);      // msgOff
@@ -161,8 +225,10 @@ public class PageDecodeTests
             BinaryPrimitives.WriteUInt32LittleEndian(rec[36..], (uint)line.Length); // textLen
             BinaryPrimitives.WriteUInt32LittleEndian(rec[40..],                     // tagRef
                 noTag ? uint.MaxValue : (uint)(i % tags.Length));
-            BinaryPrimitives.WriteUInt32LittleEndian(rec[44..], uint.MaxValue);     // excRef
-            BinaryPrimitives.WriteUInt32LittleEndian(rec[48..], uint.MaxValue);     // pkgRef
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[44..],                     // excRef
+                isCrash && exception is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[48..],                     // pkgRef
+                isCrash && package is not null ? 0u : uint.MaxValue);
             line.CopyTo(data, blobStart + lineBytes.Take(i).Sum(l => l.Length));
         }
         return data;

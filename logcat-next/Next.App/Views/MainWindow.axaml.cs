@@ -99,7 +99,9 @@ public partial class MainWindow : Window
         TextBlock[] labels = [HeaderNum, HeaderTime, HeaderPid, HeaderTid, HeaderLevel, HeaderTag, HeaderMessage];
         for (var i = 0; i < labels.Length; i++)
         {
-            Avalonia.Controls.Canvas.SetLeft(labels[i], LogCanvas.TextPadding + _layout.Start(i));
+            // # 列表头与行号数字同步右移，让出崩溃角标槽位（design D2）
+            var inset = i == 0 ? LogCanvas.NumberTextInset : LogCanvas.TextPadding;
+            Avalonia.Controls.Canvas.SetLeft(labels[i], inset + _layout.Start(i));
         }
         for (var i = 0; i < _separators.Count; i++)
         {
@@ -706,7 +708,10 @@ public partial class MainWindow : Window
             return;
         }
         var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord + 1);
-        await new RecordDetailWindow(title, CopyTextBuilder.RowText(record)).ShowDialog(this);
+        var crash = record.CrashKind is { } kind
+            ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
+            : null;
+        await new RecordDetailWindow(title, CopyTextBuilder.RowText(record), crash).ShowDialog(this);
         Scroller.Focus();
     }
 

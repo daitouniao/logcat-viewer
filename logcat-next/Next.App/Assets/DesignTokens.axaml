@@ -32,6 +32,16 @@
       <SolidColorBrush x:Key="Filter.Or" Color="#E8F1FB" />
       <SolidColorBrush x:Key="Filter.And" Color="#FDF0E3" />
       <SolidColorBrush x:Key="Filter.CaseOn" Color="#B00020" />
+      <SolidColorBrush x:Key="Crash.Java.Badge" Color="#C62828" />
+      <SolidColorBrush x:Key="Crash.Java.Row" Color="#FDECEC" />
+      <SolidColorBrush x:Key="Crash.Native.Badge" Color="#8E24AA" />
+      <SolidColorBrush x:Key="Crash.Native.Row" Color="#F6E9F7" />
+      <SolidColorBrush x:Key="Crash.Anr.Badge" Color="#B06000" />
+      <SolidColorBrush x:Key="Crash.Anr.Row" Color="#FCE3D2" />
+      <SolidColorBrush x:Key="Crash.Tombstone.Badge" Color="#1565C0" />
+      <SolidColorBrush x:Key="Crash.Tombstone.Row" Color="#E4EEFF" />
+      <SolidColorBrush x:Key="Crash.Unknown.Badge" Color="#757575" />
+      <SolidColorBrush x:Key="Crash.Unknown.Row" Color="#F2F2F2" />
     </ResourceDictionary>
 
     <ResourceDictionary x:Key="Dark">
@@ -57,6 +67,16 @@
       <SolidColorBrush x:Key="Filter.Or" Color="#22384E" />
       <SolidColorBrush x:Key="Filter.And" Color="#4A3520" />
       <SolidColorBrush x:Key="Filter.CaseOn" Color="#FF6E6E" />
+      <SolidColorBrush x:Key="Crash.Java.Badge" Color="#F07070" />
+      <SolidColorBrush x:Key="Crash.Java.Row" Color="#3A2323" />
+      <SolidColorBrush x:Key="Crash.Native.Badge" Color="#C88BE0" />
+      <SolidColorBrush x:Key="Crash.Native.Row" Color="#342637" />
+      <SolidColorBrush x:Key="Crash.Anr.Badge" Color="#E8A94E" />
+      <SolidColorBrush x:Key="Crash.Anr.Row" Color="#3A2A1C" />
+      <SolidColorBrush x:Key="Crash.Tombstone.Badge" Color="#6FA8F0" />
+      <SolidColorBrush x:Key="Crash.Tombstone.Row" Color="#1F2A38" />
+      <SolidColorBrush x:Key="Crash.Unknown.Badge" Color="#9E9E9E" />
+      <SolidColorBrush x:Key="Crash.Unknown.Row" Color="#2A2A2A" />
     </ResourceDictionary>
 
   </ResourceDictionary.ThemeDictionaries>

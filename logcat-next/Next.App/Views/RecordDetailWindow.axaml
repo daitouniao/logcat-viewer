@@ -10,6 +10,27 @@
 
   <DockPanel>
 
+    <!-- 崩溃信息条（design D5）：仅崩溃行可见；文本单行省略、可选中复制、悬浮看全文 -->
+    <Border x:Name="CrashSection" DockPanel.Dock="Top" IsVisible="False"
+            Background="{DynamicResource Surface.Panel}"
+            BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
+            Padding="12,8">
+      <Grid ColumnDefinitions="Auto,*,Auto,*,Auto,*">
+        <TextBlock Text="{loc:Loc Key=Detail.Crash.Kind}" VerticalAlignment="Center"
+                   Foreground="{DynamicResource Text.Muted}" />
+        <SelectableTextBlock x:Name="CrashKindValue" Grid.Column="1" Margin="6,0,16,0"
+                             TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="2" Text="{loc:Loc Key=Detail.Crash.Exception}" VerticalAlignment="Center"
+                   Foreground="{DynamicResource Text.Muted}" />
+        <SelectableTextBlock x:Name="CrashExceptionValue" Grid.Column="3" Margin="6,0,16,0"
+                             TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="4" Text="{loc:Loc Key=Detail.Crash.Package}" VerticalAlignment="Center"
+                   Foreground="{DynamicResource Text.Muted}" />
+        <SelectableTextBlock x:Name="CrashPackageValue" Grid.Column="5" Margin="6,0,0,0"
+                             TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+
     <Border DockPanel.Dock="Bottom" Background="{DynamicResource Surface.Panel}"
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,1,0,0">
       <Button Content="{loc:Loc Key=Detail.Close}" Click="OnCloseClick"

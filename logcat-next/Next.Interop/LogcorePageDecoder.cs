@@ -67,8 +67,8 @@ public static class LogcorePageDecoder
             throw new ArgumentException("页缓冲长度与头字段不一致", nameof(span));
         }
         var tags = ReadTable(span, ref at, tagCount);
-        ReadTable(span, ref at, excCount);   // 偏移必须推进，异常表 / 包名表本壳不展示
-        ReadTable(span, ref at, pkgCount);
+        var exceptions = ReadTable(span, ref at, excCount);
+        var packages = ReadTable(span, ref at, pkgCount);
         var blob = span.Slice(at, textBytes);
 
         var result = new LogcorePageRow[rows];
@@ -78,6 +78,7 @@ public static class LogcorePageDecoder
             var textOff = (int)BinaryPrimitives.ReadUInt64LittleEndian(rec[28..]);
             var textLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(rec[36..]);
             var raw = blob.Slice(textOff, textLen).ToArray();
+            var isCrash = (rec[5] & 0x01) != 0;
             result[i] = new LogcorePageRow
             {
                 Ord = BinaryPrimitives.ReadUInt32LittleEndian(rec),
@@ -86,6 +87,9 @@ public static class LogcorePageDecoder
                 Pid = BinaryPrimitives.ReadInt32LittleEndian(rec[8..]),
                 Tid = BinaryPrimitives.ReadInt32LittleEndian(rec[12..]),
                 Tag = Ref(tags, BinaryPrimitives.ReadUInt32LittleEndian(rec[40..])),
+                CrashKind = isCrash ? rec[6] : null,
+                ExceptionType = isCrash ? Ref(exceptions, BinaryPrimitives.ReadUInt32LittleEndian(rec[44..])) : null,
+                Package = isCrash ? Ref(packages, BinaryPrimitives.ReadUInt32LittleEndian(rec[48..])) : null,
                 Raw = raw,
                 Time = Slice(raw,
                     (int)BinaryPrimitives.ReadUInt32LittleEndian(rec[20..]),

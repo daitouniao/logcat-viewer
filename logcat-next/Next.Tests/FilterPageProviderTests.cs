@@ -22,6 +22,11 @@ public class FilterPageProviderTests
 
         public bool FailAll { get; set; }
 
+        /// <summary>非空时所有命中行带上该崩溃类别与包名，用于验证命中视图不丢崩溃字段。</summary>
+        public byte? RowCrashKind { get; set; }
+
+        public string? RowPackage { get; set; }
+
         /// <summary>非空时阻塞整页请求，用于构造「跳转在途」窗口。</summary>
         public ManualResetEventSlim? Gate { get; set; }
 
@@ -106,6 +111,8 @@ public class FilterPageProviderTests
                 {
                     Ord = (uint)docRow,
                     Raw = System.Text.Encoding.UTF8.GetBytes($"row-{docRow}"),
+                    CrashKind = RowCrashKind,
+                    Package = RowCrashKind is null ? null : RowPackage,
                 };
             }
             return new LogcorePage(rows, (uint)ord);
@@ -147,6 +154,21 @@ public class FilterPageProviderTests
             }
             await Task.Delay(10);
         }
+    }
+
+    /// <summary>命中视图的页行原样保留崩溃类别与包名，绘制与详情可直接消费。</summary>
+    [Fact]
+    public async Task CrashFieldsSurviveQueryPage()
+    {
+        var hits = Dense(10);
+        var fake = new FakeQuery(hits) { RowCrashKind = 0, RowPackage = "com.example.app" };
+        using var provider = new FilterPageProvider(fake, 10, hits.Length);
+
+        _ = provider.TryGetRow(5);
+        var row = await WaitRowAsync(provider, 5);
+
+        Assert.Equal((byte?)0, row.CrashKind);
+        Assert.Equal("com.example.app", row.Package);
     }
 
     /// <summary>按 ord 连续向下取页不重复：每页自上一页末行的下一文档行号续取。</summary>

@@ -18,11 +18,11 @@ public sealed class ColumnLayout
     /// <summary>单列宽度上限，防止异常记录把窗口撑爆。</summary>
     public const double MaxColumnWidth = 4000;
 
-    /// <summary>默认宽度（DIP）：与静态起点 0 / 62 / 190 / 258 / 326 / 356 / 556 一致。</summary>
-    public static readonly double[] DefaultWidths = { 62, 128, 68, 68, 30, 200 };
+    /// <summary>默认宽度（DIP）：与静态起点 0 / 78 / 206 / 274 / 342 / 372 / 572 一致；# 列含崩溃角标槽位。</summary>
+    public static readonly double[] DefaultWidths = { 78, 128, 68, 68, 30, 200 };
 
-    /// <summary>各列最小宽度（DIP）。</summary>
-    public static readonly double[] MinWidths = { 40, 80, 48, 48, 24, 60 };
+    /// <summary>各列最小宽度（DIP）；# 列最小宽保证角标槽位与少量行号可见。</summary>
+    public static readonly double[] MinWidths = { 53, 80, 48, 48, 24, 60 };
 
     readonly double[] _widths;
 

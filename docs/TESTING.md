@@ -1,6 +1,6 @@
 # 单元测试与覆盖率实操指南
 
-> 最后更新：2026-11-29
+> 最后更新：2026-12-01
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 > **CI 语言环境陷阱**（本地全绿、推送就红）见 §3.4。
@@ -14,6 +14,12 @@
 | 分支覆盖率 | 88.64% (1,460 / 1,647)——同上，同一批采集                     |
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
+
+> 2026-12-01 **next-log-crash-badges**：Next.Tests 277 → **297**（+20：`PageDecodeTests` 4 条崩溃位/类别/
+> 异常与包名解码、`CrashBadgeTests` 3 条类别到角标与令牌映射、`CrashBadgeRenderTests` 3 条渲染决策与
+> 标记共存、`CrashDetailTests` 5 条详情信息区/占位/语言切换与退订、`ColumnLayoutTests` 3 条角标槽位与
+> 列宽不迁移、`ThemeTokenTests` 1 条五类崩溃令牌、`FilterPageProviderTests` 1 条命中页崩溃字段）。
+> 全量实测主仓 `logcat.slnx` **931/931**、Next **297/297**，无跳过。主仓覆盖率未重采。
 
 > 2026-11-30 **next-filter-auto-apply**：Next.Tests 264 → **277**（+13：`FilterStateTests`——防抖间隔
 > 300 ms、到时触发一次、连续输入合并、回车/显式清除/装载重置/禁用挂起取消、查询中文本可编辑而级别
@@ -861,7 +867,7 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia
 构建任务会把 EmbeddedResource 吸进 `!AvaloniaResources`，清单不可见（实测）。
 
-本机实测（2026-11-30）：**Next.Tests 277/277**（`next-filter-auto-apply` 新增 13 条：防抖间隔/合并/重启、显式提交与装载取消、查询中可编辑与补生效、失败补生效、同条件不重建；此前的用例组见下方历史条目）；主仓 `logcat.slnx` 全量 **931/931** 未受影响
+本机实测（2026-12-01）：**Next.Tests 297/297**（`next-log-crash-badges` 新增 20 条：崩溃位/类别/异常与包名解码、类别角标映射、渲染决策与标记共存、详情崩溃信息区与语言退订、角标槽位与列宽不迁移、五类崩溃令牌、命中页崩溃字段；此前的用例组见下方历史条目）；主仓 `logcat.slnx` 全量 **931/931** 未受影响
 （新工程与旧 viewer 完全并存，互不引用）。
 
 > 2026-11-29 **logcore-export**：Next.Tests 229 → **235**（+6：`LogcoreExportTests`——过滤结果逐行写盘、

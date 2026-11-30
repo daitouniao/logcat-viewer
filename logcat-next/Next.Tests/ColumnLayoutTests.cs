@@ -1,4 +1,5 @@
 using Xunit;
+using Next.App.Controls;
 using Next.App.Services;
 
 namespace Next.Tests;
@@ -10,7 +11,7 @@ public class ColumnLayoutTests
     public void DefaultStartsArePrefixSums()
     {
         var layout = new ColumnLayout();
-        double[] expected = { 0, 62, 190, 258, 326, 356, 556 };
+        double[] expected = { 0, 78, 206, 274, 342, 372, 572 };
 
         Assert.Equal(ColumnLayout.ColumnCount, expected.Length);
         for (var i = 0; i < expected.Length; i++)
@@ -34,8 +35,33 @@ public class ColumnLayoutTests
             }
             Assert.Equal(expected, layout.Start(i));
         }
-        Assert.Equal(62, layout.Start(1));
-        Assert.Equal(262, layout.Start(2));
+        Assert.Equal(78, layout.Start(1));
+        Assert.Equal(278, layout.Start(2));
+    }
+
+    /// <summary># 列默认与最小宽度为崩溃角标槽位留出空间（design D2）。</summary>
+    [Fact]
+    public void DefaultNumberWidthFitsBadgeSlot()
+    {
+        Assert.Equal(78, ColumnLayout.DefaultWidths[0]);
+        Assert.Equal(53, ColumnLayout.MinWidths[0]);
+        Assert.True(ColumnLayout.MinWidths[0] > LogCanvas.NumberTextInset);
+    }
+
+    /// <summary>已保存的旧列宽值不迁移，仍按用户记录使用（design D2）。</summary>
+    [Fact]
+    public void StoredWidthNotMigrated()
+    {
+        var layout = new ColumnLayout(new double[] { 62, 128, 68, 68, 30, 200 });
+        Assert.Equal(62, layout.Widths[0]);
+    }
+
+    /// <summary>行号数字与 # 列表头共用角标槽位后的同一起点（design D2）。</summary>
+    [Fact]
+    public void HeaderAndNumberStartShiftedByBadgeSlot()
+    {
+        Assert.Equal(LogCanvas.TextPadding + LogCanvas.BadgeSlotWidth, LogCanvas.NumberTextInset);
+        Assert.Equal(13, LogCanvas.BadgeSlotWidth);
     }
 
     [Fact]
