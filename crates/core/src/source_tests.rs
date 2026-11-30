@@ -4,19 +4,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::{
-    create_capture, planned_capture_path, reserve_spool, set_seq_for_test, SourceHandle,
-    MAX_FEED_LINES,
+    create_capture, planned_capture_path, poison_if_active, reserve_spool, set_seq_for_test,
+    SourceHandle, MAX_FEED_LINES,
 };
 use crate::identity::Identity;
 use crate::marks_persist;
 use crate::error::{
-    CLOSED, DIRECT_OPEN_FAILED, FAILED, INVALID_ARG, INVALID_STATE, IO_ERROR, PROXY_DISCONNECT,
-    STOPPED, UNSUPPORTED_FORMAT,
+    CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG, INVALID_STATE, IO_ERROR,
+    PANIC, PROXY_DISCONNECT, STOPPED, UNSUPPORTED_FORMAT,
 };
 use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
@@ -4138,6 +4139,223 @@ fn load_fails_when_source_shrinks_during_stream() {
     let mut keys: Vec<&str> = err.params.keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["osError", "path"], "错误参数与整份口径一致（不含偏移）");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 4.5 后台线程 panic 隔离（C4）──
+
+fn error_codes(events: &[Event]) -> Vec<i32> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Error(e) => Some(e.code),
+            _ => None,
+        })
+        .collect()
+}
+
+fn poisoned_local(dir: &Path) -> Box<SourceHandle> {
+    let (h, _file) = local_plan(dir, &["11-14 12:00:01.123  1  2 I T: a"]);
+    h.set_panic_in_loader(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Poisoned);
+    h
+}
+
+#[test]
+fn panic_in_loader_poisons_and_reports_panic() {
+    let dir = temp_dir("panic-loader");
+    let h = poisoned_local(&dir);
+    let events = h.poll_events().unwrap();
+    assert_eq!(error_codes(&events), vec![PANIC], "作废只发一条 panic 终态");
+    assert!(
+        !events.iter().any(|e| e.kind() == "done"),
+        "装载 panic 不得发完成事件"
+    );
+    assert_eq!(
+        h.stop().err().expect("作废后停止被拒").code,
+        HANDLE_INVALID
+    );
+    assert_eq!(h.state(), State::Poisoned, "被拒操作不改状态");
+    h.close().unwrap();
+    assert_eq!(h.state(), State::Closed);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn panic_in_consumer_poisons_and_stop_returns_handle_invalid() {
+    let dir = temp_dir("panic-consume");
+    let h = device_plan(&dir);
+    h.set_panic_in_consume(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Poisoned);
+    assert_eq!(
+        h.feed(vec![b"aa".to_vec()]).err().expect("推入被拒").code,
+        HANDLE_INVALID
+    );
+    let err = h.stop().err().expect("停止返回作废码");
+    assert_eq!(err.code, HANDLE_INVALID);
+    let events = h.poll_events().unwrap();
+    assert_eq!(error_codes(&events), vec![PANIC], "作废只发一条 panic 终态");
+    assert!(
+        !events.iter().any(|e| e.kind() == "stopped"),
+        "作废后停止不得发 stopped"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poisoned_handle_rejects_read_and_mutation_ops() {
+    let dir = temp_dir("poison-reject");
+    let h = poisoned_local(&dir);
+
+    let mut bits = [0u8; 1];
+    let rejected: [(&str, i32); 15] = [
+        ("row_count", h.row_count().err().expect("行数被拒").code),
+        ("page", h.page(0, 1).err().expect("取页被拒").code),
+        ("open_query", h.query_snapshot().err().expect("查询被拒").code),
+        (
+            "descriptor",
+            h.descriptor_json().err().expect("描述被拒").code,
+        ),
+        ("progress", h.progress_json().err().expect("进度被拒").code),
+        ("mark", h.mark(0).err().expect("标记被拒").code),
+        ("unmark", h.unmark(0).err().expect("取消标记被拒").code),
+        (
+            "clear_marks",
+            h.clear_marks().err().expect("清空标记被拒").code,
+        ),
+        ("next_mark", h.next_mark(0).err().expect("下一标记被拒").code),
+        ("prev_mark", h.prev_mark(0).err().expect("上一标记被拒").code),
+        (
+            "mark_count",
+            h.mark_count().err().expect("标记数被拒").code,
+        ),
+        (
+            "mark_bits",
+            h.mark_bits(0, 1, &mut bits).err().expect("标记位图被拒").code,
+        ),
+        ("feed", h.feed(Vec::new()).err().expect("推入被拒").code),
+        ("stop", h.stop().err().expect("停止被拒").code),
+        ("cancel", h.cancel().err().expect("取消失败").code),
+    ];
+    for (op, code) in rejected {
+        assert_eq!(code, HANDLE_INVALID, "{} 应返回作废码", op);
+    }
+    assert_eq!(
+        h.commit().err().expect("重复 commit 被拒").code,
+        HANDLE_INVALID
+    );
+    assert_eq!(h.state(), State::Poisoned, "被拒操作不改状态");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poisoned_handle_allows_poll_and_close() {
+    let dir = temp_dir("poison-poll-close");
+    let h = poisoned_local(&dir);
+    let events = h.poll_events().expect("作废句柄仍可轮询事件");
+    assert_eq!(error_codes(&events), vec![PANIC]);
+    h.close().expect("作废句柄仍可关闭");
+    assert_eq!(h.state(), State::Closed);
+    assert_eq!(
+        h.poll_events().err().expect("关闭后轮询被拒").code,
+        CLOSED
+    );
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_on_poisoned_does_not_hang() {
+    let dir = temp_dir("poison-close-hang");
+    let h = device_plan(&dir);
+    h.set_panic_in_consume(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Poisoned);
+    let started = Instant::now();
+    h.close().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "作废句柄关闭不得阻塞等待者"
+    );
+    assert_eq!(h.state(), State::Closed);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn poison_emits_single_terminal_event() {
+    let dir = temp_dir("poison-single-event");
+    let h = device_plan(&dir);
+    // 不启动线程：直接构造运行态，让两个线程同时竞争作废
+    h.set_state(State::Running);
+    let shared = Arc::clone(&h.shared);
+    let winners: Vec<bool> = std::thread::scope(|s| {
+        let a = s.spawn(|| poison_if_active(&shared));
+        let b = s.spawn(|| poison_if_active(&shared));
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(
+        winners.iter().filter(|&&won| won).count(),
+        1,
+        "作废发布权必须唯一"
+    );
+    assert_eq!(h.state(), State::Poisoned);
+    let events = h.poll_events().unwrap();
+    assert_eq!(error_codes(&events), vec![PANIC], "并发 panic 只发一条终态");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sidecar_write_panic_keeps_handle_loaded() {
+    let dir = temp_dir("panic-save");
+    let (h, _file) = local_plan(&dir, &["11-14 12:00:01.123  1  2 I T: a"]);
+    h.set_panic_in_pending_save(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(h.state(), State::Loaded, "非关键写线程 panic 不作废句柄");
+    assert_eq!(h.row_count().unwrap(), 1);
+    assert!(h.page(0, 1).is_ok(), "读取面不受影响");
+    h.mark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    let events = h.poll_events().unwrap();
+    assert!(
+        !events.iter().any(|e| e.kind() == "error"),
+        "非关键写线程 panic 不得发错误事件"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_writer_panic_keeps_handle_loaded() {
+    let dir = temp_dir("panic-marks-writer");
+    let (h, _file) = local_plan(&dir, &["11-14 12:00:01.123  1  2 I T: a"]);
+    h.set_panic_in_marks_writer(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(h.state(), State::Loaded, "标记写线程 panic 不作废句柄");
+    h.mark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    assert!(h.page(0, 1).is_ok());
+    let events = h.poll_events().unwrap();
+    assert!(
+        !events.iter().any(|e| e.kind() == "error"),
+        "标记写线程 panic 不得发错误事件"
+    );
+    h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
 }

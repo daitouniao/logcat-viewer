@@ -20,6 +20,10 @@ pub const IO_ERROR: i32 = 15;
 pub const PROXY_LAUNCH_FAILED: i32 = 16;
 pub const REGEX_INVALID: i32 = 17;
 pub const SUBSTR_INVALID: i32 = 18;
+/// 后台线程 panic 的终态错误事件码。
+pub const PANIC: i32 = 19;
+/// 作废句柄上被拒操作的返回码。
+pub const HANDLE_INVALID: i32 = 20;
 
 #[derive(Debug, Clone)]
 pub struct CoreError {
@@ -71,6 +75,8 @@ pub fn code_name(code: i32) -> &'static str {
         PROXY_LAUNCH_FAILED => "PROXY_LAUNCH_FAILED",
         REGEX_INVALID => "REGEX_INVALID",
         SUBSTR_INVALID => "SUBSTR_INVALID",
+        PANIC => "PANIC",
+        HANDLE_INVALID => "HANDLE_INVALID",
         _ => "UNKNOWN",
     }
 }
@@ -78,7 +84,8 @@ pub fn code_name(code: i32) -> &'static str {
 /// 每个码的 `params` 键集（D15 表）。`INVALID_ARG` 的 `field` 为必带键。
 pub fn param_keys(code: i32) -> &'static [&'static str] {
     match code {
-        OK | BUSY | STOPPED | FAILED | CLOSED | INVALID_STATE | INTERNAL => &[],
+        OK | BUSY | STOPPED | FAILED | CLOSED | INVALID_STATE | INTERNAL | PANIC
+        | HANDLE_INVALID => &[],
         INVALID_ARG => &["field"],
         PROXY_LAUNCH_TIMEOUT => &["proxyPath", "timeoutMs"],
         PROXY_DISCONNECT => &["reason"],
@@ -133,16 +140,20 @@ mod tests {
             (PROXY_LAUNCH_FAILED, 16),
             (REGEX_INVALID, 17),
             (SUBSTR_INVALID, 18),
+            (PANIC, 19),
+            (HANDLE_INVALID, 20),
         ];
         for (code, expected) in table {
             assert_eq!(code, expected, "码值漂移：{}", code_name(code));
             assert_ne!(code_name(code), "UNKNOWN");
         }
-        // 状态类 0–7、失败类 10–18，段间留空便于追加
+        // 状态类 0–7、失败类 10–20，段间留空便于追加
         assert_eq!(code_name(8), "UNKNOWN");
         assert_eq!(code_name(9), "UNKNOWN");
         assert_eq!(code_name(18), "SUBSTR_INVALID");
-        assert_eq!(code_name(19), "UNKNOWN");
+        assert_eq!(code_name(19), "PANIC");
+        assert_eq!(code_name(20), "HANDLE_INVALID");
+        assert_eq!(code_name(21), "UNKNOWN");
     }
 
     #[test]
@@ -165,6 +176,8 @@ mod tests {
             (PROXY_LAUNCH_FAILED, &["proxyPath", "osError"]),
             (REGEX_INVALID, &["reason"]),
             (SUBSTR_INVALID, &["reason"]),
+            (PANIC, &[]),
+            (HANDLE_INVALID, &[]),
         ];
         for (code, keys) in expected {
             assert_eq!(param_keys(*code), *keys, "params 键集漂移：{}", code_name(*code));

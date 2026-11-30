@@ -1,7 +1,9 @@
 //! 句柄状态机与「状态 × 操作」矩阵（design D23）。
 //! 表外组合一律 `INVALID_STATE`；`CLOSED` 列的各读取入口返回 `CLOSED`。
 
-use crate::error::{CoreError, CoreResult, CLOSED, FAILED, INVALID_STATE, STOPPED};
+use crate::error::{
+    CoreError, CoreResult, CLOSED, FAILED, HANDLE_INVALID, INVALID_STATE, STOPPED,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -13,6 +15,8 @@ pub enum State {
     Stopped,
     Failed,
     Closed,
+    /// 后台关键线程 panic 后的不可恢复句柄：只可轮询事件与关闭。
+    Poisoned,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +79,9 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         (FreeHandle, _) => INVALID_STATE,
         // 其余操作在 Closed 上的返回码
         (_, Closed) => CLOSED,
+        // 作废句柄只放行事件轮询；其余（含描述/进度/停止/取消/推入）一律作废码
+        (PollEvents, _) => return Ok(()),
+        (_, Poisoned) => HANDLE_INVALID,
         (RowCount, Loaded) | (Page, Loaded) | (OpenQuery, Loaded) => return Ok(()),
         (RowCount, _) | (Page, _) | (OpenQuery, _) => INVALID_STATE,
         (Mark, Loaded)
@@ -100,7 +107,6 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         (Stop, Running) | (Stop, Stopping) | (Stop, Stopped) => return Ok(()),
         (Stop, Failed) => FAILED,
         (Stop, _) => INVALID_STATE,
-        (PollEvents, PlanReady) | (PollEvents, _) => return Ok(()),
         (GetProgress, _) => return Ok(()),
         (GetDescriptor, PlanReady) => INVALID_STATE,
         (GetDescriptor, _) => return Ok(()),
@@ -115,7 +121,7 @@ mod tests {
     use super::*;
     use crate::error::code_name;
 
-    const STATES: [State; 8] = [
+    const STATES: [State; 9] = [
         State::PlanReady,
         State::Committing,
         State::Loaded,
@@ -124,6 +130,7 @@ mod tests {
         State::Stopped,
         State::Failed,
         State::Closed,
+        State::Poisoned,
     ];
 
     fn allowed(state: State, op: Op) -> Option<i32> {
@@ -145,6 +152,8 @@ mod tests {
                 assert_eq!(allowed(state, Op::OpenQuery), None, "Loaded 放行");
             } else if state == State::Closed {
                 assert_eq!(allowed(state, Op::OpenQuery), Some(CLOSED));
+            } else if state == State::Poisoned {
+                assert_eq!(allowed(state, Op::OpenQuery), Some(HANDLE_INVALID));
             } else {
                 assert_eq!(allowed(state, Op::OpenQuery), Some(INVALID_STATE));
             }
@@ -183,6 +192,7 @@ mod tests {
                 let expected = match state {
                     State::Loaded => None,
                     State::Closed => Some(CLOSED),
+                    State::Poisoned => Some(HANDLE_INVALID),
                     _ => Some(INVALID_STATE),
                 };
                 assert_eq!(
@@ -199,82 +209,82 @@ mod tests {
     #[test]
     fn state_matrix_matches_d23() {
         // 逐格表（D23 矩阵的完整副本，防止实现随手放宽）
-        let table: [(Op, [Option<i32>; 8]); 19] = [
+        let table: [(Op, [Option<i32>; 9]); 19] = [
             (
                 Op::Commit,
-                [None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Feed,
-                [Some(5), Some(5), Some(5), None, Some(2), Some(2), Some(3), Some(4)],
+                [Some(5), Some(5), Some(5), None, Some(2), Some(2), Some(3), Some(4), Some(20)],
             ),
             (
                 Op::Stop,
-                [Some(5), Some(5), Some(5), None, None, None, Some(3), Some(4)],
+                [Some(5), Some(5), Some(5), None, None, None, Some(3), Some(4), Some(20)],
             ),
             (
                 Op::Close,
-                [None, None, None, None, None, None, None, None],
+                [None, None, None, None, None, None, None, None, None],
             ),
             (
                 Op::PollEvents,
-                [None, None, None, None, None, None, None, Some(4)],
+                [None, None, None, None, None, None, None, Some(4), None],
             ),
             (
                 Op::GetProgress,
-                [None, None, None, None, None, None, None, Some(4)],
+                [None, None, None, None, None, None, None, Some(4), Some(20)],
             ),
             (
                 Op::GetDescriptor,
-                [Some(5), None, None, None, None, None, None, Some(4)],
+                [Some(5), None, None, None, None, None, None, Some(4), Some(20)],
             ),
             (
                 Op::Cancel,
-                [None, None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [None, None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::FreeHandle,
-                [Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), None],
+                [Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), None, Some(5)],
             ),
             (
                 Op::RowCount,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Page,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::OpenQuery,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Mark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Unmark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::ClearMarks,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::NextMark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::PrevMark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::MarkCount,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
             (
                 Op::MarkBits,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4)],
+                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
             ),
         ];
         for (op, row) in table {

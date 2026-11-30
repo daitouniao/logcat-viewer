@@ -703,8 +703,15 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **650/650**（串行，2026-11-29；`--workspace` 口径：core 606 + cabi 44）；
+「串行口径 N 条」。本机实测：Rust UT **659/659**（串行，2026-11-30；`--workspace` 口径：core 615 + cabi 44）；
 C# 侧绑定 UT + 经 FFI 的 IT 合计 **71/71**。
+
+> 2026-11-30 **rust-core-panic-isolation**：Rust UT 650 → **659**（+9，全在 core：source 集成 8——
+> 装载/消化线程 panic 作废与单条 `PANIC` 终态、作废句柄拒绝读面/变更面并放行轮询与关闭、
+> 作废后停止返回作废码且不发 `stopped`、关闭不阻塞、双线程竞争只发一条终态、sidecar 落盘与
+> 标记写线程 panic 不作废句柄；events 1——事件队列在持锁 panic 后仍可推入/排空；cabi 不变 44）。
+> 串行实测 **659/659**。C# 侧用例数不变，仍 **931/931**（码名表断言 +4）；Next.Tests 仍
+> **264/264**；MCP 153 → **154**（+1 契约：19/20 映射 `TOOL_ENGINE_HANDLE_INVALID` 与码名）。
 
 > 2026-11-29 **rust-core-encoding-normalize**：Rust UT 617 → **650**（+33，全在 core：编码判定与
 > 归一 9、索引行归一 3、分页归一与 `moff` 归一坐标 3、过滤子串/正则命中与 Utf8 字节不变 3、
@@ -800,6 +807,11 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 处理的信号（`child.kill('SIGTERM')` 与 `SIGBREAK` 都是强杀），而本仓 dev 与 CI
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
+
+> 2026-11-30 **rust-core-panic-isolation**：MCP 全量实测 **154 条，154 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **153 条 +1**——
+> 契约 1（`EngineCode.Panic`=19 / `HandleInvalid`=20 与 `engineCodeName` 覆盖，映射归
+> `TOOL_ENGINE_HANDLE_INVALID`）。同 commit 基线对照：引擎码表新增 19/20，其余映射路径不变。
 
 > 2026-11-29 **mcp-marked-only**：MCP 全量实测 **125 条，125 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **113 条 +12**——

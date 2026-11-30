@@ -6,12 +6,13 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,8 +21,9 @@ use serde_json::{json, Value};
 use crate::descriptor::{Descriptor, LoadMode, Route};
 use crate::encoding::{self, Encoding};
 use crate::error::{
-    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, FAILED, INTERNAL, INVALID_STATE,
-    IO_ERROR, NOT_FOUND, PROXY_DISCONNECT, STOPPED, UNSUPPORTED_FORMAT,
+    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID,
+    INTERNAL, INVALID_STATE, IO_ERROR, NOT_FOUND, PANIC, PROXY_DISCONNECT, STOPPED,
+    UNSUPPORTED_FORMAT,
 };
 use crate::events::{Event, EventQueue, Progress, Stage};
 use crate::format;
@@ -76,6 +78,14 @@ struct Shared {
     chunk_first: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     chunk_steady: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    panic_in_loader: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    panic_in_consume: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    panic_in_pending_save: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    panic_in_marks_writer: AtomicBool,
 }
 
 impl Shared {
@@ -110,38 +120,51 @@ impl Shared {
             chunk_first: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             chunk_steady: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            panic_in_loader: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            panic_in_consume: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            panic_in_pending_save: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            panic_in_marks_writer: AtomicBool::new(false),
         }
     }
 
     fn consumer_finished(&self) {
-        *self.consumer_done.lock().unwrap() = true;
+        let mut done = tolerant_lock(&self.consumer_done);
+        *done = true;
+        drop(done);
         self.consumer_cv.notify_all();
     }
 
     fn wait_consumer(&self) {
-        let mut done = self.consumer_done.lock().unwrap();
+        let mut done = tolerant_lock(&self.consumer_done);
         while !*done {
-            done = self.consumer_cv.wait(done).unwrap();
+            done = self
+                .consumer_cv
+                .wait(done)
+                .unwrap_or_else(|e| e.into_inner());
         }
     }
 
     /// 首次 stop 的结果广播给排空期间的其他 stop 调用（D23 幂等等待同一结果）。
     fn publish_stop(&self, code: i32) {
-        *self.stop_outcome.lock().unwrap() = code;
-        *self.stop_done.lock().unwrap() = true;
+        *tolerant_lock(&self.stop_outcome) = code;
+        *tolerant_lock(&self.stop_done) = true;
         self.stop_cv.notify_all();
     }
 
     fn wait_stop(&self) -> CoreResult<()> {
-        let mut done = self.stop_done.lock().unwrap();
+        let mut done = tolerant_lock(&self.stop_done);
         while !*done {
-            done = self.stop_cv.wait(done).unwrap();
+            done = self.stop_cv.wait(done).unwrap_or_else(|e| e.into_inner());
         }
         drop(done);
-        match *self.stop_outcome.lock().unwrap() {
-            FAILED => Err(CoreError::new(FAILED)),
-            CLOSED => Err(CoreError::new(CLOSED)),
-            _ => Ok(()),
+        // 只认 OK：作废码等非成功结果原样传给等待者，不得吞成成功（D7）。
+        match *tolerant_lock(&self.stop_outcome) {
+            crate::error::OK => Ok(()),
+            code => Err(CoreError::new(code)),
         }
     }
 
@@ -257,13 +280,13 @@ struct MarksWriter {
 
 impl MarksWriter {
     fn notify(&self) {
-        let _guard = self.signal.lock.lock().unwrap();
+        let _guard = tolerant_lock(&self.signal.lock);
         self.signal.cv.notify_all();
     }
 
     fn request_stop(&self, flush: bool) {
         self.signal.flush.store(flush, Ordering::SeqCst);
-        let _guard = self.signal.lock.lock().unwrap();
+        let _guard = tolerant_lock(&self.signal.lock);
         self.signal.stop.store(true, Ordering::SeqCst);
         self.signal.cv.notify_all();
     }
@@ -271,13 +294,13 @@ impl MarksWriter {
     /// 取消 / 失败 / 释放：只阻止新写，已开始的原子写允许完成，不 join。
     fn stop_detached(&self) {
         self.request_stop(false);
-        self.handle.lock().unwrap().take();
+        tolerant_lock(&self.handle).take();
     }
 
     /// 关闭：脏集合同步写一次后退出；此次失败不告警。
     fn stop_and_flush(&self) {
         self.request_stop(true);
-        let handle = self.handle.lock().unwrap().take();
+        let handle = tolerant_lock(&self.handle).take();
         if let Some(join) = handle {
             let _ = join.join();
         }
@@ -313,6 +336,7 @@ fn state_from(v: u8) -> State {
         4 => State::Stopping,
         5 => State::Stopped,
         6 => State::Failed,
+        8 => State::Poisoned,
         _ => State::Closed,
     }
 }
@@ -331,6 +355,47 @@ fn check_cancel(shared: &Shared) -> CoreResult<()> {
         Err(CoreError::new(CLOSED))
     } else {
         Ok(())
+    }
+}
+
+/// 中毒容忍取锁：作废与收尾路径不得因子线程持锁 panic 而二次 panic（D6）。
+fn tolerant_lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    tolerant_lock(inner)
+}
+
+/// 关键线程 panic 后转入「已作废」（D3 / D4）：仅从关键运行态 CAS，
+/// 胜者发布唯一 panic 终态事件；其余状态只吞掉，不作废、不发事件。
+fn poison_if_active(shared: &Shared) -> bool {
+    let mut current = shared.state.load(Ordering::SeqCst);
+    loop {
+        if !matches!(
+            state_from(current),
+            State::Committing | State::Running | State::Stopping
+        ) {
+            return false;
+        }
+        match shared.state.compare_exchange(
+            current,
+            State::Poisoned as u8,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+    shared.events.push(Event::Error(CoreError::new(PANIC)));
+    true
+}
+
+/// 线程 join 返回 `Err` 时的兜底（D5）：补一次幂等作废判定。
+fn on_join_failure(shared: &Shared, joined: std::thread::Result<()>) {
+    if joined.is_err() {
+        poison_if_active(shared);
     }
 }
 
@@ -556,9 +621,21 @@ impl SourceHandle {
         self.shared.progress.set_stage(Stage::Opening, None);
         self.set_state(State::Committing);
         let shared = self.shared.clone();
+        let recovery_shared = self.shared.clone();
         let handle = self.inner.clone();
+        let recovery_inner = self.inner.clone();
         let marks = Arc::clone(&self.marks);
-        inner.loader = Some(std::thread::spawn(move || run_loader(handle, shared, marks)));
+        inner.loader = Some(std::thread::spawn(move || {
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                run_loader(handle, shared, marks)
+            }));
+            if outcome.is_err() && poison_if_active(&recovery_shared) {
+                // panic 恢复中的资源清理 best-effort：主资源先释放，收尾失败不扩散（D6）。
+                let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                    cleanup_resources(&mut lock_inner(&recovery_inner));
+                }));
+            }
+        }));
     }
 
     fn accept_device(&self, inner: &mut Inner) {
@@ -629,6 +706,7 @@ impl SourceHandle {
             State::Stopping | State::Stopped => CoreError::new(STOPPED),
             State::Failed => CoreError::new(FAILED),
             State::Closed => CoreError::new(CLOSED),
+            State::Poisoned => CoreError::new(HANDLE_INVALID),
             _ => CoreError::new(INVALID_STATE),
         }
     }
@@ -640,6 +718,7 @@ impl SourceHandle {
         match self.state() {
             State::Stopped => return Ok(()),
             State::Failed => return Err(CoreError::new(FAILED)),
+            State::Poisoned => return Err(CoreError::new(HANDLE_INVALID)),
             State::Stopping => {
                 drop(life);
                 return self.shared.wait_stop();
@@ -666,6 +745,8 @@ impl SourceHandle {
             match self.state() {
                 State::Closed => Err(CoreError::new(CLOSED)),
                 State::Failed => Err(CoreError::new(FAILED)),
+                // 排空/停止期间作废：终态归 panic 事件，本调用返回作废码且不发 stopped。
+                State::Poisoned => Err(CoreError::new(HANDLE_INVALID)),
                 State::Stopped => Ok(()),
                 State::Stopping => {
                     self.set_state(State::Stopped);
@@ -693,7 +774,7 @@ impl SourceHandle {
             }
             self.shared.cancelled.store(true, Ordering::SeqCst);
             self.shared.discard.store(true, Ordering::SeqCst);
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_inner(&self.inner);
             inner.sender.take();
             has_consumer = inner.consumer.is_some();
             consumer = inner.consumer.take();
@@ -703,18 +784,18 @@ impl SourceHandle {
             self.shared.wait_consumer();
         }
         if let Some(join) = consumer {
-            let _ = join.join();
+            on_join_failure(&self.shared, join.join());
         }
         if let Some(join) = loader {
-            let _ = join.join();
+            on_join_failure(&self.shared, join.join());
         }
-        let writer = self.inner.lock().unwrap().marks_writer.take();
+        let writer = lock_inner(&self.inner).marks_writer.take();
         if let Some(writer) = writer {
             writer.stop_and_flush();
         }
 
         let _life = self.lifecycle.lock().unwrap();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(&self.inner);
         cleanup_resources(&mut inner);
         drop(inner);
         self.set_state(State::Closed);
@@ -729,13 +810,13 @@ impl SourceHandle {
             let _life = self.lifecycle.lock().unwrap();
             state::check(self.state(), Op::Cancel)?;
             self.shared.cancelled.store(true, Ordering::SeqCst);
-            loader = self.inner.lock().unwrap().loader.take();
+            loader = lock_inner(&self.inner).loader.take();
         }
         if let Some(join) = loader {
-            let _ = join.join();
+            on_join_failure(&self.shared, join.join());
         }
         let _life = self.lifecycle.lock().unwrap();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock_inner(&self.inner);
         cleanup_resources(&mut inner);
         drop(inner);
         self.set_state(State::Closed);
@@ -964,6 +1045,24 @@ impl SourceHandle {
         self.shared.set_fail_writes(on);
     }
 
+    pub fn set_panic_in_loader(&self, on: bool) {
+        self.shared.panic_in_loader.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_panic_in_consume(&self, on: bool) {
+        self.shared.panic_in_consume.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_panic_in_pending_save(&self, on: bool) {
+        self.shared.panic_in_pending_save.store(on, Ordering::SeqCst);
+    }
+
+    pub fn set_panic_in_marks_writer(&self, on: bool) {
+        self.shared
+            .panic_in_marks_writer
+            .store(on, Ordering::SeqCst);
+    }
+
     pub fn events_len(&self) -> usize {
         self.shared.events.len()
     }
@@ -991,7 +1090,7 @@ impl Drop for SourceHandle {
         self.shared.discard.store(true, Ordering::SeqCst);
         let (has_consumer, consumer, loader);
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock_inner(&self.inner);
             inner.sender.take();
             has_consumer = inner.consumer.is_some();
             consumer = inner.consumer.take();
@@ -1001,12 +1100,12 @@ impl Drop for SourceHandle {
             self.shared.wait_consumer();
         }
         if let Some(join) = consumer {
-            let _ = join.join();
+            on_join_failure(&self.shared, join.join());
         }
         if let Some(join) = loader {
-            let _ = join.join();
+            on_join_failure(&self.shared, join.join());
         }
-        cleanup_resources(&mut self.inner.lock().unwrap());
+        cleanup_resources(&mut lock_inner(&self.inner));
     }
 }
 
@@ -1150,6 +1249,10 @@ fn stream_load(
 // ── 装载线程 ──
 
 fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) {
+    #[cfg(test)]
+    if shared.panic_in_loader.load(Ordering::SeqCst) {
+        panic!("injected loader panic");
+    }
     shared.wait_loader_gate();
     enter_stage(&shared, Stage::Opening, None);
     let route = inner.lock().unwrap().route;
@@ -1162,7 +1265,7 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
         Ok(()) => {
             shared.state.store(State::Loaded as u8, Ordering::SeqCst);
             shared.events.push(Event::Done);
-            spawn_pending_save(&inner);
+            spawn_pending_save(&inner, &shared);
         }
         Err(e) if e.code == CLOSED => {
             cleanup_resources(&mut inner.lock().unwrap());
@@ -1433,28 +1536,39 @@ fn store_result(
 }
 
 /// 装载成功后把 sidecar 落盘交后台线程：Done 事件已发，退出不等待，失败静默。
-fn spawn_pending_save(inner: &Arc<Mutex<Inner>>) {
-    let job = inner.lock().unwrap().pending_save.take();
+/// 非关键写线程（Q1 甲）：panic 只结束该线程，不作废句柄、不发 panic 事件。
+fn spawn_pending_save(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) {
+    let job = lock_inner(inner).pending_save.take();
     let Some(job) = job else {
         return;
     };
+    #[cfg(test)]
+    let inject_panic = shared.panic_in_pending_save.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let _ = shared;
     std::thread::spawn(move || {
-        #[cfg(test)]
-        {
-            let ms = FLUSH_DELAY_MS.load(Ordering::SeqCst);
-            if ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if inject_panic {
+                panic!("injected pending save panic");
             }
-        }
-        let PendingSave {
-            store,
-            display,
-            before,
-            after,
-            payload,
-            encoding,
-        } = job;
-        let _ = store.save(&display, Some(&before), &after, &payload, encoding);
+            #[cfg(test)]
+            {
+                let ms = FLUSH_DELAY_MS.load(Ordering::SeqCst);
+                if ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+            }
+            let PendingSave {
+                store,
+                display,
+                before,
+                after,
+                payload,
+                encoding,
+            } = job;
+            let _ = store.save(&display, Some(&before), &after, &payload, encoding);
+        }));
     });
 }
 
@@ -1511,18 +1625,20 @@ fn install_marks_writer(
     let size = identity.size;
     let head_hash = identity.head_hash;
     let handle = std::thread::spawn(move || {
-        marks_writer_loop(
-            loop_marks,
-            loop_payload,
-            path,
-            size,
-            head_hash,
-            loop_shared,
-            signal,
-            warned,
-        )
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            marks_writer_loop(
+                loop_marks,
+                loop_payload,
+                path,
+                size,
+                head_hash,
+                loop_shared,
+                signal,
+                warned,
+            )
+        }));
     });
-    *writer.handle.lock().unwrap() = Some(handle);
+    *tolerant_lock(&writer.handle) = Some(handle);
     g.marks_writer = Some(writer);
 }
 
@@ -1536,6 +1652,10 @@ fn marks_writer_loop(
     signal: Arc<WriterSignal>,
     warned: Arc<AtomicBool>,
 ) {
+    #[cfg(test)]
+    if shared.panic_in_marks_writer.load(Ordering::SeqCst) {
+        panic!("injected marks writer panic");
+    }
     loop {
         {
             let mut guard = signal.lock.lock().unwrap();
@@ -1620,10 +1740,22 @@ fn spawn_consumer(
     path: PathBuf,
     shared: Arc<Shared>,
 ) -> JoinHandle<()> {
-    std::thread::spawn(move || consume(rx, file, path, shared))
+    let recovery = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(|| consume(rx, file, path, shared)));
+        if outcome.is_err() {
+            poison_if_active(&recovery);
+        }
+        // 作废事件先于唤醒（D3）；正常结束路径的重复置位是幂等的。
+        recovery.consumer_finished();
+    })
 }
 
 fn consume(rx: Receiver<Batch>, mut file: File, path: PathBuf, shared: Arc<Shared>) {
+    #[cfg(test)]
+    if shared.panic_in_consume.load(Ordering::SeqCst) {
+        panic!("injected consume panic");
+    }
     let mut indexer = Indexer::new();
     let mut written = 0u64;
     let mut prev_rows = 0u64;

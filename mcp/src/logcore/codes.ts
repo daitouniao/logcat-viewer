@@ -23,6 +23,8 @@ export const EngineCode = {
   ProxyLaunchFailed: 16,
   RegexInvalid: 17,
   SubstrInvalid: 18,
+  Panic: 19,
+  HandleInvalid: 20,
 } as const;
 
 /** 引擎码名（排障与消息构造用）。 */
@@ -86,6 +88,8 @@ export function mapEngineError(info: EngineErrorInfo | null): {
     case EngineCode.InvalidState:
     case EngineCode.Closed:
     case EngineCode.Internal:
+    case EngineCode.Panic:
+    case EngineCode.HandleInvalid:
       return {
         code: ToolErrorCode.EngineHandleInvalid,
         message: `Logcore handle is no longer usable (engine code ${info.code} ${codeName}); reopen the document`,

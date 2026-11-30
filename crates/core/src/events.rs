@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 
@@ -180,22 +180,27 @@ pub struct EventQueue {
 }
 
 impl EventQueue {
+    /// 中毒容忍取锁：panic 事件必须能在持锁线程已 panic 的情况下送达宿主。
+    fn lock(&self) -> MutexGuard<'_, VecDeque<Event>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn push(&self, event: Event) {
-        self.inner.lock().unwrap().push_back(event);
+        self.lock().push_back(event);
     }
 
     /// 一次取走全部待处理事件（不合并、不丢弃）。
     pub fn drain_all(&self) -> Vec<Event> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock();
         guard.drain(..).collect()
     }
 
     pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
+        self.lock().clear();
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.lock().len()
     }
 }
 
@@ -250,6 +255,25 @@ mod tests {
         let all = q.drain_all();
         assert_eq!(all.len(), 2);
         assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn event_queue_accepts_after_mutex_poisoned() {
+        let q = EventQueue::default();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let _g = q.inner.lock().unwrap();
+                panic!("poison the queue");
+            });
+            assert!(h.join().is_err(), "线程应以 panic 结束");
+        });
+        assert!(q.inner.is_poisoned(), "互斥量应已中毒");
+        q.push(Event::Done);
+        let all = q.drain_all();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].kind(), "done");
+        assert_eq!(q.len(), 0);
+        q.clear();
     }
 
     #[test]

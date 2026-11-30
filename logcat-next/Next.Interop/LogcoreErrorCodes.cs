@@ -22,6 +22,8 @@ public static class LogcoreErrorCodes
     public const int ProxyLaunchFailed = 16;
     public const int RegexInvalid = 17;
     public const int SubstrInvalid = 18;
+    public const int Panic = 19;
+    public const int HandleInvalid = 20;
 
     /// <summary>单页行数上限（与 core 的 MAX_PAGE_ROWS 一致）。</summary>
     public const int MaxPageRows = 4096;
@@ -45,6 +47,8 @@ public static class LogcoreErrorCodes
         ProxyLaunchFailed => "PROXY_LAUNCH_FAILED",
         RegexInvalid => "REGEX_INVALID",
         SubstrInvalid => "SUBSTR_INVALID",
+        Panic => "PANIC",
+        HandleInvalid => "HANDLE_INVALID",
         _ => $"UNKNOWN_{code}",
     };
 }

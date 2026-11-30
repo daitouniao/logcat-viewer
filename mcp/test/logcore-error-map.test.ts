@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { ToolErrorCode } from '../src/contract.js';
-import { EngineCode, mapEngineError } from '../src/logcore/codes.js';
+import { EngineCode, engineCodeName, mapEngineError } from '../src/logcore/codes.js';
 
 describe('binding error map', () => {
   it('文件缺失映射 TOOL_FILE_NOT_FOUND，描述回显路径', () => {
@@ -46,6 +46,18 @@ describe('binding error map', () => {
       const mapped = mapEngineError({ code, params: {} });
       assert.equal(mapped.code, ToolErrorCode.EngineHandleInvalid, `engine code ${code}`);
     }
+  });
+
+  it('后台 panic 与作废码归 TOOL_ENGINE_HANDLE_INVALID', () => {
+    for (const code of [EngineCode.Panic, EngineCode.HandleInvalid]) {
+      const mapped = mapEngineError({ code, params: {} });
+      assert.equal(mapped.code, ToolErrorCode.EngineHandleInvalid, `engine code ${code}`);
+      assert.match(mapped.message, new RegExp(`engine code ${code}`));
+    }
+    assert.equal(EngineCode.Panic, 19);
+    assert.equal(EngineCode.HandleInvalid, 20);
+    assert.equal(engineCodeName(19), 'Panic');
+    assert.equal(engineCodeName(20), 'HandleInvalid');
   });
 
   it('参数类与过滤拒绝归 TOOL_FAILED 并保留 reason', () => {

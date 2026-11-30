@@ -94,6 +94,10 @@ public sealed class BindingErrorCodeMappingTests
         Assert.Equal(LogcoreErrorCodes.RegexInvalid, 17);
         Assert.Equal("SUBSTR_INVALID", LogcoreErrorCodes.Name(18));
         Assert.Equal(LogcoreErrorCodes.SubstrInvalid, 18);
+        Assert.Equal("PANIC", LogcoreErrorCodes.Name(19));
+        Assert.Equal(LogcoreErrorCodes.Panic, 19);
+        Assert.Equal("HANDLE_INVALID", LogcoreErrorCodes.Name(20));
+        Assert.Equal(LogcoreErrorCodes.HandleInvalid, 20);
         Assert.Equal(LogcoreErrorCodes.MaxFeedLines, 65536);
     }
 
