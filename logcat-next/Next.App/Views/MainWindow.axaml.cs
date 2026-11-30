@@ -24,7 +24,7 @@ public partial class MainWindow : Window
     const double HeaderHeight = 22;
     const double SeparatorHitWidth = 7;
 
-    readonly MainViewModel _vm = new();
+    readonly MainViewModel _vm = new(scheduleAutoApply: FilterAutoApplyTimer.Schedule);
     readonly RowSelection _selection = new();
     readonly SelectionGesture _gesture;
     readonly ColumnLayout _layout = AppStorage.Settings.Layout;
@@ -68,6 +68,8 @@ public partial class MainWindow : Window
         foreach (var box in new[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox })
         {
             box.AddHandler(KeyDownEvent, OnConditionKeyDown, RoutingStrategies.Tunnel);
+            box.TextInput += (_, _) => _vm.AutoApplySuspended = false;
+            box.LostFocus += (_, _) => _vm.AutoApplySuspended = false;
         }
         BuildLevelFlyout();
         Deactivated += (_, _) =>
@@ -83,6 +85,8 @@ public partial class MainWindow : Window
             Win32Properties.AddWndProcHookCallback(this, OnWndProcHook);
         }
         _vm.ScrollRequested += OnScrollRequested;
+        _vm.AutoApplyDue += OnAutoApplyDue;
+        Closed += (_, _) => _vm.CancelAutoApply();
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         AppStorage.Settings.RecentFilesChanged += OnRecentFilesChanged;
@@ -182,6 +186,7 @@ public partial class MainWindow : Window
         SyncLevelChecks();
         _levelCancel = false;
         _levelSuppress = false;
+        _vm.AutoApplySuspended = true;   // 面板展开期间不自动生效，关闭时统一提交
         _levelFlyout.ShowAt(LevelButton);
         _levelOpen = true;
         UpdateLevelButtonVisual();
@@ -227,6 +232,7 @@ public partial class MainWindow : Window
     void OnLevelFlyoutClosed()
     {
         _levelOpen = false;
+        _vm.AutoApplySuspended = false;
         var cancel = _levelCancel;
         var suppress = _levelSuppress;
         _levelCancel = false;
@@ -727,8 +733,10 @@ public partial class MainWindow : Window
     {
         if (e.Key == Key.ImeProcessed)
         {
+            _vm.AutoApplySuspended = true;   // 输入法组合期间：不自动生效，上屏后再计时
             return;   // 输入法组合期间：回车确认候选、Esc 取消候选，不触发过滤
         }
+        _vm.AutoApplySuspended = false;
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
@@ -774,18 +782,20 @@ public partial class MainWindow : Window
         }
     }
 
-    async Task ApplyFilterFromInputAsync()
+    async Task ApplyFilterFromInputAsync(bool auto = false)
     {
-        if (!_vm.FilterEnabled)
+        if (!_vm.TextFilterEnabled)
         {
             return;
         }
         var action = await _vm.ApplyFilterAsync(CurrentAnchorDocRow());
-        if (action == FilterAction.Cleared)
+        if (!auto && action == FilterAction.Cleared)
         {
-            Scroller.Focus();   // 全部条件为空时清除，焦点交回日志区
+            Scroller.Focus();   // 显式提交导致全部条件为空时清除，焦点交回日志区（自动生效不抢焦点）
         }
     }
+
+    void OnAutoApplyDue() => _ = ApplyFilterFromInputAsync(auto: true);
 
     void ClearFilterAndFocus()
     {

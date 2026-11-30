@@ -739,4 +739,312 @@ public class FilterStateTests
         Assert.Equal(0, vm.LevelMask);
         Assert.Equal(0, vm.AppliedLevelMask);
     }
+
+    // ── 定时自动生效（design D1/D2/D5） ──
+
+    sealed class FakeScheduler
+    {
+        readonly List<Entry> _entries = [];
+
+        public int ScheduleCount { get; private set; }
+
+        public TimeSpan? LastDelay { get; private set; }
+
+        public int PendingCount => _entries.Count(e => !e.Disposed);
+
+        public IDisposable Schedule(TimeSpan delay, Action callback)
+        {
+            ScheduleCount++;
+            LastDelay = delay;
+            var entry = new Entry(callback);
+            _entries.Add(entry);
+            return entry;
+        }
+
+        public void Fire()
+        {
+            var entry = _entries.LastOrDefault(e => !e.Disposed);
+            Assert.NotNull(entry);
+            entry!.Fire();
+        }
+
+        sealed class Entry(Action callback) : IDisposable
+        {
+            public bool Disposed { get; private set; }
+
+            public void Fire()
+            {
+                if (!Disposed)
+                {
+                    Disposed = true;
+                    callback();
+                }
+            }
+
+            public void Dispose() => Disposed = true;
+        }
+    }
+
+    static MainViewModel MakeAutoViewModel(Opener opener, FakeScheduler scheduler, ulong docRows = 1000)
+    {
+        var vm = new MainViewModel(MakeLoc(), opener.Open, scheduler.Schedule);
+        vm.AttachDocumentForTest(new StubView { TotalRows = docRows }, docRows);
+        return vm;
+    }
+
+    /// <summary>防抖间隔固定 300 ms。</summary>
+    [Fact]
+    public void AutoApplyDelayIs300Milliseconds()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+
+        vm.FilterText = "hit";
+
+        Assert.Equal(300, MainViewModel.AutoApplyDelayMilliseconds);
+        Assert.Equal(TimeSpan.FromMilliseconds(300), scheduler.LastDelay);
+    }
+
+    /// <summary>停止输入后计时到点触发一次自动生效请求。</summary>
+    [Fact]
+    public void AutoApplyFiresOnceAfterDelay()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+        var due = 0;
+        vm.AutoApplyDue += () => due++;
+
+        vm.FilterText = "hit";
+
+        Assert.Equal(1, scheduler.PendingCount);
+        scheduler.Fire();
+
+        Assert.Equal(1, due);
+        Assert.Equal(0, scheduler.PendingCount);
+    }
+
+    /// <summary>连续输入重置计时，只保留最后一次。</summary>
+    [Fact]
+    public void AutoApplyRestartsOnFurtherInput()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+        var due = 0;
+        vm.AutoApplyDue += () => due++;
+
+        vm.FilterText = "a";
+        vm.FilterText = "ab";
+
+        Assert.Equal(2, scheduler.ScheduleCount);
+        Assert.Equal(1, scheduler.PendingCount);
+
+        scheduler.Fire();
+
+        Assert.Equal(1, due);
+    }
+
+    /// <summary>回车立即生效并取消待生效计时。</summary>
+    [Fact]
+    public async Task EnterCancelsPendingAutoApply()
+    {
+        var opener = new Opener();
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(opener, scheduler);
+        vm.FilterText = "hit";
+
+        var action = await vm.ApplyFilterAsync(0);
+
+        Assert.Equal(FilterAction.Applied, action);
+        Assert.Equal(0, scheduler.PendingCount);
+        Assert.Equal(1, opener.Opens);
+    }
+
+    /// <summary>显式清除取消待生效计时。</summary>
+    [Fact]
+    public void ExplicitSubmitCancelsPendingAutoApply()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+        vm.FilterText = "hit";
+
+        vm.ClearFilter(null);
+
+        Assert.Equal(0, scheduler.PendingCount);
+    }
+
+    /// <summary>装载重置取消待生效计时。</summary>
+    [Fact]
+    public void ResetCancelsPendingAutoApply()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+        vm.FilterText = "hit";
+
+        vm.ResetForLoad();
+
+        Assert.Equal(0, scheduler.PendingCount);
+    }
+
+    /// <summary>采集等原因禁用过滤时挂起并取消待生效；恢复后重新计时。</summary>
+    [Fact]
+    public void FilterDisableCancelsPendingAutoApply()
+    {
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(new Opener(), scheduler);
+        var due = 0;
+        vm.AutoApplyDue += () => due++;
+        vm.FilterText = "hit";
+
+        vm.AutoApplySuspended = true;
+
+        Assert.Equal(0, scheduler.PendingCount);
+        Assert.Equal(0, due);
+
+        vm.AutoApplySuspended = false;
+        Assert.Equal(1, scheduler.PendingCount);
+        scheduler.Fire();
+        Assert.Equal(1, due);
+    }
+
+    /// <summary>查询进行中文本输入保持可编辑。</summary>
+    [Fact]
+    public async Task TextInputsEditableWhileFiltering()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var opener = new Opener { Gate = gate };
+        var vm = MakeAutoViewModel(opener, new FakeScheduler());
+        vm.FilterText = "hit";
+
+        var pending = vm.ApplyFilterAsync(0);
+
+        Assert.True(vm.Filter.IsFiltering);
+        Assert.True(vm.TextFilterEnabled);
+
+        gate.Set();
+        await pending;
+    }
+
+    /// <summary>查询进行中级别入口与仅看标记仍禁用。</summary>
+    [Fact]
+    public async Task LevelAndMarkedOnlyDisabledWhileFiltering()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var opener = new Opener { Gate = gate };
+        var vm = MakeAutoViewModel(opener, new FakeScheduler());
+        vm.FilterText = "hit";
+
+        var pending = vm.ApplyFilterAsync(0);
+
+        Assert.True(vm.Filter.IsFiltering);
+        Assert.False(vm.FilterEnabled);
+
+        gate.Set();
+        await pending;
+    }
+
+    /// <summary>查询期间输入只置脏，查询结束后自动补生效一次且不并发。</summary>
+    [Fact]
+    public async Task BusyInputCoalescedAndReapplied()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var opener = new Opener { Gate = gate };
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(opener, scheduler);
+        var due = 0;
+        vm.AutoApplyDue += () => due++;
+        vm.FilterText = "start";
+
+        var first = vm.ApplyFilterAsync(0);
+        Assert.True(vm.Filter.IsFiltering);
+
+        vm.FilterText = "timeout";
+        scheduler.Fire();
+
+        Assert.Equal(0, due);
+
+        gate.Set();
+        await first;
+
+        Assert.Equal(1, due);
+        Assert.Equal(1, opener.Opens);
+
+        await vm.ApplyFilterAsync(0);
+        Assert.Equal(2, opener.Opens);
+    }
+
+    /// <summary>查询期间按回车不发起并发查询。</summary>
+    [Fact]
+    public async Task BusyEnterDoesNotStartConcurrentQuery()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var opener = new Opener { Gate = gate };
+        var vm = MakeAutoViewModel(opener, new FakeScheduler());
+        vm.FilterText = "start";
+
+        var first = vm.ApplyFilterAsync(0);
+        for (var i = 0; i < 400 && opener.Opens == 0; i++)
+        {
+            await Task.Delay(5);
+        }
+        var second = await vm.ApplyFilterAsync(0);
+
+        Assert.Equal(FilterAction.Busy, second);
+        Assert.Equal(1, opener.Opens);
+
+        gate.Set();
+        await first;
+    }
+
+    /// <summary>查询失败后按最新输入补生效一次。</summary>
+    [Fact]
+    public async Task FailureReappliesLatestInput()
+    {
+        using var gate = new ManualResetEventSlim(false);
+        var opener = new Opener
+        {
+            Gate = gate,
+            Error = new LogcoreException(9999, new Dictionary<string, JsonElement>(StringComparer.Ordinal)),
+        };
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(opener, scheduler);
+        var due = 0;
+        vm.AutoApplyDue += () => due++;
+        vm.FilterText = "start";
+
+        var first = vm.ApplyFilterAsync(0);
+        Assert.True(vm.Filter.IsFiltering);
+
+        vm.FilterText = "timeout";
+        scheduler.Fire();
+        gate.Set();
+
+        var action = await first;
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Equal(1, due);
+        Assert.Equal(1, opener.Opens);
+
+        opener.Error = null;
+        await vm.ApplyFilterAsync(0);
+        Assert.Equal(2, opener.Opens);
+    }
+
+    /// <summary>归一化后条件相同不重建视图。</summary>
+    [Fact]
+    public async Task SameConditionsDoNotRebuildOnAutoApply()
+    {
+        var opener = new Opener();
+        var scheduler = new FakeScheduler();
+        var vm = MakeAutoViewModel(opener, scheduler);
+        vm.FilterText = "hit";
+        await vm.ApplyFilterAsync(0);
+        var view = vm.Provider;
+
+        vm.FilterText = " hit ";
+        scheduler.Fire();
+        await vm.ApplyFilterAsync(0);
+
+        Assert.Equal(1, opener.Opens);
+        Assert.Same(view, vm.Provider);
+    }
 }

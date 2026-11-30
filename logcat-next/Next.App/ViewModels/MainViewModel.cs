@@ -31,18 +31,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
     LoadProgressView? _progress;
     string? _progressPath;
 
+    /// <summary>文本条件自动生效的尾沿防抖（design D1）。</summary>
+    internal const int AutoApplyDelayMilliseconds = 300;
+
+    readonly Func<TimeSpan, Action, IDisposable>? _scheduleAutoApply;
+    IDisposable? _pendingAutoApply;
+    bool _autoApplyDirty;
+    bool _autoApplySuspended;
+    bool _autoApplyWhileSuspended;
+
     /// <summary>
     /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
-    /// 缺省在已装载源上开启真实查询。
+    /// 缺省在已装载源上开启真实查询。防抖调度器同样可注入，缺省不排程（无窗口环境）。
     /// </summary>
-    public MainViewModel(LocalizationService? localization = null, Func<string, IQueryPageSource>? openQuery = null)
+    public MainViewModel(
+        LocalizationService? localization = null,
+        Func<string, IQueryPageSource>? openQuery = null,
+        Func<TimeSpan, Action, IDisposable>? scheduleAutoApply = null)
     {
         _loc = localization ?? LocalizationService.Instance;
         _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
         _filter.Changed += OnFilterChanged;
+        _scheduleAutoApply = scheduleAutoApply;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>自动生效时点到达（窗口据此用当前过滤锚点执行生效，design D5）。</summary>
+    public event Action? AutoApplyDue;
 
     /// <summary>当前视图供给（全量视图或命中视图）。</summary>
     public IViewRowSource? Provider
@@ -55,7 +71,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ulong TotalRows
     {
         get => _totalRows;
-        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(MarksEnabled)); }
+        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(TextFilterEnabled)); Raise(nameof(MarksEnabled)); }
     }
 
     /// <summary>当前视图总行数（滚动范围与命中测试依据）。</summary>
@@ -167,8 +183,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>复选框说明文字：方括号包裹当前源标记总数（如 `[3]`）。</summary>
     public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
 
-    /// <summary>过滤输入框 / 清除按钮可用性：无文档或查询进行中不可用。</summary>
+    /// <summary>级别入口与「仅看标记」的可用性：无文档、查询进行中或采集禁用时不可用。</summary>
     public bool FilterEnabled => HasRows && !_filter.IsFiltering;
+
+    /// <summary>五个文本条件的可用性：查询进行中仍可编辑；无文档（及后续采集禁用）时不可用。</summary>
+    public bool TextFilterEnabled => HasRows;
 
     public bool IsFiltering => _filter.IsFiltering;
 
@@ -187,6 +206,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _filter.Input = value;
             _filter.ClearErrorOnInputChange();
             Raise();
+            ScheduleAutoApply();
         }
     }
 
@@ -203,6 +223,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _filter.PidInput = value;
             _filter.ClearErrorOnInputChange();
             Raise();
+            ScheduleAutoApply();
         }
     }
 
@@ -219,6 +240,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _filter.TidInput = value;
             _filter.ClearErrorOnInputChange();
             Raise();
+            ScheduleAutoApply();
         }
     }
 
@@ -235,6 +257,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _filter.TagInput = value;
             _filter.ClearErrorOnInputChange();
             Raise();
+            ScheduleAutoApply();
         }
     }
 
@@ -251,6 +274,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _filter.MinuteInput = value;
             _filter.ClearErrorOnInputChange();
             Raise();
+            ScheduleAutoApply();
         }
     }
 
@@ -377,6 +401,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>回车生效：返回套用 / 清除 / 无需变化 / 进行中，窗口据此决定焦点归属。</summary>
     public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow)
     {
+        _pendingAutoApply?.Dispose();
+        _pendingAutoApply = null;
         var action = await _filter.ApplyAsync(anchorDocRow, TotalRows);
         if (action == FilterAction.Applied)
         {
@@ -386,12 +412,84 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             RestoreLoadedStatus();
         }
+        if (action != FilterAction.Busy)
+        {
+            _autoApplyDirty = false;
+        }
         return action;
+    }
+
+    /// <summary>挂起自动生效（输入法组合 / 级别面板展开）；恢复时若期间有变更则重新计时。</summary>
+    public bool AutoApplySuspended
+    {
+        get => _autoApplySuspended;
+        set
+        {
+            if (_autoApplySuspended == value)
+            {
+                return;
+            }
+            _autoApplySuspended = value;
+            if (value)
+            {
+                _autoApplyWhileSuspended |= _pendingAutoApply is not null;
+                _pendingAutoApply?.Dispose();
+                _pendingAutoApply = null;
+            }
+            else if (_autoApplyWhileSuspended)
+            {
+                _autoApplyWhileSuspended = false;
+                ScheduleAutoApply();
+            }
+        }
+    }
+
+    /// <summary>取消尚未到点的自动生效（显式提交 / 装载 / 面板展开 / 窗口关闭）。</summary>
+    public void CancelAutoApply()
+    {
+        _pendingAutoApply?.Dispose();
+        _pendingAutoApply = null;
+        _autoApplyDirty = false;
+        _autoApplyWhileSuspended = false;
+    }
+
+    void ScheduleAutoApply()
+    {
+        if (_scheduleAutoApply is null || !HasRows)
+        {
+            return;
+        }
+        if (_autoApplySuspended)
+        {
+            _autoApplyWhileSuspended = true;
+            return;
+        }
+        _pendingAutoApply?.Dispose();
+        _pendingAutoApply = _scheduleAutoApply(
+            TimeSpan.FromMilliseconds(AutoApplyDelayMilliseconds), OnAutoApplyDue);
+    }
+
+    void OnAutoApplyDue()
+    {
+        _pendingAutoApply = null;
+        if (_autoApplySuspended)
+        {
+            _autoApplyWhileSuspended = true;
+            return;
+        }
+        if (_filter.IsFiltering)
+        {
+            _autoApplyDirty = true;
+            return;
+        }
+        _autoApplyDirty = false;
+        AutoApplyDue?.Invoke();
     }
 
     /// <summary>Esc / 清除控件：恢复全量视图，返回结果供窗口交回焦点。</summary>
     public FilterAction ClearFilter(long? visibleFirstDocRow)
     {
+        CancelAutoApply();
         var action = _filter.Clear(visibleFirstDocRow);
         if (action == FilterAction.Cleared)
         {
@@ -407,6 +505,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             return FilterAction.Busy;
         }
+        CancelAutoApply();
         MarkedOnly = value;
         return await ApplyFilterAsync(anchorDocRow);
     }
@@ -492,6 +591,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// </summary>
     internal void ResetForLoad()
     {
+        CancelAutoApply();
         _fullView = null;
         _filter.Reset();
         Provider = null;
@@ -618,6 +718,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(LevelSummary));
         Raise(nameof(FilterErrorField));
         Raise(nameof(FilterEnabled));
+        Raise(nameof(TextFilterEnabled));
         Raise(nameof(MarkedOnly));
         Raise(nameof(MarkedOnlyText));
         Raise(nameof(IsFiltering));
@@ -628,6 +729,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (_filter.ConsumeScrollRow() is { } row)
         {
             ScrollRequested?.Invoke(row);
+        }
+        if (!_filter.IsFiltering && _autoApplyDirty && HasRows)
+        {
+            _autoApplyDirty = false;
+            AutoApplyDue?.Invoke();
         }
     }
 
