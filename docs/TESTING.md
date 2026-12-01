@@ -876,8 +876,14 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia
 构建任务会把 EmbeddedResource 吸进 `!AvaloniaResources`，清单不可见（实测）。
 
-本机实测（2026-12-01）：**Next.Tests 297/297**（`next-log-crash-badges` 新增 20 条：崩溃位/类别/异常与包名解码、类别角标映射、渲染决策与标记共存、详情崩溃信息区与语言退订、角标槽位与列宽不迁移、五类崩溃令牌、命中页崩溃字段；此前的用例组见下方历史条目）；主仓 `logcat.slnx` 全量 **931/931** 未受影响
+本机实测（2026-12-01）：**Next.Tests 316/316**（`next-startup-maintain` 新增 19 条：维护请求组装 2、结果解析 3、维护/收尾真实原生库集成 3、宿主生命周期服务 8、启动/退出接线源码守卫 1、打开流程等待维护 2；此前的用例组见下方历史条目）；主仓 `logcat.slnx` 全量 **931/931** 未受影响
 （新工程与旧 viewer 完全并存，互不引用）。
+
+> 2026-12-01 **next-startup-maintain**：Next.Tests 297 → **316**（+19：`MaintenanceRequestTests` 2 条请求
+> 形状与可选上限缺省、`MaintainResultTests` 3 条状态与七项统计解析、`MaintenanceIntegrationTests` 3 条
+> 相对目录拒绝/无主产物清理与幂等/收尾幂等、`AppLifecycleTests` 8 条至多一次/失败降级/收尾幂等与未装载
+> 跳过、`ProgramLifecycleWiringTests` 1 条启动调度与 finally 收尾源码守卫、`MainViewModelLifecycleTests`
+> 2 条装载前等待与已完成不额外等待）。全量实测 Next **316/316**，无跳过。覆盖率未重采。
 
 > 2026-11-29 **logcore-export**：Next.Tests 229 → **235**（+6：`LogcoreExportTests`——过滤结果逐行写盘、
 > 事件以 done 收尾、取消不留目标与临时文件、拒绝已存在目标、声明覆盖、源关闭后导出）。

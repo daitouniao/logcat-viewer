@@ -1,5 +1,7 @@
 using Avalonia;
+using Next.App.Services;
 using Next.App.Storage;
+using Next.Interop;
 
 namespace Next.App;
 
@@ -15,7 +17,18 @@ internal static class Program
         StartupLog.Write("INFO",
             $"start root={roots.Root ?? "<session-only>"} sessionOnly={roots.SessionOnly} cache={roots.CacheDir}");
 
-        BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        // 启动维护后台调度、消息循环返回后收尾（design D4/D5）；失败均降级为日志
+        var lifecycle = new AppLifecycle();
+        AppLifecycle.Current = lifecycle;
+        lifecycle.Start(LogcoreMaintenance.BuildRequest(roots.CacheDir, roots.TempDir));
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        }
+        finally
+        {
+            lifecycle.Shutdown();
+        }
     }
 
     public static AppBuilder BuildAvaloniaApp() =>
