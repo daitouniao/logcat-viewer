@@ -62,12 +62,27 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.markCount(a['slot'] as SlotId);
     case 'markBits':
       return binding.markBits(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
+    case 'mark':
+      binding.mark(a['slot'] as SlotId, a['row'] as number);
+      return null;
+    case 'unmark':
+      binding.unmark(a['slot'] as SlotId, a['row'] as number);
+      return null;
+    case 'clearMarks':
+      binding.clearMarks(a['slot'] as SlotId);
+      return null;
+    case 'nextMark':
+      return binding.nextMark(a['slot'] as SlotId, a['anchor'] as number);
+    case 'prevMark':
+      return binding.prevMark(a['slot'] as SlotId, a['anchor'] as number);
     case 'page':
       return binding.page(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
     case 'openQuery':
       return binding.openQuery(a['slot'] as SlotId, a['filterJson'] as string);
     case 'queryRowCount':
       return binding.queryRowCount(a['querySlot'] as SlotId);
+    case 'queryResolve':
+      return binding.queryResolve(a['querySlot'] as SlotId, a['docRow'] as number);
     case 'queryPage':
       return binding.queryPage(a['querySlot'] as SlotId, a['start'] as number, a['count'] as number);
     case 'queryPageBackward':

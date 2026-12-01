@@ -1,7 +1,7 @@
 # logcat-mcp
 
 logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `TOOL_` 错误码族）、
-自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export`）。
+自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export` / `marks`）。
 
 ## 本地开发
 

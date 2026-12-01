@@ -20,6 +20,7 @@ import { createSearchTool } from './tools/search.js';
 import { createRowsTool } from './tools/rows.js';
 import { createContextTool } from './tools/context.js';
 import { createExportTool } from './tools/export.js';
+import { createMarksTool } from './tools/marks.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
 export const SERVER_NAME = 'logcat-mcp';
@@ -247,6 +248,7 @@ export function createAppServer(options: ServerOptions): AppServer {
         createRowsTool(manager),
         createContextTool(manager),
         createExportTool(manager),
+        createMarksTool(manager),
       );
     }
     return tools;

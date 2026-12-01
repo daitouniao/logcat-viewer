@@ -1,0 +1,495 @@
+/**
+ * marks 工具与 search resolve 模式的契约测试与端到端。
+ *
+ * 契约部分（`marks tool contract` / `search resolve contract` / `marks
+ * degradation`）不依赖引擎：入参校验与拒绝路径先于任何引擎触碰，错误码即
+ * 契约。端到端部分（`marks write e2e` / `marks navigation e2e` /
+ * `search resolve e2e` / `marks persistence e2e`）需要真实 logcore.dll，
+ * 找不到时跳过并计数（与 log-access.test.ts 同一 dllGate 口径）。
+ *
+ * 导航与定位语义以引擎为准：marks.next/prev 严格排他（大于/小于锚点的
+ * 最近标记行，负锚点取首个 / 非正锚点无结果）；query.resolve 为最近结果行
+ * （距离平局取行号较小者，越界 clamp 首/末，空集 -1）。缺省锚点按方向归一
+ * （design D7：next 传引擎 -1，prev 传引擎总行数）。
+ */
+import assert from 'node:assert/strict';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, closeSync, openSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, describe, it } from 'node:test';
+
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
+
+import { request, startServer, type ServerProcess } from './helpers/server-process.js';
+import { sidecarPathFor, writeMarksSidecar } from './helpers/marks-sidecar.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+
+function resolveDllForTests(): string | null {
+  const fromEnv = process.env.LOGCAT_LOGCORE_DLL;
+  if (fromEnv !== undefined && fromEnv !== '') {
+    return existsSync(fromEnv) ? fromEnv : null;
+  }
+  let dir = path.resolve(here, '..', '..');
+  for (let depth = 0; depth < 8; depth += 1) {
+    for (const profile of ['release', 'debug']) {
+      const candidate = path.join(dir, 'logcore', 'target', profile, 'logcore.dll');
+      if (existsSync(candidate)) return candidate;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+  return null;
+}
+
+const DLL_PATH = resolveDllForTests();
+const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e requires the library' } : {};
+
+// ── 夹具 ──
+
+const FIXTURE_ROW_COUNT = 40;
+/** 命中 "ANR" 的行号（1 基）。 */
+const ANR_LINES = [5, 12, 19, 26, 33, 37];
+
+function logLine(n: number): string {
+  const seq = n;
+  const stamp = `10-08 00:00:${String(Math.floor(seq / 10)).padStart(2, '0')}.${String((seq % 10) * 111).padStart(3, '0')}`;
+  const pid = 1000 + (seq % 7);
+  const tid = 2000 + (seq % 5);
+  const level = ['D', 'I', 'W', 'E', 'A'][seq % 5];
+  const tag = ['ActivityManager', 'SurfaceFlinger', 'DownloadManager', 'BatteryService', 'VerboseTag'][seq % 5];
+  const message = ANR_LINES.includes(n)
+    ? `ANR in com.example.app${n} (event dispatch timed out)`
+    : `routine event ${n} processed`;
+  return `${stamp} ${pid} ${tid} ${level} ${tag}: ${message}`;
+}
+
+function makeFixture(dir: string, name: string, count = FIXTURE_ROW_COUNT): { path: string; lineBytes: number[] } {
+  const filePath = path.join(dir, name);
+  const lines: string[] = [];
+  for (let n = 1; n <= count; n += 1) lines.push(logLine(n));
+  writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+  return { path: filePath, lineBytes: lines.map((line) => Buffer.byteLength(line, 'utf8')) };
+}
+
+let fixtureDir: string;
+let writePath: string;
+let navPath: string;
+let navLineBytes: number[];
+let rebuildPath: string;
+let writeCacheRoot: string;
+let navCacheRoot: string;
+let emptyRoot: string;
+
+before(() => {
+  fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-test-'));
+  writePath = makeFixture(fixtureDir, 'write-fixture.log').path;
+  const nav = makeFixture(fixtureDir, 'nav-fixture.log');
+  navPath = nav.path;
+  navLineBytes = nav.lineBytes;
+  rebuildPath = makeFixture(fixtureDir, 'rebuild-fixture.log', 2000).path;
+  // 重建夹具必须大于 64KB：侧车头指纹采样文件首 64KB，小文件尾追加会改变
+  // 指纹导致恢复按身份失配拒绝（引擎 load_into 语义）；大文件尾追加不影响。
+  writeCacheRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-write-'));
+  navCacheRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-nav-'));
+  emptyRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-empty-'));
+  // 导航夹具：预置恢复标记 [3,8,21,37]（与 log-access.test.ts 的 marks e2e 同源口径）。
+  writeMarksSidecar(navPath, path.join(navCacheRoot, 'logcat-mcp', 'cache'), navLineBytes, [3, 8, 21, 37]);
+});
+
+after(() => {
+  rmSync(fixtureDir, { recursive: true, force: true });
+  rmSync(writeCacheRoot, { recursive: true, force: true });
+  rmSync(navCacheRoot, { recursive: true, force: true });
+  rmSync(emptyRoot, { recursive: true, force: true });
+});
+
+// ── 会话辅助 ──
+
+async function initialize(server: ServerProcess, id: number): Promise<void> {
+  server.send(
+    request(id, 'initialize', {
+      protocolVersion: LATEST_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: 'marks-test-client', version: '0.0.0' },
+    }),
+  );
+  await server.waitForResponse(id);
+  server.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+}
+
+interface ToolResult {
+  isError?: boolean;
+  structuredContent: Record<string, unknown>;
+}
+
+async function callTool(
+  server: ServerProcess,
+  id: number,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<ToolResult> {
+  server.send(request(id, 'tools/call', { name, arguments: args }));
+  const response = await server.waitForResponse(id);
+  return (response.result ?? {}) as ToolResult;
+}
+
+function assertFailure(result: ToolResult, code: string): void {
+  assert.equal(result.isError, true, '失败必须以错误信封返回');
+  const error = (result.structuredContent as { error?: { code?: string; message?: string } }).error;
+  assert.equal(error?.code, code);
+  assert.ok((error?.message ?? '').length > 0);
+}
+
+function assertSuccess(result: ToolResult): Record<string, unknown> {
+  assert.notEqual(result.isError, true, `期望成功，实际：${JSON.stringify(result.structuredContent)}`);
+  return result.structuredContent;
+}
+
+// ── 契约（无 dll） ──
+
+describe('marks tool contract', () => {
+  it('action 缺失或非法返回 TOOL_FAILED（zod 输入校验）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const noAction = await callTool(server, 2, 'marks', {});
+      assertFailure(noAction, 'TOOL_FAILED');
+      const badAction = await callTool(server, 3, 'marks', { action: 'toggle' });
+      assertFailure(badAction, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('mark / unmark 缺 row、row 为 0、负数或非整数返回 TOOL_FAILED（先于引擎触碰）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const missing = await callTool(server, 2, 'marks', { action: 'mark' });
+      assertFailure(missing, 'TOOL_FAILED');
+      const zero = await callTool(server, 3, 'marks', { action: 'mark', row: 0 });
+      assertFailure(zero, 'TOOL_FAILED');
+      const negative = await callTool(server, 4, 'marks', { action: 'unmark', row: -3 });
+      assertFailure(negative, 'TOOL_FAILED');
+      const fractional = await callTool(server, 5, 'marks', { action: 'mark', row: 2.5 });
+      assertFailure(fractional, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('导航锚点非整数返回 TOOL_FAILED', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const bad = await callTool(server, 2, 'marks', { action: 'next', anchor: 1.5 });
+      assertFailure(bad, 'TOOL_FAILED');
+      const str = await callTool(server, 3, 'marks', { action: 'prev', anchor: 'x' });
+      assertFailure(str, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND（不触碰引擎）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'marks', { action: 'mark', row: 1, doc: 'doc-404' });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+      const nav = await callTool(server, 3, 'marks', { action: 'next', doc: 'doc-404' });
+      assertFailure(nav, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引擎不可用且无驻留文档时，标记操作以无驻留文档口径拒绝（校验先于引擎触碰），会话存活', async () => {
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: path.join(fixtureDir, 'no-such-dll.dll'),
+    });
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'marks', { action: 'mark', row: 1 });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+      const nav = await callTool(server, 3, 'marks', { action: 'next' });
+      assertFailure(nav, 'TOOL_DOC_NOT_FOUND');
+      // 会话存活：列举工具照常。
+      const listed = assertSuccess(await callTool(server, 4, 'list', {}));
+      assert.ok(Array.isArray(listed.docs));
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('工具列举含 marks，描述声明当前标记集与不改日志文件', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      server.send(request(2, 'tools/list', {}));
+      const response = await server.waitForResponse(2);
+      const tools = ((response.result ?? {}) as { tools?: Array<{ name: string; description: string }> }).tools ?? [];
+      const marks = tools.find((tool) => tool.name === 'marks');
+      assert.ok(marks, 'marks 工具必须已注册');
+      assert.match(marks.description, /CURRENT mark set/i);
+      assert.match(marks.description, /never modified/);
+      const search = tools.find((tool) => tool.name === 'search');
+      assert.ok(search, 'search 工具必须已注册');
+      assert.match(search.description, /"resolve"/);
+      assert.match(search.description, /marks/);
+      assert.doesNotMatch(search.description, /never writes marks/);
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+describe('search resolve contract', () => {
+  it('空条件的定位请求返回 TOOL_FAILED（先于引擎触碰）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', { mode: 'resolve', query: {} });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('锚点非整数返回 TOOL_FAILED（zod 输入校验）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'resolve',
+        query: { markedOnly: true },
+        anchor: 2.5,
+      });
+      assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('引用不存在的文档标识返回 TOOL_DOC_NOT_FOUND', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'search', {
+        mode: 'resolve',
+        query: { markedOnly: true },
+        doc: 'doc-404',
+      });
+      assertFailure(result, 'TOOL_DOC_NOT_FOUND');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+// ── 端到端（需真实引擎） ──
+
+describe('marks write e2e', () => {
+  it('标记/取消/清空全链路：幂等、可见性、越界拒绝与文件不变', dllGate, async () => {
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOCALAPPDATA: writeCacheRoot,
+    });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: writePath }));
+      const openedDoc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(openedDoc?.markedCount, 0, '无侧车时打开标记数为 0');
+
+      const beforeStat = statSync(writePath);
+      const marked = assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 10 }));
+      assert.equal(marked.markedCount, 1, '标记后当前标记总数为 1');
+      assert.equal(marked.row, null, '写入动作不携带导航行号');
+      const again = assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 10 }));
+      assert.equal(again.markedCount, 1, '重复标记幂等，标记总数不变');
+
+      const afterStat = statSync(writePath);
+      assert.equal(afterStat.size, beforeStat.size, '标记写入不改动日志文件大小');
+      assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, '标记写入不改动日志文件修改时间');
+
+      assertFailure(await callTool(server, 5, 'marks', { action: 'mark', row: 0 }), 'TOOL_FAILED');
+      assertFailure(await callTool(server, 6, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT + 1 }), 'TOOL_FAILED');
+
+      // 会话内标记对查询即时可见。
+      const rows = assertSuccess(await callTool(server, 7, 'rows', { filter: { markedOnly: true } }));
+      assert.deepEqual((rows.rows as Array<{ line: number }>).map((r) => r.line), [10]);
+      const counted = assertSuccess(
+        await callTool(server, 8, 'search', { mode: 'count', query: { markedOnly: true } }),
+      );
+      assert.equal(counted.count, 1);
+
+      const unmarked = assertSuccess(await callTool(server, 9, 'marks', { action: 'unmark', row: 10 }));
+      assert.equal(unmarked.markedCount, 0, '取消标记后总数归零');
+      const unmarkAgain = assertSuccess(await callTool(server, 10, 'marks', { action: 'unmark', row: 10 }));
+      assert.equal(unmarkAgain.markedCount, 0, '取消未标记行幂等');
+
+      const cleared = assertSuccess(await callTool(server, 11, 'marks', { action: 'clear' }));
+      assert.equal(cleared.markedCount, 0, '空集清空返回成功');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+describe('marks navigation e2e', () => {
+  const RESTORED = [3, 8, 21, 37];
+
+  it('导航语义：缺省锚点、严格排他、负锚点与越界锚点', dllGate, async () => {
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOCALAPPDATA: navCacheRoot,
+    });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: navPath });
+
+      const first = assertSuccess(await callTool(server, 3, 'marks', { action: 'next' }));
+      assert.equal(first.row, 3, '缺省锚点向前导航取首个标记行');
+      const last = assertSuccess(await callTool(server, 4, 'marks', { action: 'prev' }));
+      assert.equal(last.row, 37, '缺省锚点向后导航取末个标记行');
+
+      const step = assertSuccess(await callTool(server, 5, 'marks', { action: 'next', anchor: 3 }));
+      assert.equal(step.row, 8, '严格排他：锚点行本身不返回');
+      const back = assertSuccess(await callTool(server, 6, 'marks', { action: 'prev', anchor: 8 }));
+      assert.equal(back.row, 3, '向后导航取小于锚点的最大标记行');
+
+      const missNext = assertSuccess(await callTool(server, 7, 'marks', { action: 'next', anchor: 37 }));
+      assert.equal(missNext.row, null, '末标记行之后向前导航返回无结果');
+      const missPrev = assertSuccess(await callTool(server, 8, 'marks', { action: 'prev', anchor: 3 }));
+      assert.equal(missPrev.row, null, '首标记行之前向后导航返回无结果');
+
+      const negAnchor = assertSuccess(await callTool(server, 9, 'marks', { action: 'next', anchor: -5 }));
+      assert.equal(negAnchor.row, 3, '负数整数锚点不被拒绝，按语义取首个');
+      const beyond = assertSuccess(await callTool(server, 10, 'marks', { action: 'next', anchor: 100 }));
+      assert.equal(beyond.row, null, '越界锚点按语义返回无结果');
+      const beyondPrev = assertSuccess(await callTool(server, 11, 'marks', { action: 'prev', anchor: 100 }));
+      assert.equal(beyondPrev.row, 37, '越界锚点向后导航取末个标记行');
+
+      assertFailure(await callTool(server, 12, 'marks', { action: 'next', anchor: 1.5 }), 'TOOL_FAILED');
+
+      // 导航基于当前标记集：会话内新标记立即参与导航。
+      const marked = assertSuccess(await callTool(server, 13, 'marks', { action: 'mark', row: 10 }));
+      assert.equal(marked.markedCount, RESTORED.length + 1, '写入结果返回当前标记总数');
+      const across = assertSuccess(await callTool(server, 14, 'marks', { action: 'next', anchor: 8 }));
+      assert.equal(across.row, 10, '导航反映会话内标记变更');
+      const counted = assertSuccess(
+        await callTool(server, 15, 'search', { mode: 'count', query: { markedOnly: true } }),
+      );
+      assert.equal(counted.count, RESTORED.length + 1, 'markedOnly 计数反映会话内变更');
+
+      const cleared = assertSuccess(await callTool(server, 16, 'marks', { action: 'clear' }));
+      assert.equal(cleared.markedCount, 0, '清空含恢复标记在内的全部标记');
+      const emptyNav = assertSuccess(await callTool(server, 17, 'marks', { action: 'next' }));
+      assert.equal(emptyNav.row, null, '空标记集导航返回无结果');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+describe('search resolve e2e', () => {
+  it('定位语义：缺省锚点、最近结果行、平局取小、越界 clamp、空集', dllGate, async () => {
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOCALAPPDATA: emptyRoot,
+    });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: writePath });
+      const query = { msg: { values: ['ANR'], mode: 'substring' } };
+
+      const first = assertSuccess(await callTool(server, 3, 'search', { mode: 'resolve', query }));
+      assert.equal(first.row, ANR_LINES[0], '缺省锚点返回首个结果行');
+      assert.equal(first.count, ANR_LINES.length, 'resolve 结果携带命中总数');
+      assert.ok(!('rows' in first), '定位不返回行文本');
+
+      const nearest = assertSuccess(
+        await callTool(server, 4, 'search', { mode: 'resolve', query, anchor: 9 }),
+      );
+      assert.equal(nearest.row, 12, '锚点居间取距离最近者（9 距 12 为 3，距 5 为 4）');
+
+      const backward = assertSuccess(
+        await callTool(server, 5, 'search', { mode: 'resolve', query, anchor: 6 }),
+      );
+      assert.equal(backward.row, 5, '锚点居间取距离最近者（6 距 5 为 1，距 12 为 6）');
+
+      const tie = assertSuccess(
+        await callTool(server, 6, 'search', { mode: 'resolve', query, anchor: 35 }),
+      );
+      assert.equal(tie.row, 33, '距离平局取行号较小者（35 距 33 与 37 均为 2）');
+
+      const clampLast = assertSuccess(
+        await callTool(server, 7, 'search', { mode: 'resolve', query, anchor: FIXTURE_ROW_COUNT + 10 }),
+      );
+      assert.equal(clampLast.row, ANR_LINES[ANR_LINES.length - 1], '锚点大于末结果行取末个');
+
+      const clampFirst = assertSuccess(
+        await callTool(server, 8, 'search', { mode: 'resolve', query, anchor: -5 }),
+      );
+      assert.equal(clampFirst.row, ANR_LINES[0], '负数整数锚点不被拒绝，取首个结果行');
+
+      const empty = assertSuccess(
+        await callTool(server, 9, 'search', {
+          mode: 'resolve',
+          query: { msg: { values: ['ZZZZNOMATCH'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(empty.row, null, '空结果集返回无定位结果');
+      assert.equal(empty.count, 0, '空结果集命中总数为 0');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+describe('marks persistence e2e', () => {
+  it('标记变更经引擎落盘侧车；重建后标记集以恢复结果为准', dllGate, async () => {
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOCALAPPDATA: writeCacheRoot,
+    });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: rebuildPath });
+      assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 3 }));
+      assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 8 }));
+
+      // 落盘为异步尽力而为：轮询等待侧车出现两条目（design Risks 时序口径）。
+      const sidecar = sidecarPathFor(rebuildPath, path.join(writeCacheRoot, 'logcat-mcp', 'cache'));
+      const deadline = Date.now() + 10000;
+      let entryCount = 0;
+      for (;;) {
+        if (existsSync(sidecar)) {
+          const bytes = readFileSync(sidecar);
+          entryCount = bytes.length >= 32 ? bytes.readUInt32LE(24) : 0;
+          if (entryCount >= 2) break;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`Timed out waiting for marks sidecar persistence (entries: ${entryCount})`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+
+      // 追加一行触发源文件变化 → 下次查询重建 → 标记集以恢复结果为准。
+      const handle = openSync(rebuildPath, 'a');
+      appendFileSync(handle, `10-08 00:01:00.000 1000 2000 D ChunkTag: appended line\n`, 'utf8');
+      closeSync(handle);
+      const counted = assertSuccess(
+        await callTool(server, 6, 'search', { mode: 'count', query: { markedOnly: true } }),
+      );
+      assert.equal(counted.count, 2, '重建后标记集以侧车恢复结果为准');
+      const nav = assertSuccess(await callTool(server, 7, 'marks', { action: 'next' }));
+      assert.equal(nav.row, 3, '重建后导航基于恢复的标记集');
+    } finally {
+      server.kill();
+    }
+  });
+});

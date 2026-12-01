@@ -7,6 +7,8 @@ import type { ToolContext } from '../tool-context.js';
 
 export const searchOutputSchema = z.object({
   count: z.number().int().nonnegative(),
+  /** 定位行号（1 基）；仅 resolve 模式提供，无定位结果时为 null。 */
+  row: z.union([z.null(), z.number().int().positive()]).optional(),
   scannedRows: z.number().int().nonnegative(),
   elapsedMs: z.number().nonnegative(),
 });
@@ -22,35 +24,44 @@ export const logFilterSchema = z.record(z.string(), z.unknown());
 export const searchInputSchema = z.object({
   /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
   doc: z.string().optional(),
-  /** v0 仅支持 count 模式。 */
-  mode: z.literal('count'),
+  /** count：返回命中总数；resolve：返回结果集中距锚点最近的结果行号。 */
+  mode: z.union([z.literal('count'), z.literal('resolve')]),
   /**
    * 匹配条件：完整镜像引擎过滤 JSON（按列分键，如
    * `{"msg":{"values":["ANR"],"mode":"substring","case":false}}`），
    * 本服务端原样透传，不做形状改写。空条件会被拒绝。
    */
   query: logFilterSchema,
+  /**
+   * 定位锚点行号（1 基整数，仅 resolve 模式使用）：返回结果集中距该行最近的
+   * 结果行（距离平局取行号较小者；锚点小于首结果或缺省时取首个，大于末结果
+   * 时取末个）。整数锚点不因取值（含负数与越界）被拒绝；非整数拒绝。
+   */
+  anchor: z.number().int().optional(),
 });
 
 export const searchToolTitle = 'Count matching log rows';
 
 export const searchToolDescription =
-  'Count log rows matching a filter in the open document. The "query" object is passed ' +
+  'Query log rows matching a filter in the open document. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
   '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
   '"op" combines multiple values within the column); "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
   '"exclude":bool}; "levels"/"minutes" — plain numeric arrays, e.g. {"levels":[3]}; ' +
-  '"markedOnly" — boolean; true matches rows marked in the document. Marks come from the ' +
-  'companion mark file restored when the document was opened (written by a desktop shell ' +
-  'session — this server never writes marks); a document without restorable marks yields 0 ' +
-  'hits. Check "markedCount" via "list" first, then page the marked rows with "rows". ' +
-  'The query must contain at least one valid condition: an empty query ' +
-  'or one whose every column is empty is rejected with an error (total row count is ' +
-  'available via "list"). Invalid regexes are rejected by the engine and surfaced as errors. ' +
-  'This tool returns only a count — no row text; use "rows" to read matching lines, ' +
-  'or "export" to write matching rows to a file when the result set is too large to page.';
+  '"markedOnly" — boolean; true matches rows marked in the document (marks restored at ' +
+  'open plus marks written via the "marks" tool in this session). The query must contain ' +
+  'at least one valid condition: an empty query or one whose every column is empty is ' +
+  'rejected with an error (total row count is available via "list"). Invalid regexes are ' +
+  'rejected by the engine and surfaced as errors. Modes: "count" (default shape) returns ' +
+  'the total hit count — no row text; "resolve" returns "row" (1-based line number of ' +
+  'the hit nearest to "anchor" — ties resolve to the smaller line number; below the ' +
+  'first hit or without "anchor" the first hit is returned, beyond the last hit the ' +
+  'last one; empty result sets return "row": null) plus "count", still without row ' +
+  'text. Use "resolve" to locate where a hit set resumes around an anchor, then page ' +
+  'with "rows"; use "export" to write a hit set to a file when it is too large to page; ' +
+  'use "marks" to write or navigate the mark set itself.';
 
 /**
  * 有效条件判定（design D1：与引擎判空谓词逐键一致，`crates/core/src/filter.rs`
@@ -93,7 +104,7 @@ export function createSearchTool(manager: DocumentManager): {
       if (isEmptyCondition(query)) {
         throw new ToolError(
           ToolErrorCode.Failed,
-          'The query contains no match condition; "search" counts filtered hits only (use "list" for the total row count)',
+          'The query contains no match condition; "search" operates on filtered hits only (use "list" for the total row count)',
         );
       }
 
@@ -102,6 +113,18 @@ export function createSearchTool(manager: DocumentManager): {
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
       if (docId !== undefined && (resident === null || resident.docId !== docId)) {
         throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+      }
+
+      const mode = args['mode'] === 'resolve' ? 'resolve' : 'count';
+      if (mode === 'resolve') {
+        const anchor = typeof args['anchor'] === 'number' ? args['anchor'] : undefined;
+        const result = await manager.resolve(query, anchor, openCtx);
+        return {
+          count: result.count,
+          row: result.row,
+          scannedRows: result.scannedRows,
+          elapsedMs: result.elapsedMs,
+        };
       }
 
       const result = await manager.count(query, openCtx);
