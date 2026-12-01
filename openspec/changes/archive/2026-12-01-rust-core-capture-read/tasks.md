@@ -38,7 +38,7 @@
 
 ## 6. 合入
 
-- [ ] 6.1 将 `wt/rust-core-capture-read` 合入 `master`，合入后在主树重跑全量测试确认无新增失败
+- [x] 6.1 将 `wt/rust-core-capture-read` 合入 `master`，合入后在主树重跑全量测试确认无新增失败
 
 ## Workflow follow-up
 
