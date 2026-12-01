@@ -27,7 +27,7 @@
 
 ## 5. 收口
 
-- [ ] 5.1 wt 合入目标分支：`git merge wt/mcp-marks-resolve` 合入 master（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`，与 push 前置验证同一命令集，本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm test` 通过、合入提交在位
+- [x] 5.1 wt 合入目标分支：`git merge wt/mcp-marks-resolve` 合入 master（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`，与 push 前置验证同一命令集，本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm test` 通过、合入提交在位
 
 ## Workflow follow-up
 
