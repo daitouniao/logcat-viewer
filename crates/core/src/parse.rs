@@ -511,6 +511,16 @@ impl Indexer {
         self.store.frozen()
     }
 
+    /// 字典/崩溃表快照；转发 [`crate::segment::Store::live_meta`]。
+    pub fn live_meta(&mut self) -> Arc<crate::segment::LiveMeta> {
+        self.store.live_meta()
+    }
+
+    /// 末尾定稿（前瞻不足的崩溃头）；转发 [`crate::segment::Store::finish_pending`]。
+    pub fn finish_pending(&mut self) {
+        self.store.finish_pending();
+    }
+
     pub fn into_payload(self) -> Payload {
         self.store.into_payload()
     }

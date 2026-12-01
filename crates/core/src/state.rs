@@ -82,7 +82,9 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         // 作废句柄只放行事件轮询；其余（含描述/进度/停止/取消/推入）一律作废码
         (PollEvents, _) => return Ok(()),
         (_, Poisoned) => HANDLE_INVALID,
-        (RowCount, Loaded) | (Page, Loaded) | (OpenQuery, Loaded) => return Ok(()),
+        (RowCount, Loaded | Running | Stopping | Stopped)
+        | (Page, Loaded | Running | Stopping | Stopped)
+        | (OpenQuery, Loaded) => return Ok(()),
         (RowCount, _) | (Page, _) | (OpenQuery, _) => INVALID_STATE,
         (Mark, Loaded)
         | (Unmark, Loaded)
@@ -143,6 +145,24 @@ mod tests {
         assert_eq!(allowed(State::Committing, Op::Commit), Some(INVALID_STATE));
         assert_eq!(allowed(State::Loaded, Op::Commit), Some(INVALID_STATE));
         assert_eq!(allowed(State::Closed, Op::Commit), Some(CLOSED));
+    }
+
+    #[test]
+    fn state_capture_states_allow_row_count_and_page() {
+        for state in [State::Running, State::Stopping, State::Stopped] {
+            assert_eq!(allowed(state, Op::RowCount), None, "{state:?} 上读行数放行");
+            assert_eq!(allowed(state, Op::Page), None, "{state:?} 上取页放行");
+            assert_eq!(
+                allowed(state, Op::OpenQuery),
+                Some(INVALID_STATE),
+                "{state:?} 上查询仍拒"
+            );
+            assert_eq!(
+                allowed(state, Op::Mark),
+                Some(INVALID_STATE),
+                "{state:?} 上标记仍拒"
+            );
+        }
     }
 
     #[test]
@@ -248,11 +268,11 @@ mod tests {
             ),
             (
                 Op::RowCount,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Page,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::OpenQuery,
