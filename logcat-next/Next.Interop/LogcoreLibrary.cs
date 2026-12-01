@@ -38,6 +38,8 @@ public static class LogcoreLibrary
     public delegate void FreePageFn(IntPtr buffer, UIntPtr length);
     public delegate void FreeStringFn(IntPtr text);
     public delegate int TakeErrorFn(out IntPtr json);
+    public delegate int MaintainFn(IntPtr request, out IntPtr json);
+    public delegate int ShutdownFn();
 
     static readonly object Gate = new();
     static Exports? _cache;
@@ -181,6 +183,8 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.HandleFn FreeHandle { get; }
     public LogcoreLibrary.FreeStringFn FreeString { get; }
     public LogcoreLibrary.TakeErrorFn TakeLastError { get; }
+    public LogcoreLibrary.MaintainFn StartupMaintain { get; }
+    public LogcoreLibrary.ShutdownFn Shutdown { get; }
 
     public Exports(string path)
     {
@@ -217,6 +221,8 @@ public sealed class Exports : IDisposable
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");
             TakeLastError = Bind<LogcoreLibrary.TakeErrorFn>("logcore_take_last_error");
+            StartupMaintain = Bind<LogcoreLibrary.MaintainFn>("logcore_startup_maintain");
+            Shutdown = Bind<LogcoreLibrary.ShutdownFn>("logcore_shutdown");
         }
         catch (EntryPointNotFoundException e)
         {

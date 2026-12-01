@@ -40,19 +40,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
     bool _autoApplySuspended;
     bool _autoApplyWhileSuspended;
 
+    readonly Func<Task> _waitForMaintenance;
+
     /// <summary>
     /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
     /// 缺省在已装载源上开启真实查询。防抖调度器同样可注入，缺省不排程（无窗口环境）。
+    /// 生命周期服务可注入（测试用独立实例控制维护完成时点），缺省接生产单例。
     /// </summary>
     public MainViewModel(
         LocalizationService? localization = null,
         Func<string, IQueryPageSource>? openQuery = null,
-        Func<TimeSpan, Action, IDisposable>? scheduleAutoApply = null)
+        Func<TimeSpan, Action, IDisposable>? scheduleAutoApply = null,
+        AppLifecycle? lifecycle = null)
     {
         _loc = localization ?? LocalizationService.Instance;
         _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
         _filter.Changed += OnFilterChanged;
         _scheduleAutoApply = scheduleAutoApply;
+        var service = lifecycle ?? AppLifecycle.Current;
+        _waitForMaintenance = service is null
+            ? static () => Task.CompletedTask
+            : service.WaitForMaintenanceAsync;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -338,6 +346,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>装载流程：plan → commit → 轮询事件至 done；错误落在状态栏（spec 数据来源不可用）。</summary>
     public async Task LoadFileAsync(string path)
     {
+        // 进入源获取前等待启动维护结束（design D4/D8）：已完成时不产生额外等待，未完成时不冻结界面
+        await _waitForMaintenance();
         var cts = new CancellationTokenSource();
         long generation = 0;
         await Dispatcher.UIThread.InvokeAsync(() =>
