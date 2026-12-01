@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::sync::Arc;
 
 use crate::encoding::Encoding;
 use crate::error::{io_error, CoreResult};
 use crate::marks::Marks;
 use crate::result::ResultSet;
+use crate::segment::{LiveMeta, Segment};
 use crate::sidecar::{CrashEntry, Payload};
 
 pub const MAGIC: [u8; 4] = *b"LPAG";
@@ -79,6 +81,97 @@ pub fn read_page_bytes(
         entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
     }
     Ok(encode_page(&entries, ord_start as u32))
+}
+
+/// 采集态：按段快照装配 `[ord_start, ord_start + count)` 页行。
+/// 行号与结果集序号恒等；标记恒未标记；tag / 崩溃摘要取自同一快照。
+pub fn live_page_rows(
+    segments: &[Arc<Segment>],
+    meta: &LiveMeta,
+    ord_start: usize,
+    count: usize,
+) -> Vec<PageRow> {
+    let total: usize = segments.iter().map(|s| s.row_count()).sum();
+    if ord_start >= total || count == 0 {
+        return Vec::new();
+    }
+    let end = ord_start.saturating_add(count).min(total);
+    let crash_by_row: HashMap<i32, &CrashEntry> =
+        meta.crashes.iter().map(|c| (c.row, c)).collect();
+    let mut seg_idx = segment_index(segments, ord_start);
+    let mut out = Vec::with_capacity(end - ord_start);
+    for doc_row in ord_start..end {
+        while seg_idx + 1 < segments.len()
+            && segments[seg_idx].start_row + segments[seg_idx].row_count() <= doc_row
+        {
+            seg_idx += 1;
+        }
+        let seg = &segments[seg_idx];
+        let i = doc_row - seg.start_row;
+        let crash = crash_by_row.get(&(doc_row as i32)).copied();
+        out.push(PageRow {
+            doc_row: doc_row as u32,
+            level: seg.lvls[i],
+            pid: seg.pids[i],
+            tid: seg.tids[i],
+            moff: seg.moff[i].max(0) as u32,
+            tag: live_dict_get(&meta.tags, seg.tag_ids[i]),
+            crash_kind: crash.map(|c| c.kind),
+            exc: crash.and_then(|c| live_dict_get(&meta.exc_types, c.exc_id)),
+            pkg: crash.and_then(|c| live_dict_get(&meta.pkgs, c.pkg_id)),
+            marked: false,
+        });
+    }
+    out
+}
+
+/// 采集态取页并编码（布局 v1）：行原文走定位读，任一行失败整页报错。
+pub fn read_page_bytes_live(
+    segments: &[Arc<Segment>],
+    meta: &LiveMeta,
+    file: &File,
+    display: &str,
+    encoding: Encoding,
+    ord_start: usize,
+    count: usize,
+) -> CoreResult<Vec<u8>> {
+    let mut entries = Vec::new();
+    for row in live_page_rows(segments, meta, ord_start, count) {
+        let (off, len) = live_row_slice(segments, row.doc_row as usize).ok_or_else(|| {
+            io_error(
+                display.to_string(),
+                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            )
+        })?;
+        let mut raw = vec![0u8; len];
+        crate::identity::read_exact_at(file, &mut raw, off)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
+    }
+    Ok(encode_page(&entries, ord_start as u32))
+}
+
+fn segment_index(segments: &[Arc<Segment>], row: usize) -> usize {
+    segments
+        .partition_point(|s| s.start_row <= row)
+        .saturating_sub(1)
+}
+
+fn live_row_slice(segments: &[Arc<Segment>], row: usize) -> Option<(u64, usize)> {
+    let seg = segments.get(segment_index(segments, row))?;
+    let i = row.checked_sub(seg.start_row)?;
+    if i >= seg.row_count() {
+        return None;
+    }
+    Some((seg.offs[i].max(0) as u64, seg.lens[i].max(0) as usize))
+}
+
+fn live_dict_get(dict: &[Arc<str>], id: i32) -> Option<String> {
+    if id < 0 {
+        None
+    } else {
+        dict.get(id as usize).map(|s| s.to_string())
+    }
 }
 
 /// 内核：按文档行号装配行内容；`doc_rows` 必须升序且小于文档行数。

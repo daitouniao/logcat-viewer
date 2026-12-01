@@ -5,7 +5,6 @@
 //! 释放源资源，句柄保留至 `free_handle`（D12 / D13）。
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -38,7 +37,7 @@ use crate::proxy::{self, ProxyLease};
 use crate::request::{self, Kind, Mode, Request};
 use crate::result::ResultSet;
 use crate::route;
-use crate::segment::{LineFeeder, LiveIndex, Segment, Store};
+use crate::segment::{LineFeeder, LiveIndex, LiveMeta, Segment, Store};
 use crate::sidecar::{CacheStore, Header, Payload};
 use crate::state::{self, Op, State};
 
@@ -256,6 +255,8 @@ struct Inner {
     spool_marker: Option<File>,
     capture_path: Option<PathBuf>,
     capture_marker: Option<File>,
+    /// 采集文件写句柄：消费者写入与句柄定位读共用同一文件对象（D5）。
+    capture_file: Option<Arc<File>>,
     sender: Option<Sender<Batch>>,
     consumer: Option<JoinHandle<()>>,
     loader: Option<JoinHandle<()>>,
@@ -660,9 +661,11 @@ impl SourceHandle {
                     desc.lease_id = path.file_stem().map(|s| s.to_string_lossy().to_string());
                 }
                 let (tx, rx) = mpsc::channel::<Batch>();
-                let consumer = spawn_consumer(rx, file, path.clone(), self.shared.clone());
+                let file = Arc::new(file);
+                let consumer = spawn_consumer(rx, Arc::clone(&file), path.clone(), self.shared.clone());
                 inner.capture_path = Some(path);
                 inner.capture_marker = Some(marker);
+                inner.capture_file = Some(file);
                 inner.sender = Some(tx);
                 inner.consumer = Some(consumer);
                 self.set_state(State::Running);
@@ -846,9 +849,15 @@ impl SourceHandle {
         Ok(self.shared.progress.to_json())
     }
 
-    /// 行数：仅 `Loaded` 合法（门禁走状态矩阵）。
+    /// 行数：装载完成取整份；采集三态取已发布实时值（门禁走状态矩阵）。
     pub fn row_count(&self) -> CoreResult<u64> {
         state::check(self.state(), Op::RowCount)?;
+        if matches!(
+            self.state(),
+            State::Running | State::Stopping | State::Stopped
+        ) {
+            return Ok(self.shared.rows.load(Ordering::SeqCst));
+        }
         let g = self.inner.lock().unwrap();
         let payload = g
             .payload
@@ -888,8 +897,34 @@ impl SourceHandle {
     }
 
     /// 取页并按布局 v1 编码；`start` / `count` 由入口完成校验。
-    /// 整份 `Payload` 与源句柄在锁内取 `Arc`，读文本在锁外进行。
+    /// 采集三态走段快照与采集写句柄；装载完成走整份 `Payload` 与源句柄。
+    /// 取用对象（`Arc` / 快照）在锁内完成，读文本在锁外进行（D10）。
     fn read_page(&self, start: usize, count: usize) -> CoreResult<Vec<u8>> {
+        if matches!(
+            self.state(),
+            State::Running | State::Stopping | State::Stopped
+        ) {
+            let (file, display, encoding) = {
+                let g = self.inner.lock().unwrap();
+                match (g.capture_file.clone(), g.capture_path.clone()) {
+                    (Some(file), Some(path)) => {
+                        (file, path.to_string_lossy().to_string(), g.encoding)
+                    }
+                    // 资源已随并发关闭消失：按当前状态如实回码（D9）。
+                    _ => return Err(self.current_state_error()),
+                }
+            };
+            let snap = self.shared.live.snapshot();
+            return page::read_page_bytes_live(
+                &snap.segments,
+                &snap.meta,
+                &file,
+                &display,
+                encoding,
+                start,
+                count,
+            );
+        }
         let (payload, file, display, encoding) = {
             let g = self.inner.lock().unwrap();
             let payload = g
@@ -1130,6 +1165,7 @@ fn new_inner(req: Request) -> Inner {
         spool_marker: None,
         capture_path: None,
         capture_marker: None,
+        capture_file: None,
         sender: None,
         consumer: None,
         loader: None,
@@ -1142,8 +1178,9 @@ fn cleanup_resources(inner: &mut Inner) {
     if let Some(writer) = inner.marks_writer.take() {
         writer.stop_detached();
     }
-    // 先释放源句柄，再删由句柄占用的临时产物（Windows 上占用会阻止删除）。
+    // 先释放源/采集写句柄，再删由句柄占用的临时产物（Windows 上占用会阻止删除）。
     inner.source_file.take();
+    inner.capture_file.take();
     if let Some(mut lease) = inner.lease.take() {
         lease.release();
     }
@@ -1411,9 +1448,9 @@ fn parse_source(
         &shared.progress,
         &check_cancel_hook(shared),
         &pause_hook(shared),
-        &|segs| shared.live.publish(segs),
+        &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
     )?;
-    shared.live.publish(segments);
+    shared.live.publish(segments, Arc::new(LiveMeta::default()));
     let payload = Arc::new(payload);
     let mut pending = None;
     if let (Some(store), Ok(after)) = (cache, Identity::capture_file(file)) {
@@ -1508,9 +1545,9 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()>
         &shared.progress,
         &check_cancel_hook(shared),
         &pause_hook(shared),
-        &|segs| shared.live.publish(segs),
+        &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
     )?;
-    shared.live.publish(segments);
+    shared.live.publish(segments, Arc::new(LiveMeta::default()));
     check_cancel(shared)?;
     store_result(inner, shared, Arc::new(payload), size, file);
     Ok(())
@@ -1736,7 +1773,7 @@ fn write_marks(
 
 fn spawn_consumer(
     rx: Receiver<Batch>,
-    file: File,
+    file: Arc<File>,
     path: PathBuf,
     shared: Arc<Shared>,
 ) -> JoinHandle<()> {
@@ -1751,7 +1788,9 @@ fn spawn_consumer(
     })
 }
 
-fn consume(rx: Receiver<Batch>, mut file: File, path: PathBuf, shared: Arc<Shared>) {
+fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shared>) {
+    // 与句柄共享同一文件对象：读写都走显式偏移，不依赖共享游标（Windows 定位读会挪游标）。
+    let file: &File = &file;
     #[cfg(test)]
     if shared.panic_in_consume.load(Ordering::SeqCst) {
         panic!("injected consume panic");
@@ -1779,10 +1818,10 @@ fn consume(rx: Receiver<Batch>, mut file: File, path: PathBuf, shared: Arc<Share
                 write_failed = Some(std::io::Error::from_raw_os_error(5));
                 break;
             }
-            if let Err(e) = file
-                .write_all(line)
-                .and_then(|_| file.write_all(b"\r\n"))
-            {
+            let mut buf = Vec::with_capacity(line.len() + 2);
+            buf.extend_from_slice(line);
+            buf.extend_from_slice(b"\r\n");
+            if let Err(e) = crate::identity::write_exact_at(file, &buf, written) {
                 write_failed = Some(e);
                 break;
             }
@@ -1803,10 +1842,11 @@ fn consume(rx: Receiver<Batch>, mut file: File, path: PathBuf, shared: Arc<Share
             continue;
         }
 
-        let _ = file.flush();
-        // 每批冻结并发布段：采集在途也可按行快照读取（不开放采集分页，仍返回非法状态）。
+        // 每批冻结并发布段与字典：采集在途也可按行快照读取与取页。
         indexer.freeze();
-        shared.live.publish(indexer.frozen().to_vec());
+        shared
+            .live
+            .publish(indexer.frozen().to_vec(), indexer.live_meta());
         let rows = indexer.row_count();
         shared.rows.store(rows, Ordering::SeqCst);
         shared.doc_size.store(written, Ordering::SeqCst);
@@ -1829,7 +1869,15 @@ fn consume(rx: Receiver<Batch>, mut file: File, path: PathBuf, shared: Arc<Share
             prev_rows = rows;
         }
     }
-    let _ = file.flush();
+    // 正常排空（未写失败、未被丢弃）才定稿末尾崩溃头并重发快照（D7）；
+    // 失败/关闭路径保留最后一次成功批的快照。
+    if !failed && !shared.discard.load(Ordering::SeqCst) {
+        indexer.finish_pending();
+        indexer.freeze();
+        shared
+            .live
+            .publish(indexer.frozen().to_vec(), indexer.live_meta());
+    }
     shared.consumer_finished();
 }
 
@@ -1913,7 +1961,17 @@ fn create_capture(temp: &Path) -> std::io::Result<(PathBuf, File, File)> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        match File::options().write(true).create_new(true).open(&path) {
+        // 读 + 写：写走顺序指针，读走定位读，同一句柄两用（D5）；
+        // Windows 上额外共享删除，保证改名/删除不被绑定句柄挡住。
+        let mut opts = File::options();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4; // READ | WRITE | DELETE
+            opts.share_mode(SHARE_ALL);
+        }
+        match opts.open(&path) {
             Ok(file) => return Ok((path, marker, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 drop(marker);

@@ -54,16 +54,18 @@ struct PendingCrash {
 pub struct Store {
     /// 行文本归一编码：`Utf8` 零拷贝，`Gbk` 先解码再解析。
     encoding: Encoding,
-    tags: Vec<String>,
+    tags: Vec<Arc<str>>,
     tag_map: HashMap<String, i32>,
-    exc_types: Vec<String>,
-    pkgs: Vec<String>,
+    exc_types: Vec<Arc<str>>,
+    pkgs: Vec<Arc<str>>,
     crashes: Vec<CrashEntry>,
     pending: Vec<PendingCrash>,
     frozen: Vec<Arc<Segment>>,
     current: Segment,
     rows: usize,
     seg_start: usize,
+    meta_cache: Option<Arc<LiveMeta>>,
+    meta_dirty: bool,
 }
 
 impl Store {
@@ -81,6 +83,24 @@ impl Store {
     /// 已索引行数（跨段累计）。
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// 字典/崩溃表的读侧快照；仅脏时重建（D4）。
+    pub fn live_meta(&mut self) -> Arc<LiveMeta> {
+        if !self.meta_dirty {
+            if let Some(meta) = &self.meta_cache {
+                return Arc::clone(meta);
+            }
+        }
+        let meta = Arc::new(LiveMeta {
+            tags: self.tags.clone(),
+            exc_types: self.exc_types.clone(),
+            pkgs: self.pkgs.clone(),
+            crashes: self.crashes.clone(),
+        });
+        self.meta_cache = Some(Arc::clone(&meta));
+        self.meta_dirty = false;
+        meta
     }
 
     /// 追加一行；空行 / 横幅返回 false（不成记录）。`offset` 为该行在文档中的起始字节。
@@ -108,8 +128,9 @@ impl Store {
                 Some(id) => *id,
                 None => {
                     let id = self.tags.len() as i32;
-                    self.tags.push(tag.clone());
+                    self.tags.push(Arc::from(tag.as_str()));
                     self.tag_map.insert(tag, id);
+                    self.meta_dirty = true;
                     id
                 }
             },
@@ -167,9 +188,9 @@ impl Store {
             payload.lvls.extend_from_slice(&s.lvls);
             payload.tag_ids.extend_from_slice(&s.tag_ids);
         }
-        payload.tags = self.tags;
-        payload.exc_types = self.exc_types;
-        payload.pkgs = self.pkgs;
+        payload.tags = self.tags.into_iter().map(|s| s.to_string()).collect();
+        payload.exc_types = self.exc_types.into_iter().map(|s| s.to_string()).collect();
+        payload.pkgs = self.pkgs.into_iter().map(|s| s.to_string()).collect();
         payload.crashes = self.crashes;
         (payload, segments)
     }
@@ -213,13 +234,30 @@ impl Store {
             tid: p.tid,
             kind: m.kind,
         });
+        self.meta_dirty = true;
     }
 }
 
-/// 追加发布的段列表：装载线程持写端，读侧取快照按行号定位段。
+/// 读侧字典/崩溃快照（D3/D4）：元素共享只读，重建只复制指针表。
+#[derive(Default)]
+pub struct LiveMeta {
+    pub tags: Vec<Arc<str>>,
+    pub exc_types: Vec<Arc<str>>,
+    pub pkgs: Vec<Arc<str>>,
+    pub crashes: Vec<CrashEntry>,
+}
+
+/// 一次原子发布的读侧快照：段与字典/崩溃表严格配对。
+#[derive(Default)]
+pub struct LiveSnapshot {
+    pub segments: Vec<Arc<Segment>>,
+    pub meta: Arc<LiveMeta>,
+}
+
+/// 追加发布的段快照：装载/消化线程持写端，读侧取快照按行号定位段。
 #[derive(Default)]
 pub struct LiveIndex {
-    segments: ArcSwap<Vec<Arc<Segment>>>,
+    snapshot: ArcSwap<LiveSnapshot>,
     rows: AtomicU64,
 }
 
@@ -228,11 +266,11 @@ impl LiveIndex {
         Self::default()
     }
 
-    /// 整份替换为给定段列表并更新行数（调用方按行序传入）。
-    /// 先发布段、后发布行数：读侧按「行数 → 快照」读取时，绝不会看到行数超出可见段。
-    pub fn publish(&self, segments: Vec<Arc<Segment>>) {
+    /// 整份替换为给定段与字典/崩溃快照并更新行数（调用方按行序传入）。
+    /// 先发布快照、后发布行数：读侧按「行数 → 快照」读取时，绝不会看到行数超出可见段。
+    pub fn publish(&self, segments: Vec<Arc<Segment>>, meta: Arc<LiveMeta>) {
         let rows = segments.iter().map(|s| s.row_count() as u64).sum();
-        self.segments.store(Arc::new(segments));
+        self.snapshot.store(Arc::new(LiveSnapshot { segments, meta }));
         self.rows.store(rows, Ordering::SeqCst);
     }
 
@@ -240,12 +278,12 @@ impl LiveIndex {
         self.rows.load(Ordering::SeqCst)
     }
 
-    pub fn snapshot(&self) -> Arc<Vec<Arc<Segment>>> {
-        self.segments.load_full()
+    pub fn snapshot(&self) -> Arc<LiveSnapshot> {
+        self.snapshot.load_full()
     }
 
     pub fn segment_count(&self) -> usize {
-        self.segments.load().len()
+        self.snapshot.load().segments.len()
     }
 }
 
@@ -271,14 +309,14 @@ fn line_text(line: &[u8]) -> String {
 }
 
 /// 字符串入字典：已存在返回旧 id，否则追加；空不下发（返回 -1）。
-fn intern(dict: &mut Vec<String>, value: Option<String>) -> i32 {
+fn intern(dict: &mut Vec<Arc<str>>, value: Option<String>) -> i32 {
     let Some(v) = value else {
         return -1;
     };
-    match dict.iter().position(|s| *s == v) {
+    match dict.iter().position(|s| **s == *v) {
         Some(i) => i as i32,
         None => {
-            dict.push(v);
+            dict.push(Arc::from(v.as_str()));
             (dict.len() - 1) as i32
         }
     }
@@ -435,7 +473,7 @@ mod tests {
                         }));
                         made += take as u64;
                     }
-                    live.publish(segs);
+                    live.publish(segs, Arc::new(LiveMeta::default()));
                 }
                 stop.store(true, Ordering::SeqCst);
             });
@@ -443,12 +481,57 @@ mod tests {
                 let rows = live.rows();
                 let visible: u64 = live
                     .snapshot()
+                    .segments
                     .iter()
                     .map(|s| s.row_count() as u64)
                     .sum();
                 assert!(rows <= visible, "rows {rows} > visible {visible}");
             }
         });
+    }
+
+    #[test]
+    fn snapshot_carries_segments_and_meta_together() {
+        let mut store = Store::new();
+        let lines: [&[u8]; 4] = [
+            b"11-14 12:00:01.123  1  2 E R: FATAL EXCEPTION: main",
+            b"11-14 12:00:01.124  1  2 E R: Process: com.example.app, PID: 1",
+            b"11-14 12:00:01.125  1  2 E R: java.lang.RuntimeException: boom",
+            b"11-14 12:00:01.126  1  2 I R: tail",
+        ];
+        let mut off = 0u64;
+        for line in lines {
+            assert!(store.push_line(line, off));
+            off += line.len() as u64 + 1;
+        }
+        store.finish_pending();
+        store.freeze();
+        let meta = store.live_meta();
+        assert!(meta.tags.iter().any(|t| &**t == "R"), "快照应携带 tag 字典");
+        assert_eq!(meta.exc_types.len(), 1, "快照应携带异常类型");
+        assert_eq!(meta.crashes.len(), 1, "快照应携带已定稿崩溃");
+
+        let live = LiveIndex::new();
+        live.publish(store.frozen().to_vec(), Arc::clone(&meta));
+        let snap = live.snapshot();
+        assert_eq!(snap.segments.len(), 1);
+        assert!(Arc::ptr_eq(&snap.meta, &meta), "段与字典随同一快照发布");
+        assert_eq!(live.rows(), 4);
+    }
+
+    #[test]
+    fn live_meta_rebuilds_only_when_dirty() {
+        let mut store = Store::new();
+        assert!(store.live_meta().tags.is_empty());
+        store.push_line(b"11-14 12:00:01.123  1  2 I TagA: x", 0);
+        let a = store.live_meta();
+        assert_eq!(a.tags.len(), 1);
+        let b = store.live_meta();
+        assert!(Arc::ptr_eq(&a, &b), "无新增时复用同一快照");
+        store.push_line(b"11-14 12:00:01.124  1  2 I TagB: y", 40);
+        let c = store.live_meta();
+        assert!(!Arc::ptr_eq(&a, &c), "新增 tag 后重建");
+        assert_eq!(c.tags.len(), 2);
     }
 
     #[test]

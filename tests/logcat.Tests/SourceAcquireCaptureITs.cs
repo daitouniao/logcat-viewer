@@ -36,7 +36,8 @@ public sealed class SourceAcquireFeedIT : LogcoreIntegrationTest
         Assert.DoesNotContain(source.PollEvents(), e => e.Type == "appended");
 
         source.Stop();
-        var written = File.ReadAllText(path).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        var written = CaptureFileAccess.ReadAllShared(path)
+            .Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(new[]
         {
             "11-14 12:00:01.000  1  2 I A: one",
@@ -223,7 +224,8 @@ public sealed class SourceAcquireCloseDiscardIT : LogcoreIntegrationTest
         source.Stop();
         var path = source.GetDescriptor().SourcePath;
 
-        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        // 核心在停止后仍持有采集写句柄（供取页），外部占用改用「拒绝删除共享」模拟。
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
         {
             source.Close();
             Assert.True(File.Exists(path), "外部占用时残留交启动维护");
@@ -362,5 +364,16 @@ public sealed class SourceAcquireFeedThroughputIT : LogcoreIntegrationTest
         Assert.Equal(progress.Total, progress.Value);
         source.Close();
         source.Free();
+    }
+}
+
+internal static class CaptureFileAccess
+{
+    public static string ReadAllShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(fs);
+        return reader.ReadToEnd();
     }
 }

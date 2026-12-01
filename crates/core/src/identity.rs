@@ -79,7 +79,8 @@ pub fn fnv1a(data: &[u8]) -> u64 {
     h
 }
 
-/// 按偏移精确读满：不改文件游标，页读取与身份采集共用。
+/// 按偏移精确读满：页读取与身份采集共用。
+/// 注意：Windows 同步句柄上的定位读可能挪动共享文件游标，写侧不得依赖游标（见 [`write_exact_at`]）。
 pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
@@ -93,6 +94,34 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io
         done += n;
     }
     Ok(())
+}
+
+/// 按偏移精确写满：与定位读共用同一句柄时游标互不依赖。
+pub(crate) fn write_exact_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = write_at(file, &buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write_exact_at",
+            ));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
+}
+
+#[cfg(not(windows))]
+fn write_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
 }
 
 #[cfg(windows)]

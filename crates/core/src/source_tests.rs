@@ -162,6 +162,18 @@ fn exclusive_hold(path: &Path) -> File {
         .unwrap()
 }
 
+/// 拒绝删除共享的占用：与核心写句柄共存，但让删除失败（模拟外部占用）。
+fn hold_deny_delete(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+        .unwrap()
+}
+
 fn exclusive_blocked(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     OpenOptions::new()
@@ -2168,17 +2180,86 @@ fn consumer_publishes_segments_per_batch() {
     wait_rows(&h, 8);
     let snapshot = h.shared.live.snapshot();
     assert!(
-        snapshot.len() > segments_after_first,
+        snapshot.segments.len() > segments_after_first,
         "段数应随批增长：{segments_after_first} -> {}",
-        snapshot.len()
+        snapshot.segments.len()
     );
     let mut start_row = 0usize;
-    for segment in snapshot.iter() {
+    for segment in &snapshot.segments {
         assert_eq!(segment.start_row, start_row, "段起始行连续");
         start_row += segment.row_count();
     }
     assert_eq!(start_row, 8, "段覆盖全部行");
     assert_eq!(h.shared.live.rows(), 8);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consume_publishes_meta_per_batch() {
+    let dir = temp_dir("consume-meta");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("m", 1)).unwrap();
+    wait_rows(&h, 1);
+    let meta = h.shared.live.snapshot().meta.clone();
+    assert!(
+        meta.tags.iter().any(|t| &**t == "Tag"),
+        "每批发布 tag 字典：{:?}",
+        meta.tags
+    );
+    assert!(meta.crashes.is_empty());
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consume_finalizes_trailing_crash_on_stream_end() {
+    let dir = temp_dir("consume-finalize");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        b"11-14 12:00:00.000  100  200 E R: FATAL EXCEPTION: main".to_vec(),
+        b"11-14 12:00:00.001  100  200 E R: Process: com.example.app, PID: 100".to_vec(),
+        b"11-14 12:00:00.002  100  200 E R: java.lang.RuntimeException: boom".to_vec(),
+    ])
+    .unwrap();
+    wait_rows(&h, 3);
+    assert!(
+        h.shared.live.snapshot().meta.crashes.is_empty(),
+        "前瞻未齐不定稿"
+    );
+    h.stop().unwrap();
+    let snap = h.shared.live.snapshot();
+    assert_eq!(snap.meta.crashes.len(), 1, "排空结束定稿末尾崩溃头");
+    assert_eq!(snap.meta.exc_types.len(), 1);
+    assert_eq!(h.shared.rows.load(Ordering::SeqCst), 3);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consume_write_failure_keeps_failure_snapshot() {
+    let dir = temp_dir("consume-fail-snap");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        b"11-14 12:00:00.000  100  200 I Keep: one".to_vec(),
+        b"11-14 12:00:00.001  100  200 I Keep: two".to_vec(),
+    ])
+    .unwrap();
+    wait_rows(&h, 2);
+    let before = h.shared.live.snapshot();
+    h.set_fail_writes(true);
+    h.feed(batch("bad", 5)).unwrap();
+    assert!(wait_until(|| h.state() == State::Failed));
+    let after = h.shared.live.snapshot();
+    assert!(Arc::ptr_eq(&before.meta, &after.meta), "写失败不重发快照");
+    assert_eq!(after.segments.len(), before.segments.len());
+    assert_eq!(h.shared.rows.load(Ordering::SeqCst), 2);
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
@@ -2438,7 +2519,7 @@ fn close_best_effort_when_capture_file_held() {
     let path = PathBuf::from(h.descriptor_json().unwrap()["sourcePath"].as_str().unwrap());
     h.feed(batch("h", 2)).unwrap();
     h.stop().unwrap();
-    let held = exclusive_hold(&path);
+    let held = hold_deny_delete(&path);
     h.close().expect("外部占用时 close 仍成功");
     assert!(!locks::marker_path(&path).exists(), "标记已释放");
     assert!(path.exists(), "残留交启动维护");
@@ -2919,6 +3000,19 @@ fn page_texts(buf: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// 页行崩溃位：返回每行的崩溃类型（`None` 表示非崩溃行）。
+fn page_crash_kinds(buf: &[u8]) -> Vec<Option<u8>> {
+    assert_eq!(&buf[..4], b"LPAG");
+    let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    (0..rows)
+        .map(|i| {
+            let rec = 36 + i * 52;
+            let crash = buf[rec + 5] & 0x1 != 0;
+            crash.then(|| buf[rec + 6])
+        })
+        .collect()
+}
+
 const PAGE_LINES: [&str; 3] = [
     "11-14 12:00:01.123  1  2 I T: a",
     "11-14 12:00:02.123  3  4 D U: b",
@@ -3170,12 +3264,333 @@ fn page_closed_after_close() {
 }
 
 #[test]
-fn page_capture_running_rejected() {
-    let dir = temp_dir("page-capture");
+fn capture_running_row_count_and_page() {
+    let dir = temp_dir("capture-read");
     let h = device_plan(&dir);
     h.commit().unwrap();
-    assert_eq!(h.page(0, 1).unwrap_err().code, INVALID_STATE);
-    assert_eq!(h.row_count().unwrap_err().code, INVALID_STATE);
+    let lines = batch("a", 5);
+    h.feed(lines.clone()).unwrap();
+    wait_rows(&h, 5);
+    assert_eq!(h.row_count().unwrap(), 5);
+    let texts = page_texts(&h.page(0, 5).unwrap());
+    let expected: Vec<String> = lines
+        .iter()
+        .map(|l| String::from_utf8(l.clone()).unwrap())
+        .collect();
+    assert_eq!(texts, expected);
+    assert_eq!(page_texts(&h.page(4, 2).unwrap()), expected[4..].to_vec());
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_row_count_matches_descriptor() {
+    let dir = temp_dir("capture-desc");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("d", 3)).unwrap();
+    wait_rows(&h, 3);
+    assert_eq!(
+        h.descriptor_json().unwrap()["rowCount"].as_u64(),
+        Some(h.row_count().unwrap())
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_beyond_published_rows_is_empty() {
+    let dir = temp_dir("capture-page-end");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("e", 3)).unwrap();
+    wait_rows(&h, 3);
+    assert!(page_texts(&h.page(3, 2).unwrap()).is_empty());
+    assert!(page_texts(&h.page(99, 5).unwrap()).is_empty());
+    assert_eq!(page_texts(&h.page(2, 5).unwrap()).len(), 1, "越界截短");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_history_rows_stable_after_more_batches() {
+    let dir = temp_dir("capture-history");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("f", 4)).unwrap();
+    wait_rows(&h, 4);
+    let before = page_texts(&h.page(0, 4).unwrap());
+    h.feed(batch("g", 3)).unwrap();
+    wait_rows(&h, 7);
+    assert_eq!(page_texts(&h.page(0, 4).unwrap()), before, "历史行不变");
+    assert_eq!(page_texts(&h.page(0, 7).unwrap()).len(), 7);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_truncated_returns_io_error() {
+    let dir = temp_dir("capture-truncated");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("t", 2)).unwrap();
+    wait_rows(&h, 2);
+    let path = PathBuf::from(h.descriptor_json().unwrap()["sourcePath"].as_str().unwrap());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let err = h.page(0, 2).unwrap_err();
+    assert_eq!(err.code, IO_ERROR);
+    assert_eq!(
+        err.params.get("path").and_then(|v| v.as_str()),
+        Some(path.to_string_lossy().as_ref()),
+        "读取错误携带采集文件路径"
+    );
+    assert_eq!(h.state(), State::Running, "读失败不改状态");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_after_rename_reads_bound_content() {
+    let dir = temp_dir("capture-rename");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let lines = batch("r", 2);
+    h.feed(lines.clone()).unwrap();
+    wait_rows(&h, 2);
+    let path = PathBuf::from(h.descriptor_json().unwrap()["sourcePath"].as_str().unwrap());
+    let renamed = path.with_file_name("renamed.log");
+    fs::rename(&path, &renamed).unwrap();
+    let texts = page_texts(&h.page(0, 2).unwrap());
+    let expected: Vec<String> = lines
+        .iter()
+        .map(|l| String::from_utf8(l.clone()).unwrap())
+        .collect();
+    assert_eq!(texts, expected, "改名后仍读绑定内容");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn crash_feed_lines() -> Vec<Vec<u8>> {
+    vec![
+        b"11-14 12:00:00.000  100  200 E R: FATAL EXCEPTION: main".to_vec(),
+        b"11-14 12:00:00.001  100  200 E R: Process: com.example.app, PID: 100".to_vec(),
+        b"11-14 12:00:00.002  100  200 E R: java.lang.RuntimeException: boom".to_vec(),
+    ]
+}
+
+#[test]
+fn capture_crash_summary_pending_then_ready() {
+    let dir = temp_dir("capture-crash-pending");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let mut lines = crash_feed_lines();
+    lines.truncate(2);
+    h.feed(lines).unwrap();
+    wait_rows(&h, 2);
+    assert!(
+        page_crash_kinds(&h.page(0, 2).unwrap()).iter().all(Option::is_none),
+        "前瞻未齐无摘要"
+    );
+    h.feed(crash_feed_lines()[2..].to_vec()).unwrap();
+    h.feed(vec![b"11-14 12:00:00.003  100  200 I R: after".to_vec()])
+        .unwrap();
+    wait_rows(&h, 4);
+    let kinds = page_crash_kinds(&h.page(0, 4).unwrap());
+    assert!(kinds[0].is_some(), "补足前瞻后带上摘要");
+    assert!(kinds[1..].iter().all(Option::is_none));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_crash_summary_finalized_on_stop() {
+    let dir = temp_dir("capture-crash-stop");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_feed_lines()).unwrap();
+    wait_rows(&h, 3);
+    assert!(
+        page_crash_kinds(&h.page(0, 3).unwrap()).iter().all(Option::is_none),
+        "停止前窗口未定稿"
+    );
+    h.stop().unwrap();
+    let kinds = page_crash_kinds(&h.page(0, 3).unwrap());
+    assert!(kinds[0].is_some(), "排空结束定稿末尾崩溃摘要");
+    assert!(kinds[1..].iter().all(Option::is_none));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_stop_returns_final_rows_and_summary() {
+    let dir = temp_dir("capture-stop-final");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_feed_lines()).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    assert_eq!(h.row_count().unwrap(), 3);
+    assert_eq!(h.descriptor_json().unwrap()["rowCount"], 3);
+    assert!(page_crash_kinds(&h.page(0, 3).unwrap())[0].is_some());
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_non_crash_rows_have_no_summary() {
+    let dir = temp_dir("capture-nocrash");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("n", 3)).unwrap();
+    wait_rows(&h, 3);
+    assert!(page_crash_kinds(&h.page(0, 3).unwrap())
+        .iter()
+        .all(Option::is_none));
+    h.stop().unwrap();
+    assert!(page_crash_kinds(&h.page(0, 3).unwrap())
+        .iter()
+        .all(Option::is_none));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_during_feed_returns_snapshot() {
+    let dir = temp_dir("capture-during-feed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.set_slow_consume(true);
+    let lines = batch("s", 5);
+    h.feed(lines.clone()).unwrap();
+    wait_rows(&h, 5);
+    let first = page_texts(&h.page(0, 5).unwrap());
+    let expected: Vec<String> = lines
+        .iter()
+        .map(|l| String::from_utf8(l.clone()).unwrap())
+        .collect();
+    assert_eq!(first, expected);
+
+    let ptr = &*h as *const SourceHandle as usize;
+    let feeder = std::thread::spawn(move || {
+        let handle = unsafe { &*(ptr as *const SourceHandle) };
+        handle.feed(batch("u", 5)).unwrap();
+    });
+    for _ in 0..50 {
+        assert_eq!(page_texts(&h.page(0, 5).unwrap()), expected, "历史页稳定");
+    }
+    feeder.join().unwrap();
+    wait_rows(&h, 10);
+    assert_eq!(page_texts(&h.page(0, 10).unwrap()).len(), 10);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_does_not_advance_progress() {
+    let dir = temp_dir("capture-page-progress");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("p", 3)).unwrap();
+    wait_rows(&h, 3);
+    let before = h.progress_json().unwrap();
+    let _ = h.page(0, 3).unwrap();
+    let _ = h.page(1, 2).unwrap();
+    let after = h.progress_json().unwrap();
+    assert_eq!(before, after, "取页不推进进度");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_during_drain_visible() {
+    let dir = temp_dir("capture-drain-page");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.set_slow_consume(true);
+    for i in 0..20 {
+        h.feed(batch(&format!("w{i}"), 5)).unwrap();
+    }
+    wait_rows(&h, 5);
+    let stop = stop_in_background(&h);
+    let mut seen_draining = false;
+    while h.state() != State::Stopped {
+        if h.state() == State::Stopping {
+            seen_draining = true;
+            let rows = h.row_count().unwrap();
+            assert_eq!(
+                page_texts(&h.page(0, rows as i64).unwrap()).len(),
+                rows as usize
+            );
+        }
+    }
+    assert_eq!(stop.join().unwrap(), 0);
+    assert!(seen_draining, "排空期间取页可见");
+    assert_eq!(h.row_count().unwrap(), 100);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_poisoned_returns_20() {
+    let dir = temp_dir("capture-page-poison");
+    let h = device_plan(&dir);
+    h.set_panic_in_consume(true);
+    h.commit().unwrap();
+    wait_state(&h, State::Poisoned);
+    let err = h.page(0, 1).err().expect("取页被拒");
+    assert_eq!(err.code, HANDLE_INVALID);
+    assert_eq!(
+        h.row_count().err().expect("行数被拒").code,
+        HANDLE_INVALID
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_closed_returns_closed() {
+    let dir = temp_dir("capture-page-closed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("c", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.close().unwrap();
+    assert_eq!(h.page(0, 1).unwrap_err().code, CLOSED);
+    assert_eq!(h.row_count().unwrap_err().code, CLOSED);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_query_and_marks_still_rejected() {
+    let dir = temp_dir("capture-gates");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("g", 2)).unwrap();
+    wait_rows(&h, 2);
+    assert_eq!(h.mark(0).unwrap_err().code, INVALID_STATE);
+    assert_eq!(h.unmark(0).unwrap_err().code, INVALID_STATE);
+    let q = h.query_snapshot().err().expect("采集态不开放查询");
+    assert_eq!(q.code, INVALID_STATE);
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
