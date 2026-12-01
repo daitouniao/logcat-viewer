@@ -371,6 +371,96 @@ export class DocumentManager {
 
   // ── 查询面（供工具层调用） ──
 
+  /**
+   * 标记写入（mcp/marks spec）：`op` 为引擎操作名（mark / unmark / clearMarks），
+   * 引擎行号（0 基）已由工具层换算。成功后取实时 mark_count 回填驻留快照
+   * （design D5：decorateMarked 依赖该快照跳过 mark_bits，写后不同步会让
+   * 后续行读取漏标），并作为结果返回。
+   */
+  async marksWrite(
+    op: 'mark' | 'unmark' | 'clearMarks',
+    args: { row?: number },
+    ctx: OpenContext = {},
+  ): Promise<{ markedCount: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    if (op === 'clearMarks') {
+      await this.engine.call('clearMarks', { slot: doc.slot });
+    } else {
+      await this.engine.call(op, { slot: doc.slot, row: args.row });
+    }
+    const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
+    const resident = this.resident;
+    if (resident !== null && resident.slot === doc.slot) {
+      resident.markedCount = markedCount;
+    }
+    return { markedCount, elapsedMs: Date.now() - started };
+  }
+
+  /**
+   * 标记导航（mcp/marks spec）：direction 为 next / prev，基于当前标记集
+   * （含打开恢复与会话内变更）。缺省锚点按方向归一（design D7）：
+   * next 传引擎 -1（负锚点取首个；传 0 会漏掉引擎 0 号行被标记的情形），
+   * prev 传引擎口径总行数（严格排他 `< anchor`，末标记行必小于它）。
+   * 显式整数锚点透传换算（1 基 → 引擎 0 基 = anchor − 1），无结果为 null。
+   */
+  async marksNavigate(
+    direction: 'next' | 'prev',
+    args: { anchor?: number },
+    ctx: OpenContext = {},
+  ): Promise<{ row: number | null; markedCount: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    let engineAnchor: number;
+    if (args.anchor === undefined) {
+      engineAnchor = direction === 'next' ? -1 : doc.rowCount;
+    } else {
+      engineAnchor = args.anchor - 1;
+    }
+    const result =
+      direction === 'next'
+        ? await this.engine.nextMark(doc.slot, engineAnchor)
+        : await this.engine.prevMark(doc.slot, engineAnchor);
+    const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
+    return {
+      row: result === null ? null : result + 1,
+      markedCount,
+      elapsedMs: Date.now() - started,
+    };
+  }
+
+  /**
+   * 查询结果集定位（mcp/log-access spec）：openQuery 后先取命中总数，
+   * 再 query_resolve 取距锚点最近的结果行（引擎 0 基；缺省锚点传 0，clamp
+   * 语义下即首个结果行，design D7）。行号换算 1 基返回，空集为 null。
+   */
+  async resolve(
+    query: Record<string, unknown>,
+    anchor: number | undefined,
+    ctx: OpenContext = {},
+  ): Promise<{ row: number | null; count: number; scannedRows: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(query) })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      const count = await this.engine.call<number>('queryRowCount', { querySlot });
+      const engineAnchor = anchor === undefined ? 0 : anchor - 1;
+      const resolved = await this.engine.queryResolve(querySlot, engineAnchor);
+      return {
+        row: resolved === null ? null : resolved + 1,
+        count,
+        scannedRows: doc.rowCount,
+        elapsedMs: Date.now() - started,
+      };
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
   /** 子串计数：返回 {count, scannedRows, elapsedMs}。 */
   async count(
     query: Record<string, unknown>,

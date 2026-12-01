@@ -85,6 +85,15 @@ export class LogcoreBinding {
       markBits: lib.func(
         'int32_t logcore_mark_bits(SourceHandle *handle, int64_t start, int64_t count, uint8_t *out, size_t cap, _Out_ size_t *written)',
       ),
+      mark: lib.func('int32_t logcore_mark(SourceHandle *handle, uint32_t row)'),
+      unmark: lib.func('int32_t logcore_unmark(SourceHandle *handle, uint32_t row)'),
+      clearMarks: lib.func('int32_t logcore_clear_marks(SourceHandle *handle)'),
+      nextMark: lib.func(
+        'int32_t logcore_next_mark(SourceHandle *handle, int64_t anchor, _Out_ int64_t *out_row)',
+      ),
+      prevMark: lib.func(
+        'int32_t logcore_prev_mark(SourceHandle *handle, int64_t anchor, _Out_ int64_t *out_row)',
+      ),
       page: lib.func(
         'int32_t logcore_page(SourceHandle *handle, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
@@ -93,6 +102,9 @@ export class LogcoreBinding {
         'int32_t logcore_open_query(SourceHandle *handle, const char *filter_json, _Out_ QueryHandle *out_query)',
       ),
       queryRowCount: lib.func('int32_t logcore_query_row_count(QueryHandle *query, _Out_ uint64_t *out_rows)'),
+      queryResolve: lib.func(
+        'int32_t logcore_query_resolve(QueryHandle *query, int64_t doc_row, _Out_ int64_t *out_doc_row)',
+      ),
       queryPage: lib.func(
         'int32_t logcore_query_page(QueryHandle *query, int64_t start, int64_t count, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
@@ -281,6 +293,43 @@ export class LogcoreBinding {
     return buffer.subarray(0, Number(written[0]));
   }
 
+  // ── 标记写与导航（design D3：引擎侧 0 基原值，行号换算由工具层收口） ──
+
+  /** mark：标记一行（引擎 0 基行号）；越界 / 状态门禁抛映射错误。 */
+  mark(slot: SlotId, row: number): void {
+    this.invoke('mark', this.slotHandle(slot, 'source'), row);
+  }
+
+  /** unmark：取消一行标记（引擎 0 基行号）；口径同 mark。 */
+  unmark(slot: SlotId, row: number): void {
+    this.invoke('unmark', this.slotHandle(slot, 'source'), row);
+  }
+
+  /** clear_marks：清空全部标记（含打开时恢复的标记）；空集清空幂等成功。 */
+  clearMarks(slot: SlotId): void {
+    this.invoke('clearMarks', this.slotHandle(slot, 'source'));
+  }
+
+  /**
+   * next_mark：严格排他取大于锚点的最小标记行（引擎 0 基）；无结果返回
+   * null（引擎经 cabi 写 -1，此处归一）。锚点由调用方透传（含负值取首个
+   * 的引擎语义，design D7）。
+   */
+  nextMark(slot: SlotId, anchor: number): number | null {
+    const out = [0n];
+    this.invoke('nextMark', this.slotHandle(slot, 'source'), BigInt(anchor), out);
+    const value = Number(out[0]);
+    return value >= 0 ? value : null;
+  }
+
+  /** prev_mark：严格排他取小于锚点的最大标记行；口径同 nextMark。 */
+  prevMark(slot: SlotId, anchor: number): number | null {
+    const out = [0n];
+    this.invoke('prevMark', this.slotHandle(slot, 'source'), BigInt(anchor), out);
+    const value = Number(out[0]);
+    return value >= 0 ? value : null;
+  }
+
   // ── 数据面 ──
 
   /**
@@ -314,6 +363,17 @@ export class LogcoreBinding {
     const out = [0n];
     this.invoke('queryRowCount', this.slotHandle(querySlot, 'query'), out);
     return Number(out[0]);
+  }
+
+  /**
+   * query_resolve：结果集中与锚点（引擎 0 基）距离最近的结果行；
+   * 空结果集返回 null（引擎经 cabi 写 -1）。锚点由调用方透传。
+   */
+  queryResolve(querySlot: SlotId, docRow: number): number | null {
+    const out = [0n];
+    this.invoke('queryResolve', this.slotHandle(querySlot, 'query'), BigInt(docRow), out);
+    const value = Number(out[0]);
+    return value >= 0 ? value : null;
   }
 
   queryPage(querySlot: SlotId, start: number, count: number): ReturnType<typeof decodePage> {

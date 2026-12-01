@@ -123,6 +123,36 @@ export class LogcoreEngine {
     return this.call<Uint8Array>('markBits', { slot, start, count });
   }
 
+  /** mark：标记一行（引擎 0 基行号；行号换算由 manager 层收口）。 */
+  mark(slot: number, row: number): Promise<void> {
+    return this.call<void>('mark', { slot, row });
+  }
+
+  /** unmark：取消一行标记（引擎 0 基行号）。 */
+  unmark(slot: number, row: number): Promise<void> {
+    return this.call<void>('unmark', { slot, row });
+  }
+
+  /** clear_marks：清空全部标记。 */
+  clearMarks(slot: number): Promise<void> {
+    return this.call<void>('clearMarks', { slot });
+  }
+
+  /** next_mark：大于锚点的最小标记行（引擎 0 基），无结果为 null。 */
+  nextMark(slot: number, anchor: number): Promise<number | null> {
+    return this.call<number | null>('nextMark', { slot, anchor });
+  }
+
+  /** prev_mark：小于锚点的最大标记行（引擎 0 基），无结果为 null。 */
+  prevMark(slot: number, anchor: number): Promise<number | null> {
+    return this.call<number | null>('prevMark', { slot, anchor });
+  }
+
+  /** query_resolve：结果集中距锚点（引擎 0 基）最近的结果行，空集为 null。 */
+  queryResolve(querySlot: number, docRow: number): Promise<number | null> {
+    return this.call<number | null>('queryResolve', { querySlot, docRow });
+  }
+
   /** query_page_backward：排他终点行号反向取页，页内升序。 */
   queryPageBackward(
     querySlot: number,
