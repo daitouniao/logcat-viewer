@@ -63,6 +63,8 @@ struct Shared {
     drain_sync: Mutex<()>,
     /// 段化列存的当前发布版本：装载按块追加，读侧取快照。
     live: LiveIndex,
+    /// 正常排空后保留的已定稿索引器：仅 `promote` 取走结算为 `Payload`。
+    settle: Mutex<Option<Indexer>>,
     #[cfg(any(test, feature = "test-support"))]
     fail_writes: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -105,6 +107,7 @@ impl Shared {
             stop_cv: Condvar::new(),
             drain_sync: Mutex::new(()),
             live: LiveIndex::new(),
+            settle: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             fail_writes: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -765,6 +768,41 @@ impl SourceHandle {
         };
         self.shared.publish_stop(code);
         outcome
+    }
+
+    /// 提升：采集停止且排空完成后，同一句柄转为文件源（复用已结算段与采集写句柄）。
+    /// 不重开路径、不重解析；失败/丢弃路径没有结算结果，按非法状态拒绝。
+    pub fn promote(&self) -> CoreResult<()> {
+        let _life = self.lifecycle.lock().unwrap();
+        // 关闭在第一临界区已置位 cancelled，但状态尚未转 Closed：与 stop 同口径返回已关闭。
+        if self.shared.cancelled.load(Ordering::SeqCst) {
+            return Err(CoreError::new(CLOSED));
+        }
+        state::check(self.state(), Op::Promote)?;
+        let (file, path) = {
+            let g = lock_inner(&self.inner);
+            match (g.capture_file.clone(), g.capture_path.clone()) {
+                (Some(file), Some(path)) => (file, path),
+                _ => return Err(CoreError::new(INVALID_STATE)),
+            }
+        };
+        let indexer = tolerant_lock(&self.shared.settle)
+            .take()
+            .ok_or_else(|| CoreError::new(INVALID_STATE))?;
+        let payload = indexer.into_payload();
+        {
+            let mut g = lock_inner(&self.inner);
+            g.payload = Some(Arc::new(payload));
+            g.source_file = Some(file);
+            // 查询 / 装载态取页的显示与错误路径都取 request.path；采集请求该字段为空。
+            g.request.path = Some(path.to_string_lossy().to_string());
+        }
+        self.set_state(State::Loaded);
+        // 装载态读面只走 Payload；释放实时段，避免同一份列数据双份持有。
+        self.shared
+            .live
+            .publish(Vec::new(), Arc::new(LiveMeta::default()));
+        Ok(())
     }
 
     /// 关闭：丢弃未消化队列、释放源资源；不发终态事件，句柄保留至 `free_handle`。
@@ -1877,6 +1915,8 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
         shared
             .live
             .publish(indexer.frozen().to_vec(), indexer.live_meta());
+        // 停止后排空完成的定稿结果留给 promote 一次性结算；失败/丢弃不写。
+        *tolerant_lock(&shared.settle) = Some(indexer);
     }
     shared.consumer_finished();
 }

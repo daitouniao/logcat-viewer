@@ -150,6 +150,7 @@ internal static class LogcoreNative
         public HandleFn Commit { get; }
         public FeedFn Feed { get; }
         public HandleFn Stop { get; }
+        public HandleFn Promote { get; }
         public HandleFn Close { get; }
         public HandleFn Cancel { get; }
         public JsonOutFn PollEvents { get; }
@@ -178,6 +179,7 @@ internal static class LogcoreNative
             Commit = Bind<HandleFn>("logcore_commit");
             Feed = Bind<FeedFn>("logcore_feed");
             Stop = Bind<HandleFn>("logcore_stop");
+            Promote = Bind<HandleFn>("logcore_promote");
             Close = Bind<HandleFn>("logcore_close");
             Cancel = Bind<HandleFn>("logcore_cancel");
             PollEvents = Bind<JsonOutFn>("logcore_poll_events");

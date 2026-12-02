@@ -105,6 +105,9 @@ public sealed class LogcoreSource : IDisposable
     /// <summary>停止：排空队列、刷盘、发 stopped；采集文件与锁标记保留。</summary>
     public void Stop() => ThrowIfError(_native, _native.Stop(Handle));
 
+    /// <summary>提升：停止排空完成后把同一句柄转为文件源；仅「已停止」合法。</summary>
+    public void Promote() => ThrowIfError(_native, _native.Promote(Handle));
+
     /// <summary>关闭：作废未消化队列、释放源资源、不发终态事件；句柄保留至 Free。</summary>
     public void Close() => ThrowIfError(_native, _native.Close(Handle));
 

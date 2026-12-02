@@ -3596,6 +3596,169 @@ fn capture_query_and_marks_still_rejected() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// ── 采集提升为文件源 ──
+
+#[test]
+fn capture_promote_turns_into_file_source() {
+    let dir = temp_dir("capture-promote");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let lines = batch("p", 4);
+    h.feed(lines.clone()).unwrap();
+    wait_rows(&h, 4);
+    h.stop().unwrap();
+    let before_texts = page_texts(&h.page(0, 4).unwrap());
+    let before_desc = h.descriptor_json().unwrap();
+    assert!(h.query_snapshot().is_err(), "提升前查询仍拒");
+
+    h.promote().unwrap();
+    assert_eq!(h.state(), State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 4);
+    assert_eq!(
+        page_texts(&h.page(0, 4).unwrap()),
+        before_texts,
+        "提升不改变行内容"
+    );
+    let after_desc = h.descriptor_json().unwrap();
+    assert_eq!(after_desc["route"], before_desc["route"], "路由字段不变");
+    assert_eq!(
+        after_desc["loadMode"], before_desc["loadMode"],
+        "装载模式字段不变"
+    );
+    assert_eq!(after_desc["rowCount"].as_u64(), Some(4));
+    assert!(h.query_snapshot().is_ok(), "提升后查询可用");
+    assert_eq!(h.mark_count().unwrap(), 0, "标记集合初始为空");
+    h.mark(1).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    h.unmark(1).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 0);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_promote_preserves_finalized_crash_summary() {
+    let dir = temp_dir("capture-promote-crash");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_feed_lines()).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    let before = page_crash_kinds(&h.page(0, 3).unwrap());
+    assert!(before[0].is_some(), "停止后末尾崩溃头已定稿");
+    h.promote().unwrap();
+    assert_eq!(
+        page_crash_kinds(&h.page(0, 3).unwrap()),
+        before,
+        "提升复用已定稿崩溃摘要"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_promote_rejected_in_non_stopped_states() {
+    let dir = temp_dir("capture-promote-reject");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("r", 2)).unwrap();
+    wait_rows(&h, 2);
+    assert_eq!(
+        h.promote().unwrap_err().code,
+        INVALID_STATE,
+        "采集运行中拒"
+    );
+    h.stop().unwrap();
+    h.promote().unwrap();
+    assert_eq!(
+        h.promote().unwrap_err().code,
+        INVALID_STATE,
+        "重复提升拒"
+    );
+    h.close().unwrap();
+    assert_eq!(h.promote().unwrap_err().code, CLOSED, "关闭后拒");
+    drop(h);
+
+    let file = text_file(&dir, "f.log", &["11-14 12:00:01.123  1  2 I Tag: x"]);
+    let req = file_request(&file, &dir, &dir, "logcore-promote-file", "", &[], 500, "Auto");
+    let h2 = SourceHandle::plan(&req).unwrap();
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(
+        h2.promote().unwrap_err().code,
+        INVALID_STATE,
+        "文件源提升拒"
+    );
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_promote_after_write_failure_returns_failed() {
+    let dir = temp_dir("capture-promote-failed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.set_fail_writes(true);
+    h.feed(batch("x", 2)).unwrap();
+    wait_state(&h, State::Failed);
+    assert_eq!(h.promote().unwrap_err().code, FAILED);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_promote_close_deletes_capture_file() {
+    let dir = temp_dir("capture-promote-close");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("c", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.stop().unwrap();
+    let path = PathBuf::from(h.descriptor_json().unwrap()["sourcePath"].as_str().unwrap());
+    h.promote().unwrap();
+    assert!(path.exists(), "提升不删文件");
+    h.close().unwrap();
+    assert!(!path.exists(), "close 删除采集临时文件");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_promote_race_with_close_returns_closed() {
+    let dir = temp_dir("capture-promote-race");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.set_slow_consume(true);
+    h.feed(batch("z", 64)).unwrap();
+    std::thread::scope(|s| {
+        let closer = s.spawn(|| h.close().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut closed_seen = false;
+        while Instant::now() < deadline {
+            match h.promote() {
+                Err(e) if e.code == CLOSED => {
+                    closed_seen = true;
+                    break;
+                }
+                Err(e) if e.code == INVALID_STATE => std::thread::yield_now(),
+                Ok(()) => panic!("关闭期间提升不得成功"),
+                Err(e) => panic!("意外错误码 {}", e.code),
+            }
+        }
+        closer.join().unwrap();
+        assert!(
+            closed_seen || h.state() == State::Closed,
+            "关闭抢先时提升返回已关闭"
+        );
+    });
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ── 4.6 会话内标记 ──
 
 #[test]
