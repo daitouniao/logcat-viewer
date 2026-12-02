@@ -46,7 +46,11 @@ export const exportToolDescription =
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
   'tags/pids/tids/levels/minutes, markedOnly). If "filter" is omitted or empty the WHOLE ' +
   'document is exported — unlike "search"/"rows", an empty condition is intentional here, ' +
-  'not rejected. The call blocks until the export job reaches a terminal state, then returns ' +
+  'not rejected. An empty result set (0 matching rows, e.g. "markedOnly": true when the ' +
+  'document has no marks) creates the target file with 0 bytes and still completes ' +
+  'successfully — check the expected hit count first ("markedCount" via "list", or count ' +
+  'the hits with "search") before exporting. The call blocks until the export job reaches ' +
+  'a terminal state, then returns ' +
   'the target path, written row count and output byte size; progress notifications are ' +
   'emitted while waiting, and a size-threshold warning summary is included in the result ' +
   'when the output exceeds the engine threshold. Guards are enforced by the engine: target ' +

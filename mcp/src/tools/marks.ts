@@ -46,8 +46,10 @@ export const marksToolDescription =
   'are valid and follow the navigation semantics; only non-integers are rejected. ' +
   'A navigation miss returns "row": null rather than an error. Marks made here are ' +
   'visible to "rows"/"search" filters ("markedOnly") immediately; persistence to the ' +
-  'companion mark file is handled by the log engine. Use "list" for the open-time ' +
-  'restored mark count.';
+  'companion mark file is handled asynchronously by the log engine — marks become ' +
+  'restorable across sessions shortly after being written, persistence is best-effort, ' +
+  'and its failures are not reported as errors on the write itself. "list" reports the ' +
+  'same current mark total ("markedCount").';
 
 export function createMarksTool(manager: DocumentManager): {
   name: string;

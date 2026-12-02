@@ -40,14 +40,18 @@ export const searchInputSchema = z.object({
   anchor: z.number().int().optional(),
 });
 
-export const searchToolTitle = 'Count matching log rows';
+export const searchToolTitle = 'Query and locate matching log rows';
 
 export const searchToolDescription =
   'Query log rows matching a filter in the open document. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
   '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
-  '"op" combines multiple values within the column); "tags" — same shape with ' +
+  '"op" combines multiple values within the column; "case" defaults to false, i.e. ' +
+  'matching is case-insensitive by default). NOTE: "msg" matches the message body ' +
+  'column ONLY — the tag column is NOT scanned, so text that appears only in a log tag ' +
+  '(e.g. searching a tag name with "msg") yields 0 hits; search tags with the "tags" ' +
+  'condition instead; "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
   '"exclude":bool}; "levels"/"minutes" — plain numeric arrays, e.g. {"levels":[3]}; ' +
   '"markedOnly" — boolean; true matches rows marked in the document (marks restored at ' +
