@@ -718,8 +718,12 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **688/688**（串行，2026-12-02；`--workspace` 口径：core 643 + cabi 45）；
+「串行口径 N 条」。本机实测：Rust UT **730/730**（串行，2026-12-02；`--workspace` 口径：core 685 + cabi 45）；
 C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**。
+
+> 2026-12-02 **rust-core-live-filter**：Rust UT 688 → **730**（+42，全在 core：采集态查询开启与回填、
+> 增量追加与 `filter_appended` 事件、分页/定位/生命周期/提升后读取、慢消化并发取页；cabi 不变 45）。
+> 串行实测 **730/730**。C# 侧不变 **932/932**（en-US）；Next.Tests 与 MCP 零改动（实测 316/316、167/167）。
 
 > 2026-12-02 **logcore-capture-promote**：Rust UT 680 → **688**（+8：core +7——状态矩阵 `Promote` 行与逐格
 > 断言 1；采集提升 6——转文件源读面（行数/取页/查询/标记/描述符不变）、崩溃摘要保留、运行中/重复/关闭后/
@@ -799,12 +803,13 @@ C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**。
 `LogcoreUnavailableException` 明确失败，而不是静默跳过。
 
 **覆盖率**：Rust 覆盖率是独立口径（`cargo llvm-cov`），不并入 C# 的 94.26% 统计。
-本机实测（2026-11-29，串行，`rust-core-encoding-normalize` 同批重采）：行 **94.12%**（11,932 / 12,678）、
-区域 94.17%（22,701 / 24,107）、函数 93.03%（1,294 / 1,391）；新增判定与归一落在 `encoding.rs`
-（行覆盖 96.08%，102 行中 4 行未命中），导出归一在 `export.rs`（行覆盖 95.78%），缓存键编码盐在
-`sidecar.rs`（行覆盖 96.24%）。`crates/cabi/src/bin/test_proxy.rs`（测试代理入口，0%）
-与 `crates/cli/src/main.rs`（CLI 入口，0%）计入分母，剔除后库本体行覆盖 **94.80%**（11,932 / 12,586）；
-库内最低是 `winserver.rs` 78.21%（监听线程的异常分支多由代理子进程侧触发，进程内测不到）。
+本机实测（2026-12-02，串行，`rust-core-live-filter` 同批重采）：行 **94.03%**（13,040 / 13,868）、
+区域 94.07%（24,519 / 26,066）、函数 92.40%（1,411 / 1,527）；实时过滤新增面落在 `query.rs`
+（行覆盖 97.19%，采集查询数据面与读取）、`source.rs`（行覆盖 92.26%，活动查询登记与增量接入）、
+`filter.rs`（行覆盖 97.78%，段判定入口）与 `page.rs`（行覆盖 97.35%，采集查询页装配）。
+`crates/cabi/src/bin/test_proxy.rs`（测试代理入口，0%）与 `crates/cli/src/main.rs`（CLI 入口，0%）
+计入分母，剔除后库本体行覆盖 **94.66%**（13,040 / 13,776）；库内最低是 `winserver.rs` 78.21%
+（监听线程的异常分支多由代理子进程侧触发，进程内测不到）。
 采集命令：`cargo llvm-cov -- --test-threads=1`（需先 `cargo install cargo-llvm-cov` 并
 `rustup component add llvm-tools-preview`）。插桩构建把测试代理建在 cargo 的 target 目录，
 `test_proxy_exe()` 在测试可执行目录旁找不到时按 `cargo metadata` 的 `target_directory` 回退。
