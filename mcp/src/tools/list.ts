@@ -14,7 +14,7 @@ export const listOutputSchema = z.object({
       path: z.string(),
       rowCount: z.number().int().nonnegative(),
       encoding: z.string(),
-      /** 文档打开时从侧车恢复的标记行数（无恢复标记为 0）。 */
+      /** 当前标记总数：打开时从侧车恢复的标记加上本会话经 marks 写入后的实时值。 */
       markedCount: z.number().int().nonnegative(),
       identity: z.union([z.null(), z.record(z.string(), z.unknown())]),
       elapsedMs: z.number().nonnegative(),
@@ -32,14 +32,16 @@ export const listToolTitle = 'Open or inspect the log document';
  * 工具描述（面向模型）。
  *
  * UTF-8-only 与 GBK 乱码的已知行为在此如实披露（design D7）；只读边界
- * 一并声明，避免模型尝试写入类操作。
+ * 一并声明，避免模型尝试写入类操作。标记口径与 search/marks 一致：
+ * markedCount 为当前总数（打开恢复 + 本会话写入的实时回填值）。
  */
 export const listToolDescription =
   'Open a log file by absolute path and return its metadata (document id, path, total row ' +
-  'count, encoding, restored mark count, file identity), or omit "path" to inspect the ' +
-  'currently open document. The restored mark count ("markedCount") reflects rows marked in ' +
-  'a desktop shell session and persisted in the companion mark file; marks are read-only ' +
-  'here — query them with "rows" using a filter {"markedOnly": true}. Files are opened ' +
+  'count, encoding, current mark count, file identity), or omit "path" to inspect the ' +
+  'currently open document. The mark count ("markedCount") is the current total of rows ' +
+  'marked in the document — marks restored from the companion mark file at open plus any ' +
+  'marks written via the "marks" tool in this session; query them with "rows" using a ' +
+  'filter {"markedOnly": true}. Files are opened ' +
   'read-only; this tool never modifies the file. Only UTF-8 text logs are supported: ' +
   'non-UTF-8 text (e.g. GBK) opens without error but its content will show mojibake, and ' +
   'binary files are rejected. Opening a large file may take a while (progress is reported ' +

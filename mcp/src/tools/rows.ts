@@ -75,9 +75,9 @@ export const rowsToolDescription =
   '"search", including regex mode and "markedOnly"): pages over matching rows only, plus ' +
   '"hitCount" (total matches) — combine with "search" to count first, then page through ' +
   'hits by line number in either direction. "markedOnly": true matches rows marked in the ' +
-  'document; marks come from the companion mark file restored when the document was opened ' +
-  '(written by a desktop shell session — this server never writes marks). A document ' +
-  'without restorable marks yields 0 hits; check "markedCount" via "list" first. An empty ' +
+  'document; marks are the current mark set — marks restored from the companion mark file ' +
+  'at open plus marks written via the "marks" tool in this session. A document with no ' +
+  'marks yields 0 hits; check "markedCount" via "list" first. An empty ' +
   '"filter" (no valid condition) is rejected with an error rather than falling back to ' +
   'paging all rows. Each row carries its line number, level, pid/tid, tag, the raw line ' +
   'text and "marked" (whether the row carries a mark). Message text longer than the server ' +

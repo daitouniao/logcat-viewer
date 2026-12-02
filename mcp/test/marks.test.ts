@@ -231,16 +231,43 @@ describe('marks tool contract', () => {
       await initialize(server, 1);
       server.send(request(2, 'tools/list', {}));
       const response = await server.waitForResponse(2);
-      const tools = ((response.result ?? {}) as { tools?: Array<{ name: string; description: string }> }).tools ?? [];
+      const tools = ((response.result ?? {}) as {
+        tools?: Array<{ name: string; title?: string; description: string }>;
+      }).tools ?? [];
       const marks = tools.find((tool) => tool.name === 'marks');
       assert.ok(marks, 'marks 工具必须已注册');
       assert.match(marks.description, /CURRENT mark set/i);
       assert.match(marks.description, /never modified/);
+      // 持久化事实（mcp-tool-docs-sync D3）：异步落盘、尽力而为、失败不作为写入错误上报。
+      assert.match(marks.description, /asynchronously/i);
+      assert.match(marks.description, /best-effort/i);
+      assert.match(marks.description, /not reported as errors/i);
       const search = tools.find((tool) => tool.name === 'search');
       assert.ok(search, 'search 工具必须已注册');
       assert.match(search.description, /"resolve"/);
       assert.match(search.description, /marks/);
+      assert.match(search.description, /message body/i);
+      assert.match(search.description, /case-insensitive by default/i);
+      // 标题与能力一致：查询 + 定位，不再只说计数（mcp-tool-docs-sync）。
+      assert.ok(search.title, 'search 工具必须携带标题');
+      assert.doesNotMatch(search.title, /Count matching/);
       assert.doesNotMatch(search.description, /never writes marks/);
+      // list / rows 旧口径反向断言：标记来源已含会话内写入，不得再宣称只读（D5 防漂移）。
+      const list = tools.find((tool) => tool.name === 'list');
+      assert.ok(list, 'list 工具必须已注册');
+      assert.match(list.description, /marks written via the "marks" tool/i);
+      assert.match(list.description, /current total/i);
+      assert.doesNotMatch(list.description, /read-only here/);
+      assert.doesNotMatch(list.description, /never writes marks/);
+      const rows = tools.find((tool) => tool.name === 'rows');
+      assert.ok(rows, 'rows 工具必须已注册');
+      assert.match(rows.description, /marks written via the "marks" tool/i);
+      assert.doesNotMatch(rows.description, /never writes marks/);
+      // export 披露空结果集行为（D4）：0 字节文件照常完成 + 先计数引导。
+      const exportTool = tools.find((tool) => tool.name === 'export');
+      assert.ok(exportTool, 'export 工具必须已注册');
+      assert.match(exportTool.description, /0 bytes/i);
+      assert.match(exportTool.description, /"markedCount"/);
     } finally {
       server.kill();
     }

@@ -16,6 +16,7 @@ rules:
   proposal:
     - 必须显式写出范围与非目标（out of scope）
     - 存量项目：只描述 delta（ADDED/MODIFIED/REMOVED），不重述整个规范
+    - 凡变更工具能力或行为语义的 change，proposal 须列明需同步核查的对外描述面（工具描述与标题、README、相关字段注释），并确保对应描述断言测试同步更新，防止描述与行为漂移
   specs:
     - 每条需求至少一个 GIVEN/WHEN/THEN 场景
     - 禁止出现类名、文件路径等实现细节
