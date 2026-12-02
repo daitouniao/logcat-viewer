@@ -10,6 +10,14 @@ public interface IPageFetcher
     LogcorePageRow[] GetPage(long start, int count);
 }
 
+/// <summary>feed 的行数组元素（与 core 的 <c>LogcoreLine</c> 布局一致）。</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct LogcoreLine
+{
+    public IntPtr Data;
+    public UIntPtr Len;
+}
+
 /// <summary>
 /// 一个日志源句柄：plan 建句柄、commit 受理即返、结果经事件与描述读取；
 /// close 释放源资源、free 才释放句柄。页调用按调用方语义串行化（core 状态机
@@ -60,6 +68,81 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher, IMarkStore
     {
         _gate.Wait();
         try { ThrowIfError(_native, _native.Commit(Handle)); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// 采集推入（design D4）：行数组深拷贝入队即返；超单批上限整批拒绝。
+    /// 与取页 / 事件轮询共用串行门，保证 core 调用顺序。
+    /// </summary>
+    public void Feed(IReadOnlyList<byte[]> lines)
+    {
+        ArgumentNullException.ThrowIfNull(lines);
+        if (lines.Count == 0)
+        {
+            return;
+        }
+        if (lines.Count > LogcoreCaptureRequest.MaxFeedLines)
+        {
+            throw new ArgumentException(
+                $"单批推入不得超过 {LogcoreCaptureRequest.MaxFeedLines} 行", nameof(lines));
+        }
+
+        var pinned = new GCHandle[lines.Count];
+        var structs = new LogcoreLine[lines.Count];
+        GCHandle arrayHandle = default;
+        _gate.Wait();
+        try
+        {
+            for (var i = 0; i < lines.Count; i++)
+            {
+                var line = lines[i] ?? throw new ArgumentException("行不得为 null", nameof(lines));
+                pinned[i] = line.Length == 0
+                    ? default
+                    : GCHandle.Alloc(line, GCHandleType.Pinned);
+                structs[i] = new LogcoreLine
+                {
+                    Data = line.Length == 0 ? IntPtr.Zero : pinned[i].AddrOfPinnedObject(),
+                    Len = (UIntPtr)(ulong)line.Length,
+                };
+            }
+            arrayHandle = GCHandle.Alloc(structs, GCHandleType.Pinned);
+            var code = _native.Feed(
+                Handle,
+                arrayHandle.AddrOfPinnedObject(),
+                (UIntPtr)(ulong)structs.Length);
+            ThrowIfError(_native, code);
+        }
+        finally
+        {
+            if (arrayHandle.IsAllocated)
+            {
+                arrayHandle.Free();
+            }
+            foreach (var handle in pinned)
+            {
+                if (handle.IsAllocated)
+                {
+                    handle.Free();
+                }
+            }
+            _gate.Release();
+        }
+    }
+
+    /// <summary>停止：排空队列、刷盘、发 stopped；采集文件与锁标记保留。</summary>
+    public void Stop()
+    {
+        _gate.Wait();
+        try { ThrowIfError(_native, _native.Stop(Handle)); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>提升：停止排空完成后把同一句柄转为文件源；仅「已停止」合法。</summary>
+    public void Promote()
+    {
+        _gate.Wait();
+        try { ThrowIfError(_native, _native.Promote(Handle)); }
         finally { _gate.Release(); }
     }
 

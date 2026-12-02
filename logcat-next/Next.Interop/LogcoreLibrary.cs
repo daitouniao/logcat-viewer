@@ -13,6 +13,7 @@ public static class LogcoreLibrary
     // C ABI 签名（谁分配谁释放：core 分配的字符串经 FreeString 释放，页缓冲经 FreePage 释放）
     public delegate int PlanFn(IntPtr request, out IntPtr handle, out IntPtr planJson);
     public delegate int HandleFn(IntPtr handle);
+    public delegate int FeedFn(IntPtr handle, IntPtr lines, UIntPtr count);
     public delegate int JsonOutFn(IntPtr handle, out IntPtr json);
     public delegate int RowCountFn(IntPtr handle, out ulong rows);
     public delegate int PageFn(IntPtr handle, long start, long count, out IntPtr buffer, out UIntPtr length);
@@ -156,6 +157,9 @@ public sealed class Exports : IDisposable
 
     public LogcoreLibrary.PlanFn Plan { get; }
     public LogcoreLibrary.HandleFn Commit { get; }
+    public LogcoreLibrary.FeedFn Feed { get; }
+    public LogcoreLibrary.HandleFn Stop { get; }
+    public LogcoreLibrary.HandleFn Promote { get; }
     public LogcoreLibrary.HandleFn Close { get; }
     public LogcoreLibrary.JsonOutFn PollEvents { get; }
     public LogcoreLibrary.JsonOutFn GetProgress { get; }
@@ -194,6 +198,9 @@ public sealed class Exports : IDisposable
         {
             Plan = Bind<LogcoreLibrary.PlanFn>("logcore_plan");
             Commit = Bind<LogcoreLibrary.HandleFn>("logcore_commit");
+            Feed = Bind<LogcoreLibrary.FeedFn>("logcore_feed");
+            Stop = Bind<LogcoreLibrary.HandleFn>("logcore_stop");
+            Promote = Bind<LogcoreLibrary.HandleFn>("logcore_promote");
             Close = Bind<LogcoreLibrary.HandleFn>("logcore_close");
             PollEvents = Bind<LogcoreLibrary.JsonOutFn>("logcore_poll_events");
             GetProgress = Bind<LogcoreLibrary.JsonOutFn>("logcore_get_progress");

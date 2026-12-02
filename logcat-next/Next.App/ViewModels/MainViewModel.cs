@@ -1,6 +1,8 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using Avalonia.Controls;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Next.App.Localization;
 using Next.App.Services;
@@ -31,6 +33,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
     LoadProgressView? _progress;
     string? _progressPath;
 
+    readonly IAdbService _adb;
+    readonly Func<string, ICaptureSession>? _openCaptureSession;
+    CaptureController? _capture;
+    LivePageProvider? _liveProvider;
+    CaptureState _captureState = CaptureState.Idle;
+    AdbDevice? _selectedDevice;
+    string? _captureFilePath;
+    string? _openedFilePath;
+    string? _fallbackCopyPath;
+    bool _captureDeviceLost;
+    bool _followEnabled = true;
+
     /// <summary>文本条件自动生效的尾沿防抖（design D1）。</summary>
     internal const int AutoApplyDelayMilliseconds = 300;
 
@@ -51,7 +65,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         LocalizationService? localization = null,
         Func<string, IQueryPageSource>? openQuery = null,
         Func<TimeSpan, Action, IDisposable>? scheduleAutoApply = null,
-        AppLifecycle? lifecycle = null)
+        AppLifecycle? lifecycle = null,
+        IAdbService? adb = null,
+        Func<string, ICaptureSession>? openCaptureSession = null)
     {
         _loc = localization ?? LocalizationService.Instance;
         _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
@@ -61,6 +77,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _waitForMaintenance = service is null
             ? static () => Task.CompletedTask
             : service.WaitForMaintenanceAsync;
+        _adb = adb ?? new AdbService(new AdvancedAdbGateway());
+        _openCaptureSession = openCaptureSession;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -79,7 +97,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ulong TotalRows
     {
         get => _totalRows;
-        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(TextFilterEnabled)); Raise(nameof(MarksEnabled)); }
+        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(TextFilterEnabled)); Raise(nameof(MarksEnabled)); Raise(nameof(MarkedOnlyEnabled)); Raise(nameof(CanSaveAs)); }
     }
 
     /// <summary>当前视图总行数（滚动范围与命中测试依据）。</summary>
@@ -167,8 +185,74 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>当前源标记总数（「仅看标记」文案与标记计数）。</summary>
     public ulong MarkCount => _marks?.Count ?? 0;
 
-    /// <summary>标记入口、导航与「仅看标记」开关的可用性。</summary>
-    public bool MarksEnabled => HasRows && _marks is not null;
+    /// <summary>标记入口、导航与「仅看标记」开关的可用性（采集期间禁用）。</summary>
+    public bool MarksEnabled => HasRows && _marks is not null && !CaptureActive;
+
+    /// <summary>「仅看标记」复选框可用性：与标记能力同口径。</summary>
+    public bool MarkedOnlyEnabled => MarksEnabled;
+
+    /// <summary>设备下拉（只含在线设备）。</summary>
+    public ObservableCollection<AdbDevice> Devices { get; } = [];
+
+    /// <summary>当前选中设备；采集期间不可更改。</summary>
+    public AdbDevice? SelectedDevice
+    {
+        get => _selectedDevice;
+        set
+        {
+            if (ReferenceEquals(_selectedDevice, value))
+            {
+                return;
+            }
+            _selectedDevice = value;
+            Raise();
+            Raise(nameof(CanStartCapture));
+            Raise(nameof(CanClearLog));
+        }
+    }
+
+    /// <summary>采集状态机状态（design D9）。</summary>
+    public CaptureState CaptureState => _captureState;
+
+    /// <summary>启动中 / 采集中 / 停止中。</summary>
+    public bool CaptureActive =>
+        _captureState is CaptureState.Starting or CaptureState.Capturing or CaptureState.Stopping;
+
+    /// <summary>启动中或采集中（可停止）。</summary>
+    public bool IsCapturing => _captureState is CaptureState.Starting or CaptureState.Capturing;
+
+    public bool DeviceSelectionEnabled => !CaptureActive;
+
+    public bool CanStartCapture => SelectedDevice is not null && !CaptureActive;
+
+    public bool CanStopCapture => IsCapturing;
+
+    public bool CanClearLog => SelectedDevice is not null && !CaptureActive;
+
+    /// <summary>另存为：有内容且未在采集 / 收尾中。</summary>
+    public bool CanSaveAs => HasRows && !CaptureActive && (_captureFilePath is not null || _openedFilePath is not null);
+
+    /// <summary>「打开文件」入口可用性：采集期间禁用（spec 采集会话与文件视图互斥）。</summary>
+    public bool OpenEnabled => !CaptureActive;
+
+    /// <summary>采集跟随开关：上滚自动关闭，勾选后立即回到最新行并恢复跟随。</summary>
+    public bool FollowEnabled
+    {
+        get => _followEnabled;
+        set
+        {
+            if (_followEnabled == value)
+            {
+                return;
+            }
+            _followEnabled = value;
+            Raise();
+        }
+    }
+
+    /// <summary>失败兜底复制失败时允许重试。</summary>
+    public bool CaptureCanRetry =>
+        _captureState == CaptureState.Failed && !string.IsNullOrWhiteSpace(_captureFilePath);
 
     /// <summary>「仅看标记」开关状态（双向绑定）；查询由窗口点击后触发。</summary>
     public bool MarkedOnly
@@ -192,10 +276,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
 
     /// <summary>级别入口与「仅看标记」的可用性：无文档、查询进行中或采集禁用时不可用。</summary>
-    public bool FilterEnabled => HasRows && !_filter.IsFiltering;
+    public bool FilterEnabled => HasRows && !_filter.IsFiltering && !CaptureActive;
 
-    /// <summary>五个文本条件的可用性：查询进行中仍可编辑；无文档（及后续采集禁用）时不可用。</summary>
-    public bool TextFilterEnabled => HasRows;
+    /// <summary>五个文本条件的可用性：采集期间禁用；查询进行中仍可编辑。</summary>
+    public bool TextFilterEnabled => HasRows && !CaptureActive;
 
     public bool IsFiltering => _filter.IsFiltering;
 
@@ -330,6 +414,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>打开文件对话框 → 装载。窗口层提供 StorageProvider。</summary>
     public async Task OpenFileAsync(TopLevel topLevel)
     {
+        if (!OpenEnabled)
+        {
+            SetStatus("Status.OpenDisabledWhileCapturing");
+            return;
+        }
         var files = await topLevel.StorageProvider.OpenFilePickerAsync(
             new Avalonia.Platform.Storage.FilePickerOpenOptions
             {
@@ -346,6 +435,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>装载流程：plan → commit → 轮询事件至 done；错误落在状态栏（spec 数据来源不可用）。</summary>
     public async Task LoadFileAsync(string path)
     {
+        if (CaptureActive)
+        {
+            SetStatus("Status.OpenDisabledWhileCapturing");
+            return;
+        }
         // 进入源获取前等待启动维护结束（design D4/D8）：已完成时不产生额外等待，未完成时不冻结界面
         await _waitForMaintenance();
         var cts = new CancellationTokenSource();
@@ -372,6 +466,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var rows = outcome.Rows;
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                _openedFilePath = path;
+                _captureFilePath = null;
                 TotalRows = rows;
                 if (rows > 0)
                 {
@@ -408,9 +504,370 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>回车生效：返回套用 / 清除 / 无需变化 / 进行中，窗口据此决定焦点归属。</summary>
+    // ── 设备采集（design D2/D4/D9） ──
+
+    /// <summary>刷新在线设备列表；采集期间拒绝。</summary>
+    public async Task RefreshDevicesAsync()
+    {
+        if (CaptureActive)
+        {
+            return;
+        }
+        try
+        {
+            var devices = await Task.Run(() => _adb.ListOnlineDevicesAsync(CancellationToken.None));
+            var previous = SelectedDevice?.Serial;
+            Devices.Clear();
+            foreach (var device in devices)
+            {
+                Devices.Add(device);
+            }
+            SelectedDevice = Devices.FirstOrDefault(d => d.Serial == previous) ?? Devices.FirstOrDefault();
+            SetStatus(devices.Count == 0 ? "Status.NoDevices" : "Status.DevicesRefreshed", devices.Count);
+        }
+        catch (Exception error)
+        {
+            SetStatus("Status.DeviceListFailed", error.Message);
+        }
+    }
+
+    /// <summary>开始采集：结束当前文档，建 Device 源并进入实时视图。</summary>
+    public async Task StartCaptureAsync()
+    {
+        if (SelectedDevice is not { } device || CaptureActive)
+        {
+            return;
+        }
+        await Dispatcher.UIThread.InvokeAsync(() => ResetForCapture());
+        _captureDeviceLost = false;
+        SetCaptureState(CaptureState.Starting);
+        SetStatus("Status.CaptureStarting", device.Display);
+
+        var controller = new CaptureController(
+            _adb, AppStorage.Roots.TempDir, _openCaptureSession);
+        controller.Changed += OnCaptureChanged;
+        controller.StreamEnded += OnCaptureStreamEnded;
+        _capture = controller;
+        try
+        {
+            await controller.StartAsync(device.Serial);
+            await Dispatcher.UIThread.InvokeAsync(() => AttachCaptureView(controller));
+        }
+        catch (Exception error)
+        {
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                UnhookCapture(controller);
+                controller.Dispose();
+                _capture = null;
+                SetCaptureState(CaptureState.Idle);
+                SetStatus("Status.CaptureFailed", error.Message);
+            });
+        }
+    }
+
+    /// <summary>停止采集：停取流 → 推残余 → 排空 → 原地提升；零行走空闲，失败走复制兜底。</summary>
+    public async Task StopCaptureAsync()
+    {
+        var controller = _capture;
+        if (controller is null || !CanStopCapture)
+        {
+            return;
+        }
+        SetCaptureState(CaptureState.Stopping);
+        SetStatus("Status.CaptureStopping");
+        CaptureStopOutcome outcome;
+        try
+        {
+            outcome = await controller.StopAsync();
+        }
+        catch (Exception error)
+        {
+            outcome = new CaptureStopOutcome(CaptureStopResult.Failed, controller.Rows, controller.CapturePath, error);
+        }
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            switch (outcome.Result)
+            {
+                case CaptureStopResult.Promoted:
+                    FinishStopPromoted(controller, outcome);
+                    break;
+                case CaptureStopResult.Empty:
+                    FinishStopEmpty(controller);
+                    break;
+                default:
+                    _ = FinishStopFailedAsync(controller, outcome);
+                    break;
+            }
+        });
+    }
+
+    /// <summary>清空当前选中设备的日志缓冲区（显式动作，采集期间禁用）。</summary>
+    public async Task ClearLogAsync()
+    {
+        if (SelectedDevice is not { } device || CaptureActive)
+        {
+            return;
+        }
+        try
+        {
+            await Task.Run(() => _adb.ClearLogAsync(device.Serial, CancellationToken.None));
+            SetStatus("Status.ClearLogSucceeded");
+        }
+        catch (Exception error)
+        {
+            SetStatus("Status.ClearLogFailed", error.Message);
+        }
+    }
+
+    /// <summary>失败兜底复制失败后的重试入口。</summary>
+    public async Task RetryCaptureRecoveryAsync()
+    {
+        var controller = _capture;
+        if (controller is null || !CaptureCanRetry)
+        {
+            return;
+        }
+        await FinishStopFailedAsync(
+            controller,
+            new CaptureStopOutcome(CaptureStopResult.Failed, controller.Rows, controller.CapturePath, null));
+    }
+
+    /// <summary>
+    /// 另存为（design D11）：采集与收尾中禁用；提升后可用；保存先于关闭采集源。
+    /// 覆盖确认由系统保存对话框承担，取消时目标文件不变。
+    /// </summary>
+    public async Task SaveAsAsync(TopLevel topLevel)
+    {
+        if (!CanSaveAs)
+        {
+            if (CaptureActive)
+            {
+                SetStatus("Status.SaveAsDisabledWhileCapturing");
+            }
+            return;
+        }
+        var sourcePath = _captureFilePath ?? _openedFilePath;
+        if (sourcePath is null)
+        {
+            return;
+        }
+        var suggested = CaptureSaveFile.DefaultFileName(
+            SelectedDevice?.Serial ?? "device", DateTime.Now);
+        var file = await topLevel.StorageProvider.SaveFilePickerAsync(
+            new FilePickerSaveOptions
+            {
+                Title = _loc["Capture.SaveAs"],
+                SuggestedFileName = suggested,
+                DefaultExtension = "log",
+            });
+        if (file?.Path is not { } target)
+        {
+            return;
+        }
+        try
+        {
+            await CaptureSaveFile.CopyAsync(sourcePath, target.LocalPath, overwrite: true);
+            SetStatus("Status.SaveAsSucceeded", target.LocalPath);
+        }
+        catch (Exception error)
+        {
+            SetStatus("Status.SaveAsFailed", error.Message);
+        }
+    }
+
+    /// <summary>采集期间尝试标记：只提示，不改标记。</summary>
+    public void ShowMarkDisabledWhileCapturing() => SetStatus("Status.MarkDisabledWhileCapturing");
+
+    /// <summary>采集期间尝试打开文件：只提示。</summary>
+    public void ShowOpenDisabledWhileCapturing() => SetStatus("Status.OpenDisabledWhileCapturing");
+
+    void ResetForCapture()
+    {
+        CancelAutoApply();
+        var old = _source;
+        _source = null;
+        if (old is not null)
+        {
+            _ = Task.Run(() => old.Dispose());
+        }
+        _captureFilePath = null;
+        ResetForLoad();
+    }
+
+    void AttachCaptureView(CaptureController controller)
+    {
+        var session = controller.Session;
+        if (session is null)
+        {
+            SetCaptureState(CaptureState.Idle);
+            SetStatus("Status.CaptureFailed", "采集会话不可用");
+            return;
+        }
+        var live = new LivePageProvider(session, controller.Rows);
+        _liveProvider = live;
+        _fullView = live;
+        TotalRows = controller.Rows;
+        ViewRowCount = controller.Rows;
+        Provider = live;
+        SetMarks(null);
+        FollowEnabled = true;
+        SetCaptureState(CaptureState.Capturing);
+        SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", controller.Rows);
+    }
+
+    void OnCaptureChanged()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            var controller = _capture;
+            if (controller is null)
+            {
+                return;
+            }
+            if (_captureState == CaptureState.Capturing)
+            {
+                var rows = controller.Rows;
+                _liveProvider?.UpdateTotalRows(rows);
+                TotalRows = rows;
+                ViewRowCount = rows;
+                SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", rows);
+            }
+            SetCaptureState(controller.State);
+        });
+    }
+
+    void OnCaptureStreamEnded()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_capture is null)
+            {
+                return;
+            }
+            _captureDeviceLost = true;
+            _ = StopCaptureAsync();   // 掉线 / 取流结束：自动走停止收尾
+        });
+    }
+
+    void FinishStopPromoted(CaptureController controller, CaptureStopOutcome outcome)
+    {
+        var source = controller.TakePromotedSource();
+        if (source is null)
+        {
+            // 替身会话或取句柄失败：保留采集视图，状态仍记为已提升
+            SetCaptureState(CaptureState.Promoted);
+            SetStatus(_captureDeviceLost ? "Status.CaptureDeviceLostPromoted" : "Status.CapturePromoted",
+                SelectedDevice?.Display ?? "", outcome.Rows);
+            return;
+        }
+        _source = source;
+        _captureFilePath = outcome.CapturePath;
+        _openedFilePath = null;
+        _captureDeviceLost = false;
+        _liveProvider?.UpdateTotalRows(outcome.Rows);
+        TotalRows = outcome.Rows;
+        ViewRowCount = outcome.Rows;
+        SetMarks(CreateMarkController(source));
+        UnhookCapture(controller);
+        controller.Dispose();
+        _capture = null;
+        SetCaptureState(CaptureState.Promoted);
+        SetStatus("Status.CapturePromoted", SelectedDevice?.Display ?? "", outcome.Rows);
+    }
+
+    void FinishStopEmpty(CaptureController controller)
+    {
+        UnhookCapture(controller);
+        controller.Dispose();
+        _capture = null;
+        _liveProvider = null;
+        _fullView = null;
+        Provider = null;
+        TotalRows = 0;
+        ViewRowCount = 0;
+        SetMarks(null);
+        SetCaptureState(CaptureState.Idle);
+        SetStatus("Status.CaptureEmpty");
+    }
+
+    async Task FinishStopFailedAsync(CaptureController controller, CaptureStopOutcome outcome)
+    {
+        var capturePath = outcome.CapturePath;
+        if (string.IsNullOrWhiteSpace(capturePath))
+        {
+            SetCaptureState(CaptureState.Failed);
+            SetStatus("Status.CaptureFailed", outcome.Error?.Message ?? "");
+            return;
+        }
+        string? copy = null;
+        try
+        {
+            copy = await Task.Run(() => CaptureFallback.CopyToTemp(capturePath, AppStorage.Roots.TempDir));
+            var loaded = await LogFileLoader.LoadAsync(
+                copy, AppStorage.Roots, onLoaded: null, CancellationToken.None);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                _fallbackCopyPath = copy;
+                _source = loaded.Source;
+                _captureFilePath = null;
+                _openedFilePath = copy;   // 兜底副本作为当前文档，另存为仍可用
+                var provider = new LogPageProvider(loaded.Source, loaded.Rows);
+                _fullView = provider;
+                _liveProvider = null;
+                TotalRows = loaded.Rows;
+                ViewRowCount = loaded.Rows;
+                Provider = provider;
+                SetMarks(CreateMarkController(loaded.Source));
+                UnhookCapture(controller);
+                controller.Dispose();
+                _capture = null;
+                SetCaptureState(CaptureState.Failed);
+                SetStatus("Status.CaptureRecovered");
+            });
+        }
+        catch (Exception error)
+        {
+            CaptureFallback.DeleteCopy(copy);
+            SetCaptureState(CaptureState.Failed);
+            SetStatus("Status.CaptureFallbackFailed", error.Message);
+        }
+    }
+
+    void UnhookCapture(CaptureController controller)
+    {
+        controller.Changed -= OnCaptureChanged;
+        controller.StreamEnded -= OnCaptureStreamEnded;
+    }
+
+    void SetCaptureState(CaptureState state)
+    {
+        if (_captureState == state)
+        {
+            return;
+        }
+        _captureState = state;
+        Raise(nameof(CaptureState));
+        Raise(nameof(CaptureActive));
+        Raise(nameof(IsCapturing));
+        Raise(nameof(DeviceSelectionEnabled));
+        Raise(nameof(CanStartCapture));
+        Raise(nameof(CanStopCapture));
+        Raise(nameof(CanClearLog));
+        Raise(nameof(CanSaveAs));
+        Raise(nameof(OpenEnabled));
+        Raise(nameof(MarksEnabled));
+        Raise(nameof(MarkedOnlyEnabled));
+        Raise(nameof(CaptureCanRetry));
+    }
+
+
     public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow)
     {
+        if (CaptureActive)
+        {
+            return FilterAction.Unchanged;   // 采集期过滤随后续 change 接入
+        }
         _pendingAutoApply?.Dispose();
         _pendingAutoApply = null;
         var action = await _filter.ApplyAsync(anchorDocRow, TotalRows);
@@ -523,6 +980,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>切换目标行标记：返回切换后状态；无文档或失败返回 null 并落状态栏。</summary>
     public bool? ToggleMark(long docRow)
     {
+        if (CaptureActive)
+        {
+            SetStatus("Status.MarkDisabledWhileCapturing");
+            return null;
+        }
         if (_marks is not { } marks || !HasRows)
         {
             return null;
@@ -584,6 +1046,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>测试 seam：过滤状态机（不经文件装载即可驱动）。</summary>
     internal FilterController Filter => _filter;
 
+    /// <summary>测试 seam：直接切换采集状态（可用性断言）。</summary>
+    internal void SetCaptureStateForTest(CaptureState state) => SetCaptureState(state);
+
+    /// <summary>测试 seam：当前采集文件路径（另存为 / 兜底断言）。</summary>
+    internal string? CaptureFilePathForTest => _captureFilePath;
+
+    /// <summary>测试 seam：设置文档来源路径（另存为可用性断言）。</summary>
+    internal void SetPathsForTest(string? capturePath, string? openedPath)
+    {
+        _captureFilePath = capturePath;
+        _openedFilePath = openedPath;
+        Raise(nameof(CanSaveAs));
+    }
+
     /// <summary>测试 seam：直接挂载一个已装载文档的视图与可选的标记源（真实装载流程走 core）。</summary>
     internal void AttachDocumentForTest(IViewRowSource fullView, ulong rows, IMarkStore? marks = null)
     {
@@ -602,7 +1078,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
     internal void ResetForLoad()
     {
         CancelAutoApply();
+        CaptureFallback.DeleteCopy(_fallbackCopyPath);
+        _fallbackCopyPath = null;
+        _captureFilePath = null;
+        _openedFilePath = null;
+        _liveProvider = null;
+        SetCaptureState(CaptureState.Idle);
+        var retired = _fullView as IDisposable;
         _fullView = null;
+        if (retired is not null)
+        {
+            _ = Task.Run(retired.Dispose);
+        }
         _filter.Reset();
         Provider = null;
         ViewRowCount = 0;

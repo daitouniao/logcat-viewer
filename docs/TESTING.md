@@ -19,6 +19,14 @@
 > 提升被拒、停止后提升成功、提升后行数与分页可用、重复提升被拒）。全量实测 en-US **932/932**，
 > 0 警告 0 错误；主仓覆盖率未重采；Rust 侧用例见 §6。
 
+> 2026-12-03 **next-adb-capture**：Next.Tests 316 → **351**（+35：`CaptureInteropTests` 4 条请求形状与命令、
+> `CaptureIntegrationTests` 2 条真实 core 预推分页与停止提升查询、`AdbServiceTests` 5 条在线枚举 / server 自愈 /
+> 逐行取流与取消、`LivePageProviderTests` 4 条行数增长 / 512 页淘汰 / 短页不越界 / 尾页增长保内容、
+> `FollowScrollTests` 4 条贴底 / 上滚 / 回底 / 滚轮暂停、`CaptureControllerTests` 5 条状态机串行化 / 原地提升 /
+> 零行收尾、`CaptureFileTests` 5 条兜底复制与另存为、`CaptureAvailabilityTests` 6 条采集期可用性与最近文件）。
+> 全量实测 Next **351/351**、主仓 `logcat.slnx` **932/932**，均无跳过；主仓覆盖率未重采。
+> 采集期实时过滤的宿主接入顺延至后续 change，采集期间过滤入口禁用。
+
 > 2026-12-01 **next-log-crash-badges**：Next.Tests 277 → **297**（+20：`PageDecodeTests` 4 条崩溃位/类别/
 > 异常与包名解码、`CrashBadgeTests` 3 条类别到角标与令牌映射、`CrashBadgeRenderTests` 3 条渲染决策与
 > 标记共存、`CrashDetailTests` 5 条详情信息区/占位/语言切换与退订、`ColumnLayoutTests` 3 条角标槽位与

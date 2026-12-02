@@ -42,6 +42,8 @@ public partial class MainWindow : Window
     double _dragStartX;
     double _dragStartWidth;
     bool _dragChanged;
+    readonly FollowScroll _follow = new();
+    bool _captureWasActive;
 
     public MainWindow()
     {
@@ -56,6 +58,8 @@ public partial class MainWindow : Window
         Canvas.MarkView = _vm.MarkView;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
+        // 采集期间上滚立即暂停跟随：滚轮与追加贴底同时发生时会互相拉扯造成闪烁
+        Scroller.AddHandler(PointerWheelChangedEvent, OnScrollWheel, RoutingStrategies.Tunnel);
         // 滚动容器会先处理指针事件（滚动 / 焦点），用 handledEventsToo 保证仍能拿到点击做选行
         Scroller.AddHandler(PointerPressedEvent, OnLogPointerPressed,
             RoutingStrategies.Bubble, handledEventsToo: true);
@@ -91,6 +95,7 @@ public partial class MainWindow : Window
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         AppStorage.Settings.RecentFilesChanged += OnRecentFilesChanged;
         RebuildRecentMenu();
+        Opened += async (_, _) => await _vm.RefreshDevicesAsync();
     }
 
     /// <summary>表头与分隔线位置取自 ColumnLayout，与自绘列起点同源（design D1）。</summary>
@@ -430,13 +435,50 @@ public partial class MainWindow : Window
     {
         Canvas.OffsetY = Scroller.Offset.Y;
         UpdateViewport();
+        var following = _follow.Observe(Scroller.Offset.Y, MaxScroll());
+        if (following != _vm.FollowEnabled)
+        {
+            _vm.FollowEnabled = following;   // 上滚自动关、回底自动开，复选框同步
+        }
+    }
+
+    void OnScrollWheel(object? sender, PointerWheelEventArgs e)
+    {
+        if (e.Delta.Y > 0)
+        {
+            _vm.FollowEnabled = false;   // 立即关闭跟随，避免排队中的贴底把视图拽回底部
+        }
+    }
+
+    double MaxScroll() => Math.Max(0, Scroller.Extent.Height - Scroller.Viewport.Height);
+
+    /// <summary>跟随状态下列表贴底（必须在滚动范围更新后调用；已贴底时不再重复设置）。</summary>
+    void ScrollToBottom()
+    {
+        var max = MaxScroll();
+        if (Math.Abs(Scroller.Offset.Y - max) < 0.5)
+        {
+            return;
+        }
+        Scroller.Offset = new Vector(Scroller.Offset.X, max);
     }
 
     void UpdateViewport()
     {
         Canvas.ViewportHeight = Scroller.Viewport.Height;
-        // 虚拟内容高度 = 当前视图行数 × 行高（命中视图的滚动范围与命中数一致）
-        ScrollSpace.Height = _vm.ViewRowCount > 0 ? _vm.ViewRowCount * RowHeight : 0;
+        // 虚拟内容高度 = 当前视图行数 × 行高（命中视图的滚动范围与命中数一致）；
+        // 只在高度真的变化时赋值，避免每次滚动 / 追加都触发一次布局重排。
+        // 注意：初始 Height 是 NaN（Auto），NaN 比较恒为 false，必须先判 NaN 再赋值。
+        var height = _vm.ViewRowCount > 0 ? _vm.ViewRowCount * RowHeight : 0;
+        if (double.IsNaN(ScrollSpace.Height) || Math.Abs(ScrollSpace.Height - height) > 0.5)
+        {
+            ScrollSpace.Height = height;
+        }
+        // 采集视图按视口首行淘汰远期页（design D5）
+        if (_vm.Provider is LivePageProvider live)
+        {
+            live.SetViewport((long)Math.Max(0, Scroller.Offset.Y / RowHeight));
+        }
     }
 
     void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -469,7 +511,36 @@ public partial class MainWindow : Window
             _levelSuppress = true;
             _levelFlyout?.Hide();
         }
-        Dispatcher.UIThread.Post(UpdateViewport);
+        if (e.PropertyName == nameof(MainViewModel.CaptureState))
+        {
+            if (_vm.IsCapturing && !_captureWasActive)
+            {
+                _follow.Reset();
+            }
+            _captureWasActive = _vm.IsCapturing;
+        }
+        if (e.PropertyName == nameof(MainViewModel.FollowEnabled))
+        {
+            if (_vm.FollowEnabled)
+            {
+                _follow.Reset();
+                Dispatcher.UIThread.Post(ScrollToBottom, DispatcherPriority.Loaded);
+            }
+            else
+            {
+                _follow.Pause();
+            }
+        }
+        var rowsChanged = e.PropertyName is nameof(MainViewModel.ViewRowCount) or nameof(MainViewModel.CaptureState);
+        Dispatcher.UIThread.Post(() =>
+        {
+            UpdateViewport();
+            // 仅在行数增长（或采集状态切换）且仍跟随时贴底，避免其他属性变化也触发滚动
+            if (rowsChanged && _vm.IsCapturing && _follow.ShouldFollowToBottom)
+            {
+                ScrollToBottom();
+            }
+        }, DispatcherPriority.Loaded);
     }
 
     async void OnKeyDown(object? sender, KeyEventArgs e)
@@ -495,6 +566,12 @@ public partial class MainWindow : Window
         }
         if (e.Key == Key.M && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == 0)
         {
+            if (_vm.CaptureActive)
+            {
+                _vm.ShowMarkDisabledWhileCapturing();
+                e.Handled = true;
+                return;
+            }
             ToggleMarkAtTarget();
             e.Handled = true;
             return;
@@ -543,6 +620,10 @@ public partial class MainWindow : Window
     {
         if (viewRow is not { } row || !_vm.MarksEnabled || _vm.Provider is not { } provider)
         {
+            if (_vm.CaptureActive)
+            {
+                _vm.ShowMarkDisabledWhileCapturing();
+            }
             return;
         }
         _gesture.Select(row);
@@ -906,6 +987,27 @@ public partial class MainWindow : Window
     }
 
     async void OnOpenClick(object? sender, RoutedEventArgs e) => await _vm.OpenFileAsync(this);
+
+    async void OnRefreshDevicesClick(object? sender, RoutedEventArgs e) =>
+        await _vm.RefreshDevicesAsync();
+
+    async void OnStartCaptureClick(object? sender, RoutedEventArgs e)
+    {
+        _follow.Reset();
+        await _vm.StartCaptureAsync();
+    }
+
+    async void OnStopCaptureClick(object? sender, RoutedEventArgs e) =>
+        await _vm.StopCaptureAsync();
+
+    async void OnClearLogClick(object? sender, RoutedEventArgs e) =>
+        await _vm.ClearLogAsync();
+
+    async void OnSaveAsClick(object? sender, RoutedEventArgs e) =>
+        await _vm.SaveAsAsync(this);
+
+    async void OnRetryCaptureClick(object? sender, RoutedEventArgs e) =>
+        await _vm.RetryCaptureRecoveryAsync();
 
     /// <summary>
     /// 重建「最近打开」子菜单（design D5/D10）：可见性、省略与禁用都由无 UI 依赖的

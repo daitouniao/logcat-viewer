@@ -17,6 +17,7 @@
     <PackageReference Include="Avalonia" Version="11.3.23" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+    <PackageReference Include="AdvancedSharpAdbClient" Version="3.6.16" />
   </ItemGroup>
 
   <ItemGroup>

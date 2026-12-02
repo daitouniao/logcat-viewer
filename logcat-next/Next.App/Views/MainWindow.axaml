@@ -10,6 +10,12 @@
         FontSize="12">
 
   <Window.Styles>
+    <Style Selector="Button.toolbar">
+      <Setter Property="Height" Value="24" />
+      <Setter Property="MinHeight" Value="0" />
+      <Setter Property="Padding" Value="8,0" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
     <Style Selector="TextBox.invalid">
       <Setter Property="BorderBrush" Value="#D9534F" />
       <Setter Property="BorderThickness" Value="1" />
@@ -63,7 +69,7 @@
 
     <Menu DockPanel.Dock="Top">
       <MenuItem Header="{loc:Loc Key=Menu.File}">
-        <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" />
+        <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" IsEnabled="{Binding OpenEnabled}" />
         <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Language}">
@@ -76,6 +82,42 @@
         <MenuItem Header="{loc:Loc Key=Theme.System}" Tag="system" Click="OnThemeClick" />
       </MenuItem>
     </Menu>
+
+    <!-- 采集工具栏（design D9/D10）：设备下拉只含在线设备；采集期间设备选择与刷新禁用 -->
+    <Border DockPanel.Dock="Top" Background="{DynamicResource Surface.Panel}"
+            BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
+            Padding="8,4" ClipToBounds="True">
+      <StackPanel Orientation="Horizontal" Spacing="6">
+        <TextBlock Text="{loc:Loc Key=Capture.Device}" VerticalAlignment="Center"
+                   Foreground="{DynamicResource Text.Muted}" />
+        <ComboBox x:Name="DeviceCombo" Width="220" Height="24" MinHeight="0"
+                  ItemsSource="{Binding Devices}"
+                  SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
+                  IsEnabled="{Binding DeviceSelectionEnabled}">
+          <ComboBox.ItemTemplate>
+            <DataTemplate>
+              <TextBlock Text="{Binding Display}" />
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Refresh}"
+                Click="OnRefreshDevicesClick" IsEnabled="{Binding DeviceSelectionEnabled}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Start}"
+                Click="OnStartCaptureClick" IsEnabled="{Binding CanStartCapture}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Stop}"
+                Click="OnStopCaptureClick" IsEnabled="{Binding CanStopCapture}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Clear}"
+                Click="OnClearLogClick" IsEnabled="{Binding CanClearLog}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.SaveAs}"
+                Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
+        <CheckBox Content="{loc:Loc Key=Capture.Follow}" Margin="4,0,0,0"
+                  VerticalAlignment="Center"
+                  IsChecked="{Binding FollowEnabled, Mode=TwoWay}"
+                  IsVisible="{Binding CaptureActive}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Retry}"
+                Click="OnRetryCaptureClick" IsVisible="{Binding CaptureCanRetry}" />
+      </StackPanel>
+    </Border>
 
     <!-- 过滤行（design D1/D2）：位于列标题上方，各条件控件按列起点与列宽定位；
          「仅看标记」在行号列，正文框在 Message 列。位置与宽度由代码按列布局计算。
@@ -92,7 +134,7 @@
                   HorizontalAlignment="Left" VerticalAlignment="Center"
                   Height="20" MinHeight="0" MinWidth="0" Padding="0"
                   IsChecked="{Binding MarkedOnly, Mode=TwoWay}"
-                  IsEnabled="{Binding FilterEnabled}"
+                  IsEnabled="{Binding MarkedOnlyEnabled}"
                   Focusable="False"
                   ToolTip.Tip="{Binding MarkedOnlyText}"
                   Click="OnMarkedOnlyClick" />
