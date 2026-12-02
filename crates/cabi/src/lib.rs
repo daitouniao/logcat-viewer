@@ -156,6 +156,15 @@ pub extern "C" fn logcore_stop(handle: *mut SourceHandle) -> i32 {
     })
 }
 
+/// 提升：采集停止后排空完成，把同一句柄转成文件源；失败 / 重复提升按状态矩阵回码。
+#[no_mangle]
+pub extern "C" fn logcore_promote(handle: *mut SourceHandle) -> i32 {
+    guard(|| match unsafe { handle.as_ref() } {
+        Some(h) => finish(h.promote()),
+        None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn logcore_close(handle: *mut SourceHandle) -> i32 {
     guard(|| match unsafe { handle.as_ref() } {
@@ -1020,6 +1029,47 @@ mod tests {
         assert_eq!(logcore_stop(handle), OK);
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_promote_capture_to_file_source() {
+        let dir = temp_dir("ffi-promote");
+        let req = logcore_core::testutil::device_request(&dir);
+        let (code, handle, _) = plan(&req);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Running));
+        let lines: Vec<Vec<u8>> = vec![
+            b"11-14 12:00:01.123  1  2 I Tag: one".to_vec(),
+            b"11-14 12:00:01.124  1  2 I Tag: two".to_vec(),
+        ];
+        let raw: Vec<LogcoreLine> = lines
+            .iter()
+            .map(|l| LogcoreLine {
+                data: l.as_ptr(),
+                len: l.len(),
+            })
+            .collect();
+        assert_eq!(logcore_feed(handle, raw.as_ptr(), raw.len()), OK);
+        assert!(wait_until(|| {
+            let mut r = 0u64;
+            logcore_row_count(handle, &mut r) == OK && r == 2
+        }));
+        assert_eq!(logcore_promote(handle), INVALID_STATE, "采集运行中拒");
+        assert_eq!(logcore_stop(handle), OK);
+        assert_eq!(logcore_promote(handle), OK);
+        assert_eq!(handle_ref(handle).state(), State::Loaded);
+        let mut rows = 0u64;
+        assert_eq!(logcore_row_count(handle, &mut rows), OK);
+        assert_eq!(rows, 2);
+        assert_eq!(logcore_promote(handle), INVALID_STATE, "重复提升拒");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_promote(handle), CLOSED, "关闭后拒");
+        assert_eq!(logcore_free_handle(handle), OK);
+        assert_eq!(
+            logcore_promote(std::ptr::null_mut()),
+            logcore_core::error::INVALID_ARG
+        );
     }
 
     fn loaded_handle(req: &str) -> *mut SourceHandle {

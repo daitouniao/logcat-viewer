@@ -24,6 +24,7 @@ pub enum Op {
     Commit,
     Feed,
     Stop,
+    Promote,
     Close,
     PollEvents,
     GetProgress,
@@ -48,6 +49,7 @@ impl Op {
             Op::Commit => "commit",
             Op::Feed => "feed",
             Op::Stop => "stop",
+            Op::Promote => "promote",
             Op::Close => "close",
             Op::PollEvents => "poll_events",
             Op::GetProgress => "get_progress",
@@ -109,6 +111,9 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         (Stop, Running) | (Stop, Stopping) | (Stop, Stopped) => return Ok(()),
         (Stop, Failed) => FAILED,
         (Stop, _) => INVALID_STATE,
+        (Promote, Stopped) => return Ok(()),
+        (Promote, Failed) => FAILED,
+        (Promote, _) => INVALID_STATE,
         (GetProgress, _) => return Ok(()),
         (GetDescriptor, PlanReady) => INVALID_STATE,
         (GetDescriptor, _) => return Ok(()),
@@ -161,6 +166,24 @@ mod tests {
                 allowed(state, Op::Mark),
                 Some(INVALID_STATE),
                 "{state:?} 上标记仍拒"
+            );
+        }
+    }
+
+    #[test]
+    fn state_promote_only_stopped() {
+        for state in STATES {
+            let expected = match state {
+                State::Stopped => None,
+                State::Failed => Some(FAILED),
+                State::Closed => Some(CLOSED),
+                State::Poisoned => Some(HANDLE_INVALID),
+                _ => Some(INVALID_STATE),
+            };
+            assert_eq!(
+                allowed(state, Op::Promote),
+                expected,
+                "{state:?} 上 promote 判定不符"
             );
         }
     }
@@ -229,7 +252,7 @@ mod tests {
     #[test]
     fn state_matrix_matches_d23() {
         // 逐格表（D23 矩阵的完整副本，防止实现随手放宽）
-        let table: [(Op, [Option<i32>; 9]); 19] = [
+        let table: [(Op, [Option<i32>; 9]); 20] = [
             (
                 Op::Commit,
                 [None, Some(5), Some(5), Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
@@ -241,6 +264,10 @@ mod tests {
             (
                 Op::Stop,
                 [Some(5), Some(5), Some(5), None, None, None, Some(3), Some(4), Some(20)],
+            ),
+            (
+                Op::Promote,
+                [Some(5), Some(5), Some(5), Some(5), Some(5), None, Some(3), Some(4), Some(20)],
             ),
             (
                 Op::Close,

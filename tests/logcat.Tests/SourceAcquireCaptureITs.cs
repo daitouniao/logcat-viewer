@@ -377,3 +377,33 @@ internal static class CaptureFileAccess
         return reader.ReadToEnd();
     }
 }
+
+[Collection("Logcore")]
+public sealed class SourceAcquirePromoteIT : LogcoreIntegrationTest
+{
+    [Fact]
+    public void Promote_after_stop_exposes_file_source_surface()
+    {
+        var source = PlanDevice();
+        var lines = Lines(
+            "11-14 12:00:01.000  1  2 I A: one",
+            "11-14 12:00:02.000  1  2 I A: two").ToArray();
+        source.Feed(lines);
+        LogcoreTestSupport.WaitUntil(() => source.GetDescriptor().RowCount == 2);
+
+        var rejected = Assert.Throws<LogcoreException>(() => source.Promote());
+        Assert.Equal(LogcoreErrorCodes.InvalidState, rejected.Code);
+
+        source.Stop();
+        source.Promote();
+        Assert.Equal(2UL, source.RowCount());
+        var rows = source.GetPage(0, 2);
+        Assert.Equal(new[] { "one", "two" }, rows.Select(r => r.Message));
+
+        var again = Assert.Throws<LogcoreException>(() => source.Promote());
+        Assert.Equal(LogcoreErrorCodes.InvalidState, again.Code);
+
+        source.Close();
+        source.Free();
+    }
+}
