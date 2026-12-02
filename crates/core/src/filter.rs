@@ -314,11 +314,12 @@ impl CompiledFilter {
 }
 
 impl CompiledTag {
-    fn hit_ids(&self, dict: &[String]) -> HashSet<i32> {
+    fn hit_ids<S: AsRef<str>>(&self, dict: &[S]) -> HashSet<i32> {
         let mut hits = HashSet::new();
         for (id, item) in dict.iter().enumerate() {
+            let item = item.as_ref();
             let item = if self.case {
-                item.clone()
+                item.to_string()
             } else {
                 item.to_lowercase()
             };
@@ -574,6 +575,148 @@ fn contains_folded(body: &[u8], needle: &[u8]) -> bool {
     contains_bytes(folded.as_bytes(), needle)
 }
 
+/// 结构化条件预筛：类别、排除、tag、标记；正文条件由调用方按各自路径回读。
+#[allow(clippy::too_many_arguments)]
+fn precheck(
+    filter: &CompiledFilter,
+    doc_row: u32,
+    level: u8,
+    minute: u8,
+    pid: i32,
+    tid: i32,
+    tag_id: i32,
+    tag_hits: Option<&HashSet<i32>>,
+    marked_snapshot: Option<&HashSet<u32>>,
+) -> bool {
+    if let Some(levels) = &filter.levels {
+        if !levels.get(level as usize).copied().unwrap_or(false) {
+            return false;
+        }
+    }
+    if let Some(marked) = marked_snapshot {
+        if !marked.contains(&doc_row) {
+            return false;
+        }
+    }
+    if let Some((values, exclude)) = &filter.pids {
+        if values.contains(&pid) == *exclude {
+            return false;
+        }
+    }
+    if let Some((values, exclude)) = &filter.tids {
+        if values.contains(&tid) == *exclude {
+            return false;
+        }
+    }
+    if let Some(minutes) = &filter.minutes {
+        if minute >= 60 || !minutes[minute as usize] {
+            return false;
+        }
+    }
+    if let (Some(tag), Some(hits)) = (&filter.tags, tag_hits) {
+        let hit = tag_id >= 0 && hits.contains(&tag_id);
+        if hit == tag.exclude {
+            return false;
+        }
+    }
+    true
+}
+
+/// 采集快照判定：逐段按列值预筛，正文按段内偏移从采集文件回读。
+pub fn scan_live(
+    snapshot: &crate::segment::LiveSnapshot,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    encoding: Encoding,
+) -> CoreResult<Vec<u32>> {
+    scan_live_from(snapshot, 0, file, display, filter, encoding)
+}
+
+/// 只判定文档行号不小于 `from_row` 的行（增量追加用）。
+pub fn scan_live_from(
+    snapshot: &crate::segment::LiveSnapshot,
+    from_row: u64,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    encoding: Encoding,
+) -> CoreResult<Vec<u32>> {
+    let tag_hits = filter
+        .tags
+        .as_ref()
+        .map(|tag| tag.hit_ids(&snapshot.meta.tags));
+    let doc_end = snapshot
+        .segments
+        .iter()
+        .flat_map(|seg| (0..seg.row_count()).map(move |i| {
+            let offset = seg.offs[i].max(0) as u64;
+            let len = seg.lens[i].max(0) as u64;
+            offset.saturating_add(len)
+        }))
+        .max()
+        .unwrap_or(0);
+    let mut stats = ReadStats::default();
+    let mut reader = ChunkReader::new(file, DEFAULT_CHUNK_BYTES, &mut stats);
+    let mut rows = Vec::new();
+    for seg in &snapshot.segments {
+        for i in 0..seg.row_count() {
+            let row = (seg.start_row + i) as u32;
+            if (row as u64) < from_row {
+                continue;
+            }
+            let level = seg.lvls.get(i).copied().unwrap_or(0);
+            let minute = seg.minutes.get(i).copied().unwrap_or(255);
+            let pid = seg.pids.get(i).copied().unwrap_or(-1);
+            let tid = seg.tids.get(i).copied().unwrap_or(-1);
+            let tag_id = seg.tag_ids.get(i).copied().unwrap_or(-1);
+            if !precheck(
+                filter,
+                row,
+                level,
+                minute,
+                pid,
+                tid,
+                tag_id,
+                tag_hits.as_ref(),
+                None,
+            ) {
+                continue;
+            }
+            if let Some(msg) = &filter.msg {
+                let hit = if msg.always_true {
+                    true
+                } else {
+                    let offset = seg.offs.get(i).copied().unwrap_or(0).max(0) as u64;
+                    let len = seg.lens.get(i).copied().unwrap_or(0).max(0) as usize;
+                    let moff = seg.moff.get(i).copied().unwrap_or(0).max(0) as usize;
+                    if len == 0 {
+                        msg.matches(&[])
+                    } else if encoding == Encoding::Utf8 {
+                        let moff = moff.min(len);
+                        let body = reader
+                            .read(offset.saturating_add(moff as u64), len - moff, doc_end)
+                            .map_err(|e| io_error(display.to_string(), &e))?;
+                        msg.matches(body)
+                    } else {
+                        let raw = reader
+                            .read(offset, len, doc_end)
+                            .map_err(|e| io_error(display.to_string(), &e))?;
+                        let text = encoding.normalize(raw);
+                        let moff = moff.min(text.len());
+                        msg.matches(&text[moff..])
+                    }
+                };
+                if hit == msg.exclude {
+                    continue;
+                }
+            }
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
 pub fn scan(
     payload: &Payload,
     file: &File,
@@ -627,41 +770,23 @@ fn scan_inner(
     let mut rows = Vec::new();
 
     for row in 0..row_count {
-        if let Some(levels) = &filter.levels {
-            let level = payload.lvls.get(row).copied().unwrap_or(0) as usize;
-            if !levels.get(level).copied().unwrap_or(false) {
-                continue;
-            }
-        }
-        if let Some(marked) = &marked_snapshot {
-            if !marked.contains(&(row as u32)) {
-                continue;
-            }
-        }
-        if let Some((values, exclude)) = &filter.pids {
-            let pid = payload.pids.get(row).copied().unwrap_or(-1);
-            if values.contains(&pid) == *exclude {
-                continue;
-            }
-        }
-        if let Some((values, exclude)) = &filter.tids {
-            let tid = payload.tids.get(row).copied().unwrap_or(-1);
-            if values.contains(&tid) == *exclude {
-                continue;
-            }
-        }
-        if let Some(minutes) = &filter.minutes {
-            let minute = payload.minutes.get(row).copied().unwrap_or(255);
-            if minute >= 60 || !minutes[minute as usize] {
-                continue;
-            }
-        }
-        if let (Some(tag), Some(hits)) = (&filter.tags, &tag_hits) {
-            let id = payload.tag_ids.get(row).copied().unwrap_or(-1);
-            let hit = id >= 0 && hits.contains(&id);
-            if hit == tag.exclude {
-                continue;
-            }
+        let level = payload.lvls.get(row).copied().unwrap_or(0);
+        let minute = payload.minutes.get(row).copied().unwrap_or(255);
+        let pid = payload.pids.get(row).copied().unwrap_or(-1);
+        let tid = payload.tids.get(row).copied().unwrap_or(-1);
+        let tag_id = payload.tag_ids.get(row).copied().unwrap_or(-1);
+        if !precheck(
+            filter,
+            row as u32,
+            level,
+            minute,
+            pid,
+            tid,
+            tag_id,
+            tag_hits.as_ref(),
+            marked_snapshot.as_ref(),
+        ) {
+            continue;
         }
         if let Some(msg) = &filter.msg {
             let hit = if msg.always_true {
@@ -2176,6 +2301,94 @@ mod tests {
         let _ = scan(&payload, tf.file(), "page-bytes", &filter).unwrap();
         let after = page_bytes(&set, &payload, tf.file(), 0, 4);
         assert_eq!(before, after);
+    }
+
+    fn live_snapshot(data: &[u8]) -> crate::segment::LiveSnapshot {
+        let mut indexer = crate::parse::Indexer::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let nl = data[pos..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map(|i| pos + i);
+            let line_end = nl.unwrap_or(data.len());
+            let mut raw = &data[pos..line_end];
+            if raw.last() == Some(&b'\r') {
+                raw = &raw[..raw.len() - 1];
+            }
+            indexer.add_line(raw, pos as u64);
+            pos = match nl {
+                Some(n) => n + 1,
+                None => data.len(),
+            };
+        }
+        indexer.finish_pending();
+        indexer.freeze();
+        crate::segment::LiveSnapshot {
+            segments: indexer.frozen().to_vec(),
+            meta: indexer.live_meta(),
+        }
+    }
+
+    fn assert_live_matches_file(name: &str, lines: &[&str], filter_json: &str) {
+        let data = lines_data(lines);
+        let (tf, payload) = fixture(name, &data);
+        let filter = compile(filter_json);
+        let file_hits = rows(&scan(&payload, tf.file(), name, &filter).unwrap());
+        let snapshot = live_snapshot(&data);
+        let live_hits =
+            super::scan_live(&snapshot, tf.file(), name, &filter, Encoding::Utf8).unwrap();
+        assert_eq!(live_hits, file_hits, "{filter_json}");
+    }
+
+    const LIVE_LINES: [&str; 5] = [
+        "11-14 12:00:01.123  100  200 I Alpha: error token1",
+        "11-14 12:00:02.123  100  300 D Alpha: Error token2",
+        "11-14 12:00:03.123  200  200 W Beta: warn token3",
+        "11-14 12:00:04.123  200  300 E Beta: crash token4",
+        "11-14 13:05:05.123  100  200 I Gamma: error token5",
+    ];
+
+    #[test]
+    fn live_filter_matches_file_scan_categories() {
+        assert_live_matches_file(
+            "live-categories",
+            &LIVE_LINES,
+            r#"{"levels":[3],"pids":{"values":[100]},"tids":{"values":[200]},"minutes":[0]}"#,
+        );
+        assert_live_matches_file(
+            "live-categories-exclude",
+            &LIVE_LINES,
+            r#"{"pids":{"values":[100],"exclude":true},"tids":{"values":[300],"exclude":true}}"#,
+        );
+    }
+
+    #[test]
+    fn live_filter_matches_file_scan_case_exclude() {
+        assert_live_matches_file(
+            "live-case-tag",
+            &LIVE_LINES,
+            r#"{"tags":{"values":["alpha"],"match":"exact"},"msg":{"values":["error"],"exclude":true}}"#,
+        );
+        assert_live_matches_file(
+            "live-case-msg",
+            &LIVE_LINES,
+            r#"{"tags":{"values":["a"],"case":true},"msg":{"values":["Error"],"case":true,"op":"or"}}"#,
+        );
+    }
+
+    #[test]
+    fn live_filter_matches_file_scan_msg_regex() {
+        assert_live_matches_file(
+            "live-regex",
+            &LIVE_LINES,
+            r#"{"msg":{"mode":"regex","values":["tok\\d+","crash"],"op":"or","case":true}}"#,
+        );
+        assert_live_matches_file(
+            "live-regex-ci",
+            &LIVE_LINES,
+            r#"{"msg":{"mode":"regex","values":["ERR.R"],"case":false}}"#,
+        );
     }
 
     #[path = "../../filter_regex_tests.rs"]

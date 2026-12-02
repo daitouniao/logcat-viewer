@@ -269,8 +269,17 @@ impl LiveIndex {
     /// 整份替换为给定段与字典/崩溃快照并更新行数（调用方按行序传入）。
     /// 先发布快照、后发布行数：读侧按「行数 → 快照」读取时，绝不会看到行数超出可见段。
     pub fn publish(&self, segments: Vec<Arc<Segment>>, meta: Arc<LiveMeta>) {
-        let rows = segments.iter().map(|s| s.row_count() as u64).sum();
-        self.snapshot.store(Arc::new(LiveSnapshot { segments, meta }));
+        self.publish_snapshot(Arc::new(LiveSnapshot { segments, meta }));
+    }
+
+    /// 发布已装配好的快照：采集查询与源读侧共享同一份段/字典引用。
+    pub fn publish_snapshot(&self, snapshot: Arc<LiveSnapshot>) {
+        let rows = snapshot
+            .segments
+            .iter()
+            .map(|s| s.row_count() as u64)
+            .sum();
+        self.snapshot.store(snapshot);
         self.rows.store(rows, Ordering::SeqCst);
     }
 

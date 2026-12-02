@@ -16,8 +16,9 @@ use super::{
 use crate::identity::Identity;
 use crate::marks_persist;
 use crate::error::{
-    CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG, INVALID_STATE, IO_ERROR,
-    PANIC, PROXY_DISCONNECT, STOPPED, UNSUPPORTED_FORMAT,
+    BUSY, CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG, INVALID_STATE,
+    IO_ERROR, PANIC, PROXY_DISCONNECT, REGEX_INVALID, STOPPED, SUBSTR_INVALID,
+    UNSUPPORTED_FORMAT,
 };
 use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
@@ -182,6 +183,22 @@ fn exclusive_blocked(path: &Path) -> bool {
         .share_mode(0)
         .open(path)
         .is_err()
+}
+
+/// 消化闸门守卫：断言 panic 时也放行消费者，避免用例挂死。
+struct ConsumeHold<'a>(&'a SourceHandle);
+
+impl<'a> ConsumeHold<'a> {
+    fn new(h: &'a SourceHandle) -> Self {
+        h.hold_consume();
+        Self(h)
+    }
+}
+
+impl Drop for ConsumeHold<'_> {
+    fn drop(&mut self) {
+        self.0.release_consume();
+    }
 }
 
 fn stop_in_background(h: &SourceHandle) -> std::thread::JoinHandle<i32> {
@@ -3589,15 +3606,924 @@ fn capture_query_and_marks_still_rejected() {
     wait_rows(&h, 2);
     assert_eq!(h.mark(0).unwrap_err().code, INVALID_STATE);
     assert_eq!(h.unmark(0).unwrap_err().code, INVALID_STATE);
-    let q = h.query_snapshot().err().expect("采集态不开放查询");
+    let q = h.query_snapshot().err().expect("采集态不取整份装载快照");
     assert_eq!(q.code, INVALID_STATE);
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
 }
 
-// ── 采集提升为文件源 ──
+#[test]
+fn live_query_second_open_busy() {
+    let dir = temp_dir("live-busy");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("b", 2)).unwrap();
+    wait_rows(&h, 2);
+    let first = crate::query::open(&h, "{}").unwrap();
+    let err = crate::query::open(&h, "{}")
+        .err()
+        .expect("已有活动采集查询应返回 BUSY");
+    assert_eq!(err.code, BUSY);
+    drop(first);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
 
+#[test]
+fn live_query_reopen_after_free() {
+    let dir = temp_dir("live-reopen");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("r", 2)).unwrap();
+    wait_rows(&h, 2);
+    let first = crate::query::open(&h, "{}").unwrap();
+    drop(first);
+    let second = crate::query::open(&h, "{}").expect("释放后应可重新开启");
+    drop(second);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_rejects_marked_only() {
+    let dir = temp_dir("live-marked-only");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("m", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"markedOnly":true}"#)
+        .err()
+        .expect("markedOnly:true 应被拒");
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|value| value.as_str()),
+        Some("markedOnly")
+    );
+    let ok = crate::query::open(&h, "{}").expect("拒绝不占用登记位");
+    drop(ok);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_marked_only_false_absent() {
+    let dir = temp_dir("live-marked-only-false");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("f", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"markedOnly":false}"#)
+        .expect("markedOnly:false 视同未携带");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_substr_limit_applies() {
+    let dir = temp_dir("live-substr-limit");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("s", 2)).unwrap();
+    wait_rows(&h, 2);
+    let values: Vec<String> = (0..17).map(|i| format!("\"p{i}\"")).collect();
+    let json = format!(r#"{{"msg":{{"values":[{}]}}}}"#, values.join(","));
+    let err = crate::query::open(&h, &json)
+        .err()
+        .expect("超限子串应被拒");
+    assert_eq!(err.code, SUBSTR_INVALID);
+    assert_eq!(
+        err.params.get("reason").and_then(|value| value.as_str()),
+        Some("too_many")
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_regex_invalid_applies() {
+    let dir = temp_dir("live-regex-invalid");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("x", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"msg":{"mode":"regex","values":["(abc"]}}"#)
+        .err()
+        .expect("非法正则应被拒");
+    assert_eq!(err.code, REGEX_INVALID);
+    assert_eq!(
+        err.params.get("reason").and_then(|value| value.as_str()),
+        Some("syntax")
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 采集查询开启回填 ──
+
+#[test]
+fn live_query_backfill_published_rows() {
+    let dir = temp_dir("live-backfill-rows");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("b", 10)).unwrap();
+    wait_rows(&h, 10);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["b1","b3","b7"],"op":"or"}}"#)
+        .unwrap();
+    assert_eq!(q.row_count().unwrap(), 3, "回填只含命中的已发布行");
+    assert_eq!(q.live_rows_for_test(), vec![1, 3, 7], "回填结果按文档行号升序");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_backfill_identity() {
+    let dir = temp_dir("live-backfill-identity");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("i", 10)).unwrap();
+    wait_rows(&h, 10);
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert_eq!(q.row_count().unwrap(), 10);
+    assert_eq!(
+        q.live_rows_for_test(),
+        (0..10).collect::<Vec<u32>>(),
+        "空条件回填全部记录行且顺序与文档一致"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_ignores_unpublished_rows() {
+    let dir = temp_dir("live-unpublished");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let consume = ConsumeHold::new(&h);
+    h.feed(batch("z", 2)).unwrap();
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert_eq!(q.row_count().unwrap(), 2, "未发布批次不参与回填");
+    assert_eq!(q.live_rows_for_test(), vec![0, 1]);
+    consume.0.release_consume();
+    drop(consume);
+    assert!(
+        wait_until(|| q.row_count().unwrap() == 4),
+        "发布后结果应追加到 4 行"
+    );
+    assert_eq!(
+        q.live_rows_for_test(),
+        vec![0, 1, 2, 3],
+        "回填后新发布批次按文档顺序追加，不丢不重"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_invalid_filter_no_query() {
+    let dir = temp_dir("live-invalid-filter");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("f", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, "not json")
+        .err()
+        .expect("非法条件应被拒");
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|value| value.as_str()),
+        Some("filter")
+    );
+    assert!(!h.live_query_registered(), "拒绝不占用登记位");
+    let q = crate::query::open(&h, "{}").expect("拒绝后仍可正常开启");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_regex_invalid_no_query() {
+    let dir = temp_dir("live-invalid-regex");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("x", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"msg":{"mode":"regex","values":["(abc"]}}"#)
+        .err()
+        .expect("非法正则应被拒");
+    assert_eq!(err.code, REGEX_INVALID);
+    assert!(!h.live_query_registered(), "拒绝不占用登记位");
+    assert_eq!(h.state(), State::Running, "源状态不变");
+    let q = crate::query::open(&h, "{}").expect("拒绝后仍可正常开启");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_substr_invalid_no_query() {
+    let dir = temp_dir("live-invalid-substr");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("s", 2)).unwrap();
+    wait_rows(&h, 2);
+    let values: Vec<String> = (0..17).map(|i| format!("\"p{i}\"")).collect();
+    let json = format!(r#"{{"msg":{{"values":[{}]}}}}"#, values.join(","));
+    let err = crate::query::open(&h, &json)
+        .err()
+        .expect("超限子串应被拒");
+    assert_eq!(err.code, SUBSTR_INVALID);
+    assert!(!h.live_query_registered(), "拒绝不占用登记位");
+    assert_eq!(h.state(), State::Running, "源状态不变");
+    let q = crate::query::open(&h, "{}").expect("拒绝后仍可正常开启");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_concurrent_open_single_winner() {
+    let dir = temp_dir("live-concurrent-open");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("w", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.hold_backfill();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| crate::query::open(&h, "{}"));
+        assert!(
+            wait_until(|| h.backfill_started_count() > 0),
+            "首个开启应进入初始化"
+        );
+        let second = s.spawn(|| crate::query::open(&h, r#"{"pids":{"values":[1]}}"#));
+        std::thread::sleep(Duration::from_millis(20));
+        h.release_backfill();
+        let a = first.join().unwrap();
+        let b = second.join().unwrap();
+        let codes = [
+            a.as_ref().map_or_else(|err| err.code, |_| 0),
+            b.as_ref().map_or_else(|err| err.code, |_| 0),
+        ];
+        assert_eq!(codes.iter().filter(|&&code| code == 0).count(), 1, "并发开启只允许一个成功");
+        assert_eq!(codes.iter().filter(|&&code| code == BUSY).count(), 1);
+        drop(a);
+        drop(b);
+    });
+    assert!(!h.live_query_registered(), "释放后登记位清空");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_backfill_blocks_consumer_without_loss() {
+    let dir = temp_dir("live-backfill-block");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.hold_backfill();
+    std::thread::scope(|s| {
+        let opener = s.spawn(|| crate::query::open(&h, "{}"));
+        assert!(
+            wait_until(|| h.backfill_started_count() > 0),
+            "开启应进入初始化"
+        );
+        h.feed(batch("m", 3)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            h.shared.rows.load(Ordering::SeqCst),
+            2,
+            "回填期间消费者阻塞，不发布新批"
+        );
+        h.release_backfill();
+        let q = opener.join().unwrap().unwrap();
+        assert!(
+            wait_until(|| q.row_count().unwrap() == 5),
+            "回填完成后新批按序追加"
+        );
+        assert_eq!(
+            q.live_rows_for_test(),
+            vec![0, 1, 2, 3, 4],
+            "回填期间推入的批次不丢失、不重复"
+        );
+        drop(q);
+    });
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_open_close_race_returns_closed() {
+    let dir = temp_dir("live-open-close-race");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    wait_state(&h, State::Running);
+    h.hold_backfill();
+    std::thread::scope(|s| {
+        let opener = s.spawn(|| crate::query::open(&h, "{}"));
+        assert!(
+            wait_until(|| h.backfill_started_count() > 0),
+            "开启应进入初始化"
+        );
+        h.close().unwrap();
+        h.release_backfill();
+        let err = opener.join().unwrap().err().expect("回填中关闭应失败");
+        assert_eq!(err.code, CLOSED);
+    });
+    assert!(!h.live_query_registered(), "失败开启不留下登记");
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 增量追加与过滤视图变更事件 ──
+
+fn filter_events(events: &[Event]) -> Vec<(u64, u64, u64)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::FilterAppended {
+                matched_rows,
+                matched_total_rows,
+                doc_total_rows,
+            } => Some((*matched_rows, *matched_total_rows, *doc_total_rows)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn live_query_appends_batch_hits() {
+    let dir = temp_dir("live-append-hits");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0, 1]);
+    h.feed(batch("b", 2)).unwrap();
+    assert!(
+        wait_until(|| q.row_count().unwrap() == 4),
+        "新批命中应追加到结果集"
+    );
+    assert_eq!(
+        q.live_rows_for_test(),
+        vec![0, 1, 2, 3],
+        "追加保持文档行号升序，已有结果不变"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_no_match_keeps_result() {
+    let dir = temp_dir("live-no-match");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["a0"]}}"#).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0]);
+    let base = h.events_len();
+    h.feed(batch("zz", 3)).unwrap();
+    assert!(
+        wait_until(|| h.events_len() >= base + 1),
+        "新批应完成任务并发布增量事件"
+    );
+    assert_eq!(q.row_count().unwrap(), 1, "无命中批次不改变结果行数");
+    assert_eq!(q.live_rows_for_test(), vec![0]);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_stop_final_rows() {
+    let dir = temp_dir("live-stop-final");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.feed(batch("b", 3)).unwrap();
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert!(wait_until(|| q.row_count().unwrap() == 5), "排空完成后结果为终值");
+    assert_eq!(q.live_rows_for_test(), vec![0, 1, 2, 3, 4]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(q.row_count().unwrap(), 5, "终值此后不再变化");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_write_failure_stops_appending() {
+    let dir = temp_dir("live-write-failure");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.set_fail_writes(true);
+    h.feed(batch("z", 2)).unwrap();
+    wait_state(&h, State::Failed);
+    assert_eq!(q.live_rows_for_test(), vec![0, 1], "写失败批不追加");
+    assert_eq!(q.row_count().unwrap_err().code, FAILED, "失败态读取返回失败");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_event_fields() {
+    let dir = temp_dir("live-filter-event-fields");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["hit"]}}"#).unwrap();
+    let _ = h.poll_events().unwrap();
+    let base = h.events_len();
+    h.feed(batch("hit", 3)).unwrap();
+    assert!(
+        wait_until(|| h.events_len() >= base + 2),
+        "有命中批次应同时发布增量与过滤视图事件"
+    );
+    let events = h.poll_events().unwrap();
+    assert_eq!(filter_events(&events), vec![(3, 3, 5)]);
+    assert_eq!(appended(&events), vec![(3, 5)]);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_event_absent_without_matches() {
+    let dir = temp_dir("live-filter-event-absent");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["hit"]}}"#).unwrap();
+    let _ = h.poll_events().unwrap();
+    let base = h.events_len();
+    h.feed(batch("zz", 2)).unwrap();
+    assert!(wait_until(|| h.events_len() >= base + 1));
+    let events = h.poll_events().unwrap();
+    assert!(filter_events(&events).is_empty(), "无新增命中不发布事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_event_no_content() {
+    let dir = temp_dir("live-filter-event-content");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["hit"]}}"#).unwrap();
+    let _ = h.poll_events().unwrap();
+    let base = h.events_len();
+    h.feed(batch("hit", 2)).unwrap();
+    assert!(wait_until(|| h.events_len() >= base + 2));
+    let event = h
+        .poll_events()
+        .unwrap()
+        .into_iter()
+        .find(|event| matches!(event, Event::FilterAppended { .. }))
+        .expect("应有过滤视图变更事件");
+    let json = event.to_json();
+    let object = json.as_object().unwrap();
+    assert_eq!(object.len(), 4, "事件只含类型与三个计数");
+    assert_eq!(json["type"], "filter_appended");
+    assert_eq!(json["matchedRows"], 2);
+    assert_eq!(json["matchedTotalRows"], 2);
+    assert_eq!(json["docTotalRows"], 4);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_event_after_appended() {
+    let dir = temp_dir("live-filter-event-order");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["hit"]}}"#).unwrap();
+    let _ = h.poll_events().unwrap();
+    let base = h.events_len();
+    h.feed(batch("hit", 2)).unwrap();
+    assert!(wait_until(|| h.events_len() >= base + 2));
+    let events = h.poll_events().unwrap();
+    let appended_at = events
+        .iter()
+        .position(|event| matches!(event, Event::Appended { .. }))
+        .expect("应有增量事件");
+    let filter_at = events
+        .iter()
+        .position(|event| matches!(event, Event::FilterAppended { .. }))
+        .expect("应有过滤视图变更事件");
+    assert!(appended_at < filter_at, "增量事件先于过滤视图变更事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_event_absent_on_backfill() {
+    let dir = temp_dir("live-filter-event-backfill");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("hit", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["hit"]}}"#).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0, 1]);
+    let events = h.poll_events().unwrap();
+    assert!(filter_events(&events).is_empty(), "开启回填不发布事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 采集查询读取面与生命周期 ──
+
+fn page_doc_rows(buf: &[u8]) -> Vec<u32> {
+    assert_eq!(&buf[..4], b"LPAG");
+    let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    (0..rows)
+        .map(|i| {
+            let at = 36 + i * 52;
+            u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+        })
+        .collect()
+}
+
+fn page_flags(buf: &[u8]) -> Vec<u8> {
+    let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    (0..rows).map(|i| buf[36 + i * 52 + 5]).collect()
+}
+
+#[test]
+fn live_query_row_count_grows() {
+    let dir = temp_dir("live-row-count-grows");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    wait_state(&h, State::Running);
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert_eq!(q.row_count().unwrap(), 0, "开启时无已发布行");
+    h.feed(batch("a", 3)).unwrap();
+    assert!(wait_until(|| q.row_count().unwrap() == 3), "行数随发布增长");
+    h.feed(batch("b", 2)).unwrap();
+    assert!(wait_until(|| q.row_count().unwrap() == 5));
+    assert_eq!(q.live_rows_for_test(), vec![0, 1, 2, 3, 4]);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_page_forward() {
+    let dir = temp_dir("live-page-forward");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("b", 10)).unwrap();
+    wait_rows(&h, 10);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["b2","b5","b9"],"op":"or"}}"#)
+        .unwrap();
+    assert_eq!(page_doc_rows(&q.page(5, 2).unwrap()), vec![5, 9]);
+    assert_eq!(page_doc_rows(&q.page(6, 1).unwrap()), vec![9]);
+    assert_eq!(
+        page_texts(&q.page(5, 1).unwrap()),
+        vec!["11-14 12:00:01.123  1  2 I Tag: b5".to_string()]
+    );
+    assert!(page_doc_rows(&q.page(10, 2).unwrap()).is_empty());
+    assert_eq!(
+        page_doc_rows(&q.page(3, 1).unwrap()),
+        vec![5],
+        "落在两条结果之间取后一条"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_page_backward() {
+    let dir = temp_dir("live-page-backward");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("b", 10)).unwrap();
+    wait_rows(&h, 10);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["b2","b5","b9"],"op":"or"}}"#)
+        .unwrap();
+    assert_eq!(page_doc_rows(&q.page_backward(9, 2).unwrap()), vec![2, 5]);
+    assert_eq!(page_doc_rows(&q.page_backward(5, 2).unwrap()), vec![2]);
+    assert_eq!(page_doc_rows(&q.page_backward(3, 2).unwrap()), vec![2]);
+    assert!(page_doc_rows(&q.page_backward(2, 2).unwrap()).is_empty());
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_resolve() {
+    let dir = temp_dir("live-resolve");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("b", 10)).unwrap();
+    wait_rows(&h, 10);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["b2","b5","b9"],"op":"or"}}"#)
+        .unwrap();
+    assert_eq!(q.resolve(5), Some(5), "命中返回自身");
+    assert_eq!(q.resolve(3), Some(2), "取最近前一条");
+    assert_eq!(q.resolve(4), Some(5), "取最近后一条");
+    assert_eq!(q.resolve(6), Some(5), "取距离更近的前一条");
+    assert_eq!(q.resolve(7), Some(5), "距离相等取前");
+    assert_eq!(q.resolve(0), Some(2), "小于首条取首条");
+    assert_eq!(q.resolve(99), Some(9), "大于末条取末条");
+    assert_eq!(q.resolve(-1), Some(2), "负锚点取首条");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_page_marked_false() {
+    let dir = temp_dir("live-page-marked");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("m", 3)).unwrap();
+    wait_rows(&h, 3);
+    let q = crate::query::open(&h, "{}").unwrap();
+    let flags = page_flags(&q.page(0, 3).unwrap());
+    assert_eq!(flags.len(), 3);
+    assert!(flags.iter().all(|flags| flags & 0b10 == 0), "页内标记恒未标记");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_closed_returns_closed() {
+    let dir = temp_dir("live-read-closed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("c", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.close().unwrap();
+    assert_eq!(q.row_count().unwrap_err().code, CLOSED);
+    assert_eq!(q.page(0, 1).unwrap_err().code, CLOSED);
+    assert_eq!(q.page_backward(2, 1).unwrap_err().code, CLOSED);
+    drop(q);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_failed_returns_failed() {
+    let dir = temp_dir("live-read-failed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("f", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.set_fail_writes(true);
+    h.feed(batch("z", 1)).unwrap();
+    wait_state(&h, State::Failed);
+    assert_eq!(q.row_count().unwrap_err().code, FAILED);
+    assert_eq!(q.page(0, 1).unwrap_err().code, FAILED);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_poisoned_returns_20() {
+    let dir = temp_dir("live-read-poison");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("p", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.set_state(State::Poisoned);
+    assert_eq!(q.row_count().unwrap_err().code, HANDLE_INVALID);
+    assert_eq!(q.page(0, 1).unwrap_err().code, HANDLE_INVALID);
+    h.set_state(State::Running);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_read_close_race_returns_closed() {
+    let dir = temp_dir("live-read-close-race");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("r", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.hold_read();
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| q.page(0, 1));
+        assert!(
+            wait_until(|| h.read_started_count() > 0),
+            "读取应进入竞态复查点"
+        );
+        h.close().unwrap();
+        h.release_read();
+        let err = reader.join().unwrap().err().expect("关闭后读取应失败");
+        assert_eq!(err.code, CLOSED, "不返回部分页");
+    });
+    drop(q);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_survives_promote() {
+    let dir = temp_dir("live-promote");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("q", 4)).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(&h, "{}").unwrap();
+    let before = page_texts(&q.page(0, 4).unwrap());
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    h.promote().unwrap();
+    assert_eq!(h.state(), State::Loaded);
+    assert_eq!(q.row_count().unwrap(), 4, "提升后结果保持终值");
+    assert_eq!(page_texts(&q.page(0, 4).unwrap()), before, "页内容仍可读取");
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(q.row_count().unwrap(), 4, "不再增长");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_free_unregisters() {
+    let dir = temp_dir("live-free-unregister");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("u", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert!(h.live_query_registered());
+    drop(q);
+    assert!(!h.live_query_registered(), "释放查询注销登记");
+    let again = crate::query::open(&h, "{}").expect("释放后可重新开启");
+    drop(again);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_summary_finalized_after_stop() {
+    let dir = temp_dir("live-crash-final");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_feed_lines()).unwrap();
+    wait_rows(&h, 3);
+    let q = crate::query::open(&h, "{}").unwrap();
+    assert!(
+        page_crash_kinds(&q.page(0, 3).unwrap()).iter().all(Option::is_none),
+        "停止前窗口未定稿"
+    );
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let query_kinds = page_crash_kinds(&q.page(0, 3).unwrap());
+    let source_kinds = page_crash_kinds(&h.page(0, 3).unwrap());
+    assert!(query_kinds[0].is_some(), "查询页同步定稿摘要");
+    assert_eq!(query_kinds, source_kinds, "查询页与采集页崩溃摘要一致");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 并发与探针 ──
+
+#[test]
+fn live_query_page_during_feed() {
+    let dir = temp_dir("live-page-during-feed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    wait_state(&h, State::Running);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.set_slow_consume(true);
+    let mut last: i64 = -1;
+    let mut seen = 0usize;
+    std::thread::scope(|s| {
+        let feeder = s.spawn(|| {
+            for i in 0..4 {
+                h.feed(batch(&format!("f{i}"), 50)).unwrap();
+            }
+        });
+        loop {
+            let buf = q.page(last + 1, 8).unwrap();
+            let rows = page_doc_rows(&buf);
+            let published = q.row_count().unwrap();
+            if rows.is_empty() {
+                if seen == 200 {
+                    break;
+                }
+                continue;
+            }
+            assert!(rows.windows(2).all(|w| w[0] < w[1]), "页内升序");
+            assert!(
+                rows.iter().all(|&row| (row as u64) < published),
+                "不含未发布行"
+            );
+            assert_eq!(rows[0] as i64, last + 1, "页起点接续上页末行 +1，无空洞");
+            last = *rows.last().unwrap() as i64;
+            seen += rows.len();
+        }
+        feeder.join().unwrap();
+    });
+    assert_eq!(seen, 200);
+    assert_eq!(last, 199);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_feed_not_blocked_by_reads() {
+    let dir = temp_dir("live-feed-not-blocked");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 1)).unwrap();
+    wait_rows(&h, 1);
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.hold_read();
+    std::thread::scope(|s| {
+        let reader = s.spawn(|| q.page(0, 1));
+        assert!(
+            wait_until(|| h.read_started_count() > 0),
+            "读取应进入页装配"
+        );
+        h.feed(batch("b", 3)).unwrap();
+        assert!(
+            wait_until(|| h.shared.rows.load(Ordering::SeqCst) == 4),
+            "读取期间推入不被阻塞"
+        );
+        h.release_read();
+        let buf = reader.join().unwrap().expect("放行后读取成功");
+        assert_eq!(page_doc_rows(&buf), vec![0]);
+    });
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 采集提升为文件源 ──
 #[test]
 fn capture_promote_turns_into_file_source() {
     let dir = temp_dir("capture-promote");

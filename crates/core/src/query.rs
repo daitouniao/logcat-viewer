@@ -4,7 +4,7 @@
 //! 对外坐标一律为真实文档行号，结果集序号不越出本模块。
 
 use std::fs::File;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::encoding::Encoding;
 use crate::error::{CoreError, CoreResult};
@@ -12,8 +12,10 @@ use crate::filter::{self, FilterExpr};
 use crate::marks::Marks;
 use crate::page::{self, encode_page, MAX_PAGE_ROWS};
 use crate::result::ResultSet;
+use crate::segment::LiveSnapshot;
 use crate::sidecar::Payload;
-use crate::source::SourceHandle;
+use crate::source::{Shared, SourceHandle};
+use crate::state::{self, Op, State};
 
 pub struct QueryHandle {
     payload: Arc<Payload>,
@@ -22,10 +24,250 @@ pub struct QueryHandle {
     marks: Arc<Marks>,
     encoding: Encoding,
     result: Arc<ResultSet>,
+    live: Option<LiveBinding>,
+}
+
+/// 采集查询与源的绑定：释放时注销登记；读取按源状态映射错误。
+struct LiveBinding {
+    shared: Weak<Shared>,
+    token: u64,
+    query: Arc<LiveQuery>,
+}
+
+/// 采集查询数据面：开启快照 + 分块只追加的命中行号。
+pub(crate) struct LiveQuery {
+    #[allow(dead_code)]
+    filter: filter::CompiledFilter,
+    file: Arc<File>,
+    display: String,
+    encoding: Encoding,
+    data: Mutex<LiveData>,
+}
+
+struct LiveData {
+    snapshot: Arc<LiveSnapshot>,
+    chunks: Vec<Arc<[u32]>>,
+    total: usize,
+}
+
+impl LiveQuery {
+    pub(crate) fn new(
+        filter: filter::CompiledFilter,
+        snapshot: Arc<LiveSnapshot>,
+        file: Arc<File>,
+        display: String,
+        encoding: Encoding,
+        backfill: Vec<u32>,
+    ) -> Self {
+        let total = backfill.len();
+        let chunks = if backfill.is_empty() {
+            Vec::new()
+        } else {
+            vec![Arc::from(backfill.into_boxed_slice())]
+        };
+        Self {
+            filter,
+            file,
+            display,
+            encoding,
+            data: Mutex::new(LiveData {
+                snapshot,
+                chunks,
+                total,
+            }),
+        }
+    }
+
+    fn total_rows(&self) -> u64 {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        data.total as u64
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn rows_snapshot(&self) -> Vec<u32> {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        data.chunks.iter().flat_map(|chunk| chunk.iter().copied()).collect()
+    }
+
+    /// 取 `[ord_start, ord_start + count)` 的文档行号与同一时刻的快照引用。
+    fn page_docs(&self, ord_start: usize, count: usize) -> (Arc<LiveSnapshot>, Vec<u32>) {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let end = ord_start.saturating_add(count).min(data.total);
+        let docs = if ord_start >= end {
+            Vec::new()
+        } else {
+            docs_in_range(&data.chunks, ord_start, end)
+        };
+        (Arc::clone(&data.snapshot), docs)
+    }
+
+    /// 第一条文档行号不小于 `start_doc_row` 的结果序号；没有则 `None`。
+    fn forward_ord(&self, start_doc_row: u32) -> Option<usize> {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let at = ord_ge(&data.chunks, start_doc_row);
+        (at < data.total).then_some(at)
+    }
+
+    /// 文档行号严格小于 `end_doc_row` 的结果条数。
+    fn count_before(&self, end_doc_row: u32) -> usize {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        ord_ge(&data.chunks, end_doc_row)
+    }
+
+    /// 真实行 → 结果行号：命中返回该行；不命中取最近，平局取前；越界取首/末。
+    fn resolve(&self, doc_row: u32) -> Option<u32> {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if data.total == 0 {
+            return None;
+        }
+        let at = ord_ge(&data.chunks, doc_row);
+        if at == data.total {
+            return row_at(&data.chunks, data.total - 1);
+        }
+        let next = row_at(&data.chunks, at)?;
+        if next == doc_row {
+            return Some(next);
+        }
+        if at == 0 {
+            return Some(next);
+        }
+        let prev = row_at(&data.chunks, at - 1)?;
+        if next - doc_row < doc_row - prev {
+            Some(next)
+        } else {
+            Some(prev)
+        }
+    }
+
+    /// 把一次新发布快照并入查询：只判定快照中尚未见过的文档行，命中追加为一块。
+    pub(crate) fn append_snapshot(
+        &self,
+        snapshot: Arc<LiveSnapshot>,
+    ) -> CoreResult<AppendOutcome> {
+        let from = {
+            let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            doc_rows(&data.snapshot)
+        };
+        let hits = filter::scan_live_from(
+            &snapshot,
+            from,
+            &self.file,
+            &self.display,
+            &self.filter,
+            self.encoding,
+        )?;
+        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let doc_total = doc_rows(&snapshot);
+        if doc_total >= from {
+            data.snapshot = snapshot;
+        }
+        let matched = hits.len();
+        if matched > 0 {
+            data.chunks.push(Arc::from(hits.into_boxed_slice()));
+            data.total += matched;
+        }
+        Ok(AppendOutcome {
+            matched,
+            matched_total: data.total as u64,
+            doc_total,
+        })
+    }
+}
+
+pub(crate) struct AppendOutcome {
+    pub matched: usize,
+    pub matched_total: u64,
+    pub doc_total: u64,
+}
+
+/// 结果序号 `[start, end)` 的文档行号（跨块拼接）。
+fn docs_in_range(chunks: &[Arc<[u32]>], start: usize, end: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(end - start);
+    let mut base = 0;
+    for chunk in chunks {
+        let len = chunk.len();
+        if base >= end {
+            break;
+        }
+        if base + len > start {
+            let from = start.saturating_sub(base);
+            let to = (end - base).min(len);
+            out.extend_from_slice(&chunk[from..to]);
+        }
+        base += len;
+    }
+    out
+}
+
+/// 第一条不小于 `row` 的结果序号（可能等于总条数）。
+fn ord_ge(chunks: &[Arc<[u32]>], row: u32) -> usize {
+    let mut base = 0;
+    for chunk in chunks {
+        if chunk.last().is_some_and(|&last| last < row) {
+            base += chunk.len();
+            continue;
+        }
+        return base + chunk.partition_point(|&value| value < row);
+    }
+    base
+}
+
+fn row_at(chunks: &[Arc<[u32]>], ord: usize) -> Option<u32> {
+    let mut base = 0;
+    for chunk in chunks {
+        if ord < base + chunk.len() {
+            return Some(chunk[ord - base]);
+        }
+        base += chunk.len();
+    }
+    None
+}
+
+fn doc_rows(snapshot: &LiveSnapshot) -> u64 {
+    snapshot
+        .segments
+        .iter()
+        .map(|seg| seg.row_count() as u64)
+        .sum()
+}
+
+impl QueryHandle {
+    pub(crate) fn live(shared: Weak<Shared>, token: u64, query: Arc<LiveQuery>) -> Self {
+        Self {
+            payload: Arc::new(Payload::default()),
+            file: Arc::clone(&query.file),
+            display: query.display.clone(),
+            marks: Arc::new(Marks::new()),
+            encoding: query.encoding,
+            result: Arc::new(ResultSet::identity(0)),
+            live: Some(LiveBinding {
+                shared,
+                token,
+                query,
+            }),
+        }
+    }
+}
+
+impl Drop for QueryHandle {
+    fn drop(&mut self) {
+        if let Some(binding) = self.live.take() {
+            if let Some(shared) = binding.shared.upgrade() {
+                shared.release_live_query(binding.token);
+            }
+        }
+    }
 }
 
 /// 开启查询：状态门禁先于过滤条件校验；扫描在调用线程同步完成。
 pub fn open(source: &SourceHandle, filter_json: &str) -> CoreResult<QueryHandle> {
+    state::check(source.state(), Op::OpenQuery)?;
+    if matches!(
+        source.state(),
+        State::Running | State::Stopping | State::Stopped
+    ) {
+        return source.open_live_query(filter_json);
+    }
     let (payload, file, display, marks, encoding) = source.query_snapshot()?;
     let compiled = FilterExpr::from_json(filter_json)?.compile()?;
     let result = filter::scan(&payload, &file, &display, &compiled, Some(&marks), encoding)?;
@@ -36,16 +278,58 @@ pub fn open(source: &SourceHandle, filter_json: &str) -> CoreResult<QueryHandle>
         marks,
         encoding,
         result: Arc::new(result),
+        live: None,
     })
 }
 
 impl QueryHandle {
-    pub fn row_count(&self) -> u64 {
-        self.result.len() as u64
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn live_rows_for_test(&self) -> Vec<u32> {
+        self.live
+            .as_ref()
+            .map(|binding| binding.query.rows_snapshot())
+            .unwrap_or_default()
+    }
+
+    /// 采集查询按源状态映射读取错误；文件查询恒可读。
+    fn check_live(&self) -> CoreResult<Option<&LiveBinding>> {
+        let Some(binding) = self.live.as_ref() else {
+            return Ok(None);
+        };
+        let Some(shared) = binding.shared.upgrade() else {
+            return Err(CoreError::new(crate::error::CLOSED));
+        };
+        match shared.state() {
+            State::Closed => Err(CoreError::new(crate::error::CLOSED)),
+            State::Failed => Err(CoreError::new(crate::error::FAILED)),
+            State::Poisoned => Err(CoreError::new(crate::error::HANDLE_INVALID)),
+            _ => Ok(Some(binding)),
+        }
+    }
+
+    fn wait_live_read_gate(&self) {
+        if let Some(shared) = self
+            .live
+            .as_ref()
+            .and_then(|binding| binding.shared.upgrade())
+        {
+            shared.wait_read_gate();
+        }
+    }
+
+    pub fn row_count(&self) -> CoreResult<u64> {
+        match self.check_live()? {
+            Some(binding) => Ok(binding.query.total_rows()),
+            None => Ok(self.result.len() as u64),
+        }
     }
 
     /// 定位最近结果行并返回其**文档行号**；空结果集返回 `None`，负锚点取首条。
     pub fn resolve(&self, doc_row: i64) -> Option<u32> {
+        if let Some(binding) = &self.live {
+            let anchor = if doc_row < 0 { 0 } else { doc_row as u32 };
+            return binding.query.resolve(anchor);
+        }
         if self.result.is_empty() {
             return None;
         }
@@ -60,6 +344,37 @@ impl QueryHandle {
     /// 向后取页：`start` 为真实文档行号，页首取文档行号不小于 `start` 的第一条结果。
     /// 负起点先于条数归因；条数为零或起点越界返回空页。
     pub fn page(&self, start: i64, count: i64) -> CoreResult<Vec<u8>> {
+        if let Some(binding) = self.check_live()? {
+            if start < 0 {
+                return Err(CoreError::invalid_arg("start"));
+            }
+            if count < 0 || count as usize > MAX_PAGE_ROWS {
+                return Err(CoreError::invalid_arg("count"));
+            }
+            if count == 0 {
+                return Ok(encode_page(&[], 0));
+            }
+            let Ok(start) = u32::try_from(start) else {
+                return Ok(encode_page(&[], 0));
+            };
+            let Some(ord) = binding.query.forward_ord(start) else {
+                return Ok(encode_page(&[], 0));
+            };
+            let (snapshot, docs) = binding.query.page_docs(ord, count as usize);
+            let bytes = page::read_page_bytes_live_doc_rows(
+                &docs,
+                &snapshot.segments,
+                &snapshot.meta,
+                &binding.query.file,
+                &binding.query.display,
+                binding.query.encoding,
+                ord,
+            )?;
+            self.wait_live_read_gate();
+            // 读取期间源被关闭：按竞态复查返回已关闭，不返回部分页。
+            self.check_live()?;
+            return Ok(bytes);
+        }
         if start < 0 {
             return Err(CoreError::invalid_arg("start"));
         }
@@ -89,6 +404,9 @@ impl QueryHandle {
 
     /// 导出：在查询结果集上发起异步写盘作业（见 `export` 模块）。
     pub fn export(&self, path: &str, overwrite: bool) -> CoreResult<crate::export::ExportJob> {
+        if self.live.is_some() {
+            return Err(CoreError::new(crate::error::INVALID_STATE));
+        }
         crate::export::begin(self, path, overwrite)
     }
 
@@ -108,6 +426,39 @@ impl QueryHandle {
     /// 向上取页：`end` 为排他终点（真实文档行号），取终点前最近 `count` 条，页内升序。
     /// 不足 `count` 时返回全部；终点之前无结果返回空页。
     pub fn page_backward(&self, end: i64, count: i64) -> CoreResult<Vec<u8>> {
+        if let Some(binding) = self.check_live()? {
+            if end < 0 {
+                return Err(CoreError::invalid_arg("end"));
+            }
+            if count < 0 || count as usize > MAX_PAGE_ROWS {
+                return Err(CoreError::invalid_arg("count"));
+            }
+            if count == 0 {
+                return Ok(encode_page(&[], 0));
+            }
+            let before = if end > u32::MAX as i64 {
+                binding.query.total_rows() as usize
+            } else {
+                binding.query.count_before(end as u32)
+            };
+            if before == 0 {
+                return Ok(encode_page(&[], 0));
+            }
+            let start = before.saturating_sub(count as usize);
+            let (snapshot, docs) = binding.query.page_docs(start, before - start);
+            let bytes = page::read_page_bytes_live_doc_rows(
+                &docs,
+                &snapshot.segments,
+                &snapshot.meta,
+                &binding.query.file,
+                &binding.query.display,
+                binding.query.encoding,
+                start,
+            )?;
+            self.wait_live_read_gate();
+            self.check_live()?;
+            return Ok(bytes);
+        }
         if end < 0 {
             return Err(CoreError::invalid_arg("end"));
         }
@@ -205,6 +556,7 @@ mod tests {
             marks,
             encoding,
             result: Arc::new(ResultSet::from_rows(doc_rows, doc_count)),
+            live: None,
         }
     }
 
@@ -246,14 +598,14 @@ mod tests {
         let f = Fixture::new("q-identity", &lines());
         let query = open(&f.source, "{}").unwrap();
         assert_eq!(*query.result, ResultSet::identity(3));
-        assert_eq!(query.row_count(), 3);
+        assert_eq!(query.row_count().unwrap(), 3);
     }
 
     #[test]
     fn query_open_filtered_row_count() {
         let f = Fixture::new("q-filtered", &lines());
         let query = open(&f.source, r#"{"pids":{"values":[100]}}"#).unwrap();
-        assert_eq!(query.row_count(), 2);
+        assert_eq!(query.row_count().unwrap(), 2);
     }
 
     #[test]
@@ -280,7 +632,7 @@ mod tests {
             .unwrap();
         assert_eq!(err.code, REGEX_INVALID, "句柄状态不因一次拒绝而变");
         let after = open(&f.source, r#"{"msg":{"mode":"regex","values":["o"]}}"#).unwrap();
-        assert_eq!(after.row_count(), 2);
+        assert_eq!(after.row_count().unwrap(), 2);
     }
 
     #[test]
@@ -296,27 +648,27 @@ mod tests {
         );
         assert!(err.params.get("field").is_none(), "规模拒绝不带 field");
         let after = open(&f.source, r#"{"msg":{"values":["one"]}}"#).unwrap();
-        assert_eq!(after.row_count(), 1, "句柄状态不因一次拒绝而变");
+        assert_eq!(after.row_count().unwrap(), 1, "句柄状态不因一次拒绝而变");
     }
 
     #[test]
     fn query_open_within_substr_limit_builds_result() {
         let f = Fixture::new("q-substr-within-limit", &lines());
         let query = open(&f.source, r#"{"msg":{"values":["one","two"],"op":"or"}}"#).unwrap();
-        assert_eq!(query.row_count(), 2);
+        assert_eq!(query.row_count().unwrap(), 2);
     }
 
     #[test]
     fn query_open_valid_regex_builds_result() {
         let f = Fixture::new("q-regex-valid", &lines());
         let query = open(&f.source, r#"{"msg":{"mode":"regex","values":["on|wo"]}}"#).unwrap();
-        assert_eq!(query.row_count(), 2);
+        assert_eq!(query.row_count().unwrap(), 2);
         let query = open(
             &f.source,
             r#"{"msg":{"mode":"regex","values":["three"],"case":true}}"#,
         )
         .unwrap();
-        assert_eq!(query.row_count(), 1);
+        assert_eq!(query.row_count().unwrap(), 1);
     }
 
     #[test]
@@ -563,9 +915,9 @@ mod tests {
     fn query_survives_source_close() {
         let f = Fixture::new("q-survive-close", &ten_lines());
         let query = open(&f.source, r#"{"pids":{"values":[100]}}"#).unwrap();
-        assert_eq!(query.row_count(), 10);
+        assert_eq!(query.row_count().unwrap(), 10);
         f.source.close().unwrap();
-        assert_eq!(query.row_count(), 10, "源关闭后查询仍可读");
+        assert_eq!(query.row_count().unwrap(), 10, "源关闭后查询仍可读");
         assert_eq!(query.resolve(5), Some(5));
         assert_eq!(page_rows_of(&query.page(0, 2).unwrap()), vec![0, 1]);
     }
@@ -574,7 +926,7 @@ mod tests {
     fn query_open_empty_document() {
         let f = Fixture::new("q-empty-doc", &[]);
         let query = open(&f.source, "{}").unwrap();
-        assert_eq!(query.row_count(), 0);
+        assert_eq!(query.row_count().unwrap(), 0);
         assert_eq!(query.resolve(0), None);
         let buf = query.page(0, 10).unwrap();
         assert!(page_rows_of(&buf).is_empty());
@@ -650,7 +1002,7 @@ mod tests {
         let filter = r#"{"pids":{"values":[100]}}"#;
         let one = open(&f.source, filter).unwrap();
         let two = open(&f.source, filter).unwrap();
-        assert_eq!(one.row_count(), two.row_count());
+        assert_eq!(one.row_count().unwrap(), two.row_count().unwrap());
         assert_eq!(one.page(2, 3).unwrap(), two.page(2, 3).unwrap());
     }
 
@@ -659,9 +1011,9 @@ mod tests {
         let f = Fixture::new("q-two", &lines());
         let one = open(&f.source, r#"{"pids":{"values":[100]}}"#).unwrap();
         let two = open(&f.source, r#"{"pids":{"values":[200]}}"#).unwrap();
-        assert_eq!(one.row_count(), 2);
-        assert_eq!(two.row_count(), 1);
-        assert_eq!(one.row_count(), 2, "两个查询互不影响");
+        assert_eq!(one.row_count().unwrap(), 2);
+        assert_eq!(two.row_count().unwrap(), 1);
+        assert_eq!(one.row_count().unwrap(), 2, "两个查询互不影响");
     }
 
     fn flags_of(buf: &[u8], record: usize) -> u8 {

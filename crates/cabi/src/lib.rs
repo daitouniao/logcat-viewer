@@ -498,8 +498,13 @@ pub extern "C" fn logcore_query_row_count(query: *mut QueryHandle, out_rows: *mu
         if out_rows.is_null() {
             return record(CoreError::invalid_arg("out"));
         }
-        unsafe { *out_rows = q.row_count() };
-        OK
+        match q.row_count() {
+            Ok(rows) => {
+                unsafe { *out_rows = rows };
+                OK
+            }
+            Err(e) => record(e),
+        }
     })
 }
 

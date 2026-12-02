@@ -86,7 +86,8 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         (_, Poisoned) => HANDLE_INVALID,
         (RowCount, Loaded | Running | Stopping | Stopped)
         | (Page, Loaded | Running | Stopping | Stopped)
-        | (OpenQuery, Loaded) => return Ok(()),
+        // 查询按源类型在开启入口细分：Loaded 走文件源路径，采集三态走实时路径。
+        | (OpenQuery, Loaded | Running | Stopping | Stopped) => return Ok(()),
         (RowCount, _) | (Page, _) | (OpenQuery, _) => INVALID_STATE,
         (Mark, Loaded)
         | (Unmark, Loaded)
@@ -158,11 +159,6 @@ mod tests {
             assert_eq!(allowed(state, Op::RowCount), None, "{state:?} 上读行数放行");
             assert_eq!(allowed(state, Op::Page), None, "{state:?} 上取页放行");
             assert_eq!(
-                allowed(state, Op::OpenQuery),
-                Some(INVALID_STATE),
-                "{state:?} 上查询仍拒"
-            );
-            assert_eq!(
                 allowed(state, Op::Mark),
                 Some(INVALID_STATE),
                 "{state:?} 上标记仍拒"
@@ -189,17 +185,37 @@ mod tests {
     }
 
     #[test]
-    fn state_open_query_only_loaded() {
-        for state in STATES {
-            if state == State::Loaded {
-                assert_eq!(allowed(state, Op::OpenQuery), None, "Loaded 放行");
-            } else if state == State::Closed {
-                assert_eq!(allowed(state, Op::OpenQuery), Some(CLOSED));
-            } else if state == State::Poisoned {
-                assert_eq!(allowed(state, Op::OpenQuery), Some(HANDLE_INVALID));
-            } else {
-                assert_eq!(allowed(state, Op::OpenQuery), Some(INVALID_STATE));
-            }
+    fn state_open_query_capture_states() {
+        for state in [State::Running, State::Stopping, State::Stopped] {
+            assert_eq!(
+                allowed(state, Op::OpenQuery),
+                None,
+                "{state:?} 上采集查询放行"
+            );
+        }
+    }
+
+    #[test]
+    fn state_open_query_file_source_unchanged() {
+        for state in [
+            State::PlanReady,
+            State::Committing,
+            State::Loaded,
+            State::Failed,
+            State::Closed,
+            State::Poisoned,
+        ] {
+            let expected = match state {
+                State::Loaded => None,
+                State::Closed => Some(CLOSED),
+                State::Poisoned => Some(HANDLE_INVALID),
+                _ => Some(INVALID_STATE),
+            };
+            assert_eq!(
+                allowed(state, Op::OpenQuery),
+                expected,
+                "文件源口径：{state:?} 上查询判定不符"
+            );
         }
     }
 
@@ -303,7 +319,7 @@ mod tests {
             ),
             (
                 Op::OpenQuery,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Mark,

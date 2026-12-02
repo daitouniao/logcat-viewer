@@ -151,6 +151,43 @@ pub fn read_page_bytes_live(
     Ok(encode_page(&entries, ord_start as u32))
 }
 
+/// 采集态：按给定文档行集合（须严格升序）装配一页并编码。
+/// 用于采集查询的结果集取页；标记恒未标记，崩溃摘要取自同一快照。
+pub fn read_page_bytes_live_doc_rows(
+    doc_rows: &[u32],
+    segments: &[Arc<Segment>],
+    meta: &LiveMeta,
+    file: &File,
+    display: &str,
+    encoding: Encoding,
+    ord_start: usize,
+) -> CoreResult<Vec<u8>> {
+    let mut entries = Vec::with_capacity(doc_rows.len());
+    for &doc_row in doc_rows {
+        let mut rows = live_page_rows(segments, meta, doc_row as usize, 1);
+        let row = rows
+            .pop()
+            .ok_or_else(|| io_error(display.to_string(), &std::io::Error::from(std::io::ErrorKind::UnexpectedEof)))?;
+        if row.doc_row != doc_row {
+            return Err(io_error(
+                display.to_string(),
+                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            ));
+        }
+        let (off, len) = live_row_slice(segments, doc_row as usize).ok_or_else(|| {
+            io_error(
+                display.to_string(),
+                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            )
+        })?;
+        let mut raw = vec![0u8; len];
+        crate::identity::read_exact_at(file, &mut raw, off)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
+    }
+    Ok(encode_page(&entries, ord_start as u32))
+}
+
 fn segment_index(segments: &[Arc<Segment>], row: usize) -> usize {
     segments
         .partition_point(|s| s.start_row <= row)

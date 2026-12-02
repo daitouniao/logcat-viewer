@@ -37,7 +37,7 @@ use crate::proxy::{self, ProxyLease};
 use crate::request::{self, Kind, Mode, Request};
 use crate::result::ResultSet;
 use crate::route;
-use crate::segment::{LineFeeder, LiveIndex, LiveMeta, Segment, Store};
+use crate::segment::{LineFeeder, LiveIndex, LiveMeta, LiveSnapshot, Segment, Store};
 use crate::sidecar::{CacheStore, Header, Payload};
 use crate::state::{self, Op, State};
 
@@ -45,7 +45,55 @@ pub const MAX_FEED_LINES: usize = 65536;
 
 type Batch = Vec<Vec<u8>>;
 
-struct Shared {
+/// 采集查询登记：空 / 初始化中（回填） / 活动三态；同一源至多一个活动查询。
+#[derive(Default)]
+pub(crate) struct LiveQueryRegistry {
+    slot: Mutex<LiveQuerySlot>,
+    next_token: AtomicU64,
+}
+
+#[derive(Default)]
+enum LiveQuerySlot {
+    #[default]
+    Empty,
+    Initializing(u64),
+    Active(u64, Arc<crate::query::LiveQuery>),
+}
+
+impl LiveQueryRegistry {
+    /// 占用空位并持有登记锁直到回填完成；初始化中或活动时返回 `BUSY`。
+    fn begin(&self) -> CoreResult<(MutexGuard<'_, LiveQuerySlot>, u64)> {
+        let mut slot = tolerant_lock(&self.slot);
+        match &*slot {
+            LiveQuerySlot::Empty => {
+                let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
+                *slot = LiveQuerySlot::Initializing(token);
+                Ok((slot, token))
+            }
+            _ => Err(CoreError::new(crate::error::BUSY)),
+        }
+    }
+
+    /// 消费者在冻结/发布下一批前取登记锁：回填期间阻塞等待。
+    fn lock_publish(&self) -> MutexGuard<'_, LiveQuerySlot> {
+        tolerant_lock(&self.slot)
+    }
+
+    /// 查询释放：清掉与 token 匹配的活动位。
+    fn release(&self, token: u64) {
+        let mut slot = tolerant_lock(&self.slot);
+        if matches!(&*slot, LiveQuerySlot::Active(current, _) if *current == token) {
+            *slot = LiveQuerySlot::Empty;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn is_empty(&self) -> bool {
+        matches!(&*tolerant_lock(&self.slot), LiveQuerySlot::Empty)
+    }
+}
+
+pub(crate) struct Shared {
     state: AtomicU8,
     progress: Progress,
     events: EventQueue,
@@ -65,6 +113,7 @@ struct Shared {
     live: LiveIndex,
     /// 正常排空后保留的已定稿索引器：仅 `promote` 取走结算为 `Payload`。
     settle: Mutex<Option<Indexer>>,
+    live_query: LiveQueryRegistry,
     #[cfg(any(test, feature = "test-support"))]
     fail_writes: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -87,6 +136,24 @@ struct Shared {
     panic_in_pending_save: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     panic_in_marks_writer: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    backfill_gate: Mutex<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    backfill_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    consume_gate: Mutex<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    consume_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    publish_attempts: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    backfill_started: AtomicU64,
+    #[cfg(any(test, feature = "test-support"))]
+    read_gate: Mutex<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    read_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    read_started: AtomicU64,
 }
 
 impl Shared {
@@ -108,6 +175,7 @@ impl Shared {
             drain_sync: Mutex::new(()),
             live: LiveIndex::new(),
             settle: Mutex::new(None),
+            live_query: LiveQueryRegistry::default(),
             #[cfg(any(test, feature = "test-support"))]
             fail_writes: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -130,7 +198,29 @@ impl Shared {
             panic_in_pending_save: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             panic_in_marks_writer: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            backfill_gate: Mutex::new(true),
+            #[cfg(any(test, feature = "test-support"))]
+            backfill_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            consume_gate: Mutex::new(true),
+            #[cfg(any(test, feature = "test-support"))]
+            consume_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            publish_attempts: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            backfill_started: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            read_gate: Mutex::new(true),
+            #[cfg(any(test, feature = "test-support"))]
+            read_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            read_started: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn state(&self) -> State {
+        state_from(self.state.load(Ordering::SeqCst))
     }
 
     fn consumer_finished(&self) {
@@ -231,6 +321,89 @@ impl Shared {
             crate::segment::FIRST_CHUNK_BYTES,
             crate::segment::STEADY_CHUNK_BYTES,
         )
+    }
+
+    pub(crate) fn release_live_query(&self, token: u64) {
+        self.live_query.release(token);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_backfill(&self) {
+        *self.backfill_gate.lock().unwrap() = false;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_backfill(&self) {
+        *self.backfill_gate.lock().unwrap() = true;
+        self.backfill_cv.notify_all();
+    }
+
+    fn wait_backfill_gate(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut open = self.backfill_gate.lock().unwrap();
+            while !*open {
+                open = self.backfill_cv.wait(open).unwrap();
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_consume(&self) {
+        *self.consume_gate.lock().unwrap() = false;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_consume(&self) {
+        *self.consume_gate.lock().unwrap() = true;
+        self.consume_cv.notify_all();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_read(&self) {
+        *self.read_gate.lock().unwrap() = false;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_read(&self) {
+        *self.read_gate.lock().unwrap() = true;
+        self.read_cv.notify_all();
+    }
+
+    pub(crate) fn wait_read_gate(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.read_started.fetch_add(1, Ordering::SeqCst);
+            let mut open = self.read_gate.lock().unwrap();
+            while !*open {
+                open = self.read_cv.wait(open).unwrap();
+            }
+        }
+    }
+
+    fn wait_consume_gate(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut open = self.consume_gate.lock().unwrap();
+            while !*open {
+                open = self.consume_cv.wait(open).unwrap();
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn publish_attempts(&self) -> u64 {
+        self.publish_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn mark_backfill_started(&self) {
+        self.backfill_started.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn backfill_started_count(&self) -> u64 {
+        self.backfill_started.load(Ordering::SeqCst)
     }
 }
 
@@ -904,7 +1077,8 @@ impl SourceHandle {
         Ok(payload.row_count() as u64)
     }
 
-    /// 查询开启取装载快照：状态门禁走 `Op::OpenQuery`，返回共享索引、只读源句柄与实时标记集合。
+    /// 文件源查询开启取装载快照：状态门禁走 `Op::OpenQuery`，返回共享索引、只读源句柄与实时标记集合。
+    /// 采集三态的查询开启由实时路径承接，不取整份 `Payload`。
     pub(crate) fn query_snapshot(
         &self,
     ) -> CoreResult<(Arc<Payload>, Arc<File>, String, Arc<Marks>, Encoding)> {
@@ -920,6 +1094,63 @@ impl SourceHandle {
             .ok_or_else(|| CoreError::new(INVALID_STATE))?;
         let display = g.request.path.clone().unwrap_or_default();
         Ok((payload, file, display, Arc::clone(&self.marks), g.encoding))
+    }
+
+    /// 采集态查询开启：登记占位后固定当次发布快照；回填与增量由 `LiveQuery` 承接。
+    pub(crate) fn open_live_query(
+        &self,
+        filter_json: &str,
+    ) -> CoreResult<crate::query::QueryHandle> {
+        state::check(self.state(), Op::OpenQuery)?;
+        let expr = crate::filter::FilterExpr::from_json(filter_json)?;
+        if expr.marked_only == Some(true) {
+            return Err(CoreError::invalid_arg("markedOnly"));
+        }
+        let compiled = expr.compile()?;
+        let (mut slot, token) = self.shared.live_query.begin()?;
+        let opened = (|| {
+            let (file, display, encoding) = {
+                let g = self.inner.lock().unwrap();
+                match (g.capture_file.clone(), g.capture_path.clone()) {
+                    (Some(file), Some(path)) => {
+                        (file, path.to_string_lossy().to_string(), g.encoding)
+                    }
+                    _ => return Err(self.current_state_error()),
+                }
+            };
+            let snapshot = self.shared.live.snapshot();
+            #[cfg(any(test, feature = "test-support"))]
+            self.shared.mark_backfill_started();
+            self.shared.wait_backfill_gate();
+            let hits = crate::filter::scan_live(&snapshot, &file, &display, &compiled, encoding)?;
+            if self.shared.cancelled.load(Ordering::SeqCst) {
+                return Err(CoreError::new(CLOSED));
+            }
+            match self.state() {
+                State::Running | State::Stopping | State::Stopped => {}
+                State::Closed => return Err(CoreError::new(CLOSED)),
+                State::Failed => return Err(CoreError::new(FAILED)),
+                State::Poisoned => return Err(CoreError::new(HANDLE_INVALID)),
+                _ => return Err(CoreError::new(INVALID_STATE)),
+            }
+            let live = Arc::new(crate::query::LiveQuery::new(
+                compiled, snapshot, file, display, encoding, hits,
+            ));
+            *slot = LiveQuerySlot::Active(token, Arc::clone(&live));
+            let handle = crate::query::QueryHandle::live(
+                Arc::downgrade(&self.shared),
+                token,
+                live,
+            );
+            Ok(handle)
+        })();
+        if opened.is_err() {
+            if matches!(&*slot, LiveQuerySlot::Initializing(current) if *current == token) {
+                *slot = LiveQuerySlot::Empty;
+            }
+        }
+        drop(slot);
+        opened
     }
 
     /// 取页（布局 v1 字节）：状态门禁先于参数校验；条数上限 `MAX_PAGE_ROWS`。
@@ -1146,6 +1377,46 @@ impl SourceHandle {
 
     pub fn segment_count(&self) -> usize {
         self.shared.live.segment_count()
+    }
+
+    pub fn hold_consume(&self) {
+        self.shared.hold_consume();
+    }
+
+    pub fn release_consume(&self) {
+        self.shared.release_consume();
+    }
+
+    pub fn hold_backfill(&self) {
+        self.shared.hold_backfill();
+    }
+
+    pub fn release_backfill(&self) {
+        self.shared.release_backfill();
+    }
+
+    pub fn publish_attempts(&self) -> u64 {
+        self.shared.publish_attempts()
+    }
+
+    pub fn hold_read(&self) {
+        self.shared.hold_read();
+    }
+
+    pub fn release_read(&self) {
+        self.shared.release_read();
+    }
+
+    pub fn read_started_count(&self) -> u64 {
+        self.shared.read_started.load(Ordering::SeqCst)
+    }
+
+    pub fn live_query_registered(&self) -> bool {
+        !self.shared.live_query.is_empty()
+    }
+
+    pub fn backfill_started_count(&self) -> u64 {
+        self.shared.backfill_started_count()
     }
 
     pub fn has_source_handle(&self) -> bool {
@@ -1848,6 +2119,7 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
         if shared.slow_consume.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
+        shared.wait_consume_gate();
 
         let mut write_failed = None;
         for line in &batch {
@@ -1881,13 +2153,24 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
         }
 
         // 每批冻结并发布段与字典：采集在途也可按行快照读取与取页。
+        // 登记锁保证开启回填与发布互斥；活动查询在同一临界区内完成增量判定。
+        #[cfg(test)]
+        shared.publish_attempts.fetch_add(1, Ordering::SeqCst);
+        let publish_gate = shared.live_query.lock_publish();
         indexer.freeze();
-        shared
-            .live
-            .publish(indexer.frozen().to_vec(), indexer.live_meta());
+        let snapshot = Arc::new(LiveSnapshot {
+            segments: indexer.frozen().to_vec(),
+            meta: indexer.live_meta(),
+        });
+        shared.live.publish_snapshot(Arc::clone(&snapshot));
         let rows = indexer.row_count();
         shared.rows.store(rows, Ordering::SeqCst);
         shared.doc_size.store(written, Ordering::SeqCst);
+        let mut filter_outcome = None;
+        if let LiveQuerySlot::Active(_, query) = &*publish_gate {
+            filter_outcome = query.append_snapshot(snapshot).ok();
+        }
+        drop(publish_gate);
         {
             // 与 stop 的「入排空快照」互斥：本批要么计入快照，要么计入排空 value。
             let _drain = shared.drain_sync.lock().unwrap();
@@ -1906,15 +2189,33 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
             });
             prev_rows = rows;
         }
+        // 过滤视图变更事件先于本批其他交付跟在增量事件之后，且只含计数。
+        if let Some(outcome) = filter_outcome {
+            if outcome.matched > 0 {
+                shared.events.push(Event::FilterAppended {
+                    matched_rows: outcome.matched as u64,
+                    matched_total_rows: outcome.matched_total,
+                    doc_total_rows: outcome.doc_total,
+                });
+            }
+        }
     }
     // 正常排空（未写失败、未被丢弃）才定稿末尾崩溃头并重发快照（D7）；
     // 失败/关闭路径保留最后一次成功批的快照。
     if !failed && !shared.discard.load(Ordering::SeqCst) {
+        let publish_gate = shared.live_query.lock_publish();
         indexer.finish_pending();
         indexer.freeze();
-        shared
-            .live
-            .publish(indexer.frozen().to_vec(), indexer.live_meta());
+        let snapshot = Arc::new(LiveSnapshot {
+            segments: indexer.frozen().to_vec(),
+            meta: indexer.live_meta(),
+        });
+        shared.live.publish_snapshot(Arc::clone(&snapshot));
+        // 定稿快照同批同步到活动查询（崩溃摘要与采集页一致，D6）。
+        if let LiveQuerySlot::Active(_, query) = &*publish_gate {
+            let _ = query.append_snapshot(snapshot);
+        }
+        drop(publish_gate);
         // 停止后排空完成的定稿结果留给 promote 一次性结算；失败/丢弃不写。
         *tolerant_lock(&shared.settle) = Some(indexer);
     }

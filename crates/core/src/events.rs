@@ -120,6 +120,11 @@ pub enum Event {
         rows: u64,
         total_rows: u64,
     },
+    FilterAppended {
+        matched_rows: u64,
+        matched_total_rows: u64,
+        doc_total_rows: u64,
+    },
     Warning {
         kind: &'static str,
         params: Value,
@@ -147,6 +152,16 @@ impl Event {
                 "rows": rows,
                 "totalRows": total_rows,
             }),
+            Event::FilterAppended {
+                matched_rows,
+                matched_total_rows,
+                doc_total_rows,
+            } => json!({
+                "type": "filter_appended",
+                "matchedRows": matched_rows,
+                "matchedTotalRows": matched_total_rows,
+                "docTotalRows": doc_total_rows,
+            }),
             Event::Warning { kind, params } => json!({
                 "type": "warning",
                 "kind": kind,
@@ -166,6 +181,7 @@ impl Event {
         match self {
             Event::Stage { .. } => "stage",
             Event::Appended { .. } => "appended",
+            Event::FilterAppended { .. } => "filter_appended",
             Event::Warning { .. } => "warning",
             Event::Stopped => "stopped",
             Event::Done => "done",
@@ -224,14 +240,26 @@ mod tests {
             rows: 5,
             total_rows: 15,
         };
+        let filter_appended = Event::FilterAppended {
+            matched_rows: 3,
+            matched_total_rows: 13,
+            doc_total_rows: 15,
+        };
         let error = Event::Error(
             CoreError::new(DIRECT_OPEN_FAILED)
                 .with("path", Value::from("C:\\a.log"))
                 .with("osError", Value::from(2)),
         );
-        let json = events_json(&[stage, appended, Event::Stopped, Event::Done, error]);
+        let json = events_json(&[
+            stage,
+            appended,
+            filter_appended,
+            Event::Stopped,
+            Event::Done,
+            error,
+        ]);
         let arr = json.as_array().unwrap();
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 6);
         assert_eq!(arr[0]["type"], "stage");
         assert_eq!(arr[0]["stage"], "Indexing");
         assert_eq!(arr[0]["value"], 10);
@@ -239,11 +267,15 @@ mod tests {
         assert_eq!(arr[1]["type"], "appended");
         assert_eq!(arr[1]["rows"], 5);
         assert_eq!(arr[1]["totalRows"], 15);
-        assert_eq!(arr[2], json!({"type":"stopped"}));
-        assert_eq!(arr[3], json!({"type":"done"}));
-        assert_eq!(arr[4]["type"], "error");
-        assert_eq!(arr[4]["code"], DIRECT_OPEN_FAILED);
-        assert_eq!(arr[4]["params"]["path"], "C:\\a.log");
+        assert_eq!(arr[2]["type"], "filter_appended");
+        assert_eq!(arr[2]["matchedRows"], 3);
+        assert_eq!(arr[2]["matchedTotalRows"], 13);
+        assert_eq!(arr[2]["docTotalRows"], 15);
+        assert_eq!(arr[3], json!({"type":"stopped"}));
+        assert_eq!(arr[4], json!({"type":"done"}));
+        assert_eq!(arr[5]["type"], "error");
+        assert_eq!(arr[5]["code"], DIRECT_OPEN_FAILED);
+        assert_eq!(arr[5]["params"]["path"], "C:\\a.log");
     }
 
     #[test]
@@ -316,10 +348,16 @@ mod tests {
     }
 
     #[test]
-    fn event_types_are_six() {
+    fn event_types_are_seven() {
         let kinds = [
             Event::Stage { stage: Stage::Opening, value: 0, total: None }.kind(),
             Event::Appended { rows: 1, total_rows: 1 }.kind(),
+            Event::FilterAppended {
+                matched_rows: 1,
+                matched_total_rows: 1,
+                doc_total_rows: 1,
+            }
+            .kind(),
             Event::Warning { kind: "marksPersistFailed", params: json!({}) }.kind(),
             Event::Stopped.kind(),
             Event::Done.kind(),
@@ -327,7 +365,15 @@ mod tests {
         ];
         assert_eq!(
             kinds,
-            ["stage", "appended", "warning", "stopped", "done", "error"]
+            [
+                "stage",
+                "appended",
+                "filter_appended",
+                "warning",
+                "stopped",
+                "done",
+                "error"
+            ]
         );
     }
 
