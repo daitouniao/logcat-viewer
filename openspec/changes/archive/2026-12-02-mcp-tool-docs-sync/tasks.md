@@ -17,7 +17,7 @@
 
 ## 4. 收口
 
-- [ ] 4.1 wt 合入目标分支：`git merge wt/mcp-tool-docs-sync` 合入 master（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`，本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm test` 通过、合入提交在位
+- [x] 4.1 wt 合入目标分支：`git merge wt/mcp-tool-docs-sync` 合入 master（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`，本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm test` 通过、合入提交在位
 
 ## Workflow follow-up
 
