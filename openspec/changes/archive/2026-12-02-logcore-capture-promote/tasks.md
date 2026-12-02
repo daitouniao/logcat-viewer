@@ -34,7 +34,7 @@
 
 ## 6. 合入
 
-- [ ] 6.1 将 `wt/logcore-capture-promote` 合入 `master`，合入后主仓全量测试无新增失败
+- [x] 6.1 将 `wt/logcore-capture-promote` 合入 `master`，合入后主仓全量测试无新增失败
 
 ## Workflow follow-up
 
