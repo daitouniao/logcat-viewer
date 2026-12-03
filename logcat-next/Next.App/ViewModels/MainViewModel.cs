@@ -56,6 +56,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     readonly Func<Task> _waitForMaintenance;
 
+    readonly Func<string, IQueryPageSource> _openQueryForExport;
+    bool _exportActive;
+    (long Written, long Total)? _exportProgress;
+    CancellationTokenSource? _exportCts;
+    bool _hasSelection;
+
     /// <summary>
     /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
     /// 缺省在已装载源上开启真实查询。防抖调度器同样可注入，缺省不排程（无窗口环境）。
@@ -79,6 +85,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             : service.WaitForMaintenanceAsync;
         _adb = adb ?? new AdbService(new AdvancedAdbGateway());
         _openCaptureSession = openCaptureSession;
+        _openQueryForExport = openQuery ?? OpenQueryFromSource;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -127,6 +134,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 {
                     return template;
                 }
+            }
+            if (_exportProgress is { } exportProgress)
+            {
+                return string.Format(_loc["Export.Progress"], exportProgress.Written, exportProgress.Total);
             }
             if (_filter.HasError && FilterErrorText is { } error)
             {
@@ -188,8 +199,42 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>标记入口、导航与「仅看标记」开关的可用性（采集期间禁用）。</summary>
     public bool MarksEnabled => HasRows && _marks is not null && !CaptureActive;
 
-    /// <summary>「仅看标记」复选框可用性：与标记能力同口径。</summary>
-    public bool MarkedOnlyEnabled => MarksEnabled;
+    /// <summary>「仅看标记」复选框可用性：与标记能力同口径，导出中冻结过滤边界。</summary>
+    public bool MarkedOnlyEnabled => MarksEnabled && !ExportActive;
+
+    /// <summary>装载渐进进行中（导出门控；与状态栏装载进度同源）。</summary>
+    public bool IsLoading => _progress is not null;
+
+    /// <summary>导出进行中（发起 → 终态复位，design D6）。</summary>
+    public bool ExportActive => _exportActive;
+
+    /// <summary>画布是否存在选中行（窗口在选择变化时回填，导出门控用）。</summary>
+    public bool HasSelection
+    {
+        get => _hasSelection;
+        private set
+        {
+            if (_hasSelection == value)
+            {
+                return;
+            }
+            _hasSelection = value;
+            Raise();
+            Raise(nameof(CanExportSelection));
+        }
+    }
+
+    /// <summary>窗口在选择变化时回填选中状态。</summary>
+    internal void SetSelectionState(bool hasSelection) => HasSelection = hasSelection;
+
+    /// <summary>导出进度快照（状态栏文案用；null = 非导出中）。</summary>
+    internal (long Written, long Total)? ExportProgressSnapshot => _exportProgress;
+
+    /// <summary>「导出标记行」可用性（spec 导出入口与门控：采集 / 装载 / 导出中均置灰）。</summary>
+    public bool CanExportMarked => MarkCount > 0 && !CaptureActive && !IsLoading && !ExportActive;
+
+    /// <summary>「导出选择行」可用性（spec 导出入口与门控：采集 / 装载 / 导出中均置灰）。</summary>
+    public bool CanExportSelection => HasSelection && !CaptureActive && !IsLoading && !ExportActive;
 
     /// <summary>设备下拉（只含在线设备）。</summary>
     public ObservableCollection<AdbDevice> Devices { get; } = [];
@@ -232,8 +277,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>另存为：有内容且未在采集 / 收尾中。</summary>
     public bool CanSaveAs => HasRows && !CaptureActive && (_captureFilePath is not null || _openedFilePath is not null);
 
-    /// <summary>「打开文件」入口可用性：采集期间禁用（spec 采集会话与文件视图互斥）。</summary>
-    public bool OpenEnabled => !CaptureActive;
+    /// <summary>「打开文件」入口可用性：采集与导出期间禁用（spec 采集会话与文件视图互斥、导出入口与门控）。</summary>
+    public bool OpenEnabled => !CaptureActive && !ExportActive;
 
     /// <summary>采集跟随开关：上滚自动关闭，勾选后立即回到最新行并恢复跟随。</summary>
     public bool FollowEnabled
@@ -276,10 +321,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
 
     /// <summary>级别入口与「仅看标记」的可用性：无文档、查询进行中或采集禁用时不可用。</summary>
-    public bool FilterEnabled => HasRows && !_filter.IsFiltering && !CaptureActive;
+    public bool FilterEnabled => HasRows && !_filter.IsFiltering && !CaptureActive && !ExportActive;
 
     /// <summary>五个文本条件的可用性：采集期间禁用；查询进行中仍可编辑。</summary>
-    public bool TextFilterEnabled => HasRows && !CaptureActive;
+    public bool TextFilterEnabled => HasRows && !CaptureActive && !ExportActive;
 
     public bool IsFiltering => _filter.IsFiltering;
 
@@ -678,6 +723,182 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>采集期间尝试标记：只提示，不改标记。</summary>
     public void ShowMarkDisabledWhileCapturing() => SetStatus("Status.MarkDisabledWhileCapturing");
+
+    /// <summary>测试 seam：导出目标路径覆盖（跳过保存对话框）；返回 null 视为用户取消。</summary>
+    internal Func<string, string?>? ExportTargetOverride;
+
+    /// <summary>导出进度放行的最小间隔（毫秒）。</summary>
+    internal const int ExportProgressIntervalMilliseconds = 200;
+
+    /// <summary>
+    /// 「导出标记行…」（design D2）：门控 → markedOnly 查询快照（core 规范：装载中开查询
+    /// 被拒，装载期入口已置灰）→ 保存对话框 → 后台导出。查询句柄随导出终态释放。
+    /// </summary>
+    public async Task ExportMarkedAsync(TopLevel topLevel)
+    {
+        if (!CanExportMarked)
+        {
+            return;
+        }
+        IQueryPageSource query;
+        try
+        {
+            query = _openQueryForExport(FilterKeywords.BuildPayload([], markedOnly: true));
+        }
+        catch (Exception error)
+        {
+            SetStatus("Export.OpenQueryFailed", error.Message);
+            return;
+        }
+        var total = query.RowCount;
+        if (total == 0)
+        {
+            FreeQueryQuietly(query);
+            SetStatus("Export.NothingToExport");
+            return;
+        }
+        var target = await PickExportTargetAsync(SuggestedExportName(SourcePathForName, marked: true), topLevel);
+        if (target is null)
+        {
+            FreeQueryQuietly(query);
+            return;
+        }
+        await RunExportAsync(
+            new RowSetExporter(new FileExportGateway()),
+            [new ExportRowRange(0, (long)total)],
+            new MarkedRowExportSource(query),
+            target,
+            total,
+            query);
+    }
+
+    /// <summary>
+    /// 「导出选择行…」（design D3）：区间快照由窗口在触发时刻固定后传入，与 Ctrl+C 同源；
+    /// 视图取行源引用一并传入（导出中过滤已冻结，引用保持有效）。
+    /// </summary>
+    internal async Task ExportSelectionAsync(
+        TopLevel topLevel,
+        IReadOnlyList<ExportRowRange> ranges,
+        IViewRowSource viewSource)
+    {
+        if (!CanExportSelection || ranges.Count == 0)
+        {
+            return;
+        }
+        var target = await PickExportTargetAsync(SuggestedExportName(SourcePathForName, marked: false), topLevel);
+        if (target is null)
+        {
+            return;
+        }
+        var total = 0L;
+        foreach (var range in ranges)
+        {
+            total += range.Count;
+        }
+        await RunExportAsync(
+            new RowSetExporter(new FileExportGateway()),
+            ranges,
+            new ViewRowExportSource(viewSource),
+            target,
+            (ulong)total,
+            null);
+    }
+
+    /// <summary>取消进行中的导出（状态栏取消入口）。</summary>
+    public void CancelExport() => _exportCts?.Cancel();
+
+    internal async Task RunExportAsync(
+        RowSetExporter exporter,
+        IReadOnlyList<ExportRowRange> ranges,
+        IExportRowSource source,
+        string targetPath,
+        ulong total,
+        object? queryLease)
+    {
+        _exportActive = true;
+        _exportProgress = (0, (long)total);
+        _exportCts = new CancellationTokenSource();
+        RaiseExportGates();
+        RowExportResult result;
+        try
+        {
+            var throttle = new ExportProgressThrottle(ExportProgressIntervalMilliseconds);
+            var cts = _exportCts;
+            // 整体放后台线程：标记源取页是同步 native 调用，不得阻塞 UI（design D5）
+            result = await Task.Run(() => exporter.ExportAsync(
+                ranges,
+                source,
+                targetPath,
+                (written, totalRows) =>
+                {
+                    if (!throttle.TryNext(written, totalRows, out _))
+                    {
+                        return;
+                    }
+                    _exportProgress = (written, totalRows);
+                    Raise(nameof(StatusText));
+                },
+                cts.Token)).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (queryLease is IDisposable disposable)
+            {
+                try { disposable.Dispose(); } catch { /* 释放失败不影响终态 */ }
+            }
+        }
+        _exportActive = false;
+        _exportProgress = null;
+        _exportCts.Dispose();
+        _exportCts = null;
+        RaiseExportGates();
+        switch (result.Outcome)
+        {
+            case RowExportOutcome.Completed:
+                SetStatus("Export.Completed", result.WrittenRows, result.TargetPath);
+                break;
+            case RowExportOutcome.Cancelled:
+                SetStatus("Export.Cancelled", result.WrittenRows);
+                break;
+            default:
+                SetStatus("Export.Failed", result.Error ?? "");
+                break;
+        }
+    }
+
+    internal async Task<string?> PickExportTargetAsync(string suggested, TopLevel topLevel)
+    {
+        if (ExportTargetOverride is { } overridePath)
+        {
+            return overridePath(suggested);
+        }
+        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = _loc["Export.SaveAsTitle"],
+            SuggestedFileName = suggested,
+            DefaultExtension = "log",
+            FileTypeChoices =
+            [
+                new FilePickerFileType(_loc["Export.FileTypeLog"]) { Patterns = ["*.log", "*.txt"] },
+            ],
+        });
+        return file?.Path.LocalPath;
+    }
+
+    /// <summary>默认导出文件名（design D8）：源文件名 + 范围后缀。</summary>
+    internal static string SuggestedExportName(string? sourcePath, bool marked) =>
+        $"{(string.IsNullOrWhiteSpace(sourcePath) ? "logcat" : Path.GetFileNameWithoutExtension(sourcePath))}_{(marked ? "marked" : "selected")}";
+
+    string? SourcePathForName => _captureFilePath ?? _openedFilePath;
+
+    static void FreeQueryQuietly(IQueryPageSource query)
+    {
+        if (query is IDisposable disposable)
+        {
+            try { disposable.Dispose(); } catch { /* 释放失败不影响提示路径 */ }
+        }
+    }
+
 
     /// <summary>采集期间尝试打开文件：只提示。</summary>
     public void ShowOpenDisabledWhileCapturing() => SetStatus("Status.OpenDisabledWhileCapturing");
@@ -1168,6 +1389,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _progress = view;
         _progressPath = path;
         Raise(nameof(StatusText));
+        RaiseExportGates(); // IsLoading 翻转（装载开始 / 进度）联动导出门控
     }
 
     void SetStatus(string key, params object?[] args)
@@ -1177,6 +1399,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _statusKey = key;
         _statusArgs = args;
         Raise(nameof(StatusText));
+        RaiseExportGates(); // IsLoading / ExportActive 随终态文案翻转（装载完成、导出终态）
+    }
+
+    void RaiseExportGates()
+    {
+        Raise(nameof(IsLoading));
+        Raise(nameof(ExportActive));
+        Raise(nameof(CanExportMarked));
+        Raise(nameof(CanExportSelection));
+        Raise(nameof(OpenEnabled));
+        Raise(nameof(FilterEnabled));
+        Raise(nameof(TextFilterEnabled));
+        Raise(nameof(MarkedOnlyEnabled));
     }
 
     /// <summary>清除过滤后消息区回到装载完成信息（spec 清除过滤与恢复位置）。</summary>

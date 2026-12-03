@@ -42,11 +42,35 @@ public class LocalizationTests
         Assert.Equal(zh.Keys.OrderBy(k => k, StringComparer.Ordinal), en.Keys.OrderBy(k => k, StringComparer.Ordinal));
     }
 
+    /// <summary>导出键双语在位（§一.4 口径：双语各断言，防单边漏键）。</summary>
+    [Fact]
+    public void ExportKeysExistInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
+        string[] keys =
+        [
+            "Menu.ExportMarked", "Menu.ExportSelected", "Export.SaveAsTitle", "Export.FileTypeLog",
+            "Export.Progress", "Export.Completed", "Export.Cancelled", "Export.Failed",
+            "Export.OpenQueryFailed", "Export.NothingToExport", "Status.ExportCancel",
+        ];
+        foreach (var key in keys)
+        {
+            Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
+            Assert.True(en.ContainsKey(key), $"en 缺 {key}");
+        }
+        Assert.StartsWith("导出标记行", zh["Menu.ExportMarked"]);
+        Assert.StartsWith("Export Marked", en["Menu.ExportMarked"]);
+        Assert.StartsWith("正在导出", zh["Export.Progress"]);
+        Assert.StartsWith("Exporting", en["Export.Progress"]);
+        Assert.StartsWith("已导出", zh["Export.Completed"]);
+        Assert.StartsWith("Exported", en["Export.Completed"]);
+    }
+
     /// <summary>占位符索引集合一致（{0:N0} 与 {0} 视为同一索引），避免格式错位。</summary>
     [Fact]
     public void PlaceholdersMatch()
-    {
-        var (zh, en) = RealStrings();
+    {        var (zh, en) = RealStrings();
         foreach (var (key, zhText) in zh)
         {
             Assert.Equal(Indices(zhText), Indices(en[key]));

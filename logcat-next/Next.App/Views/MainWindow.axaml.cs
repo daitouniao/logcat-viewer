@@ -55,6 +55,7 @@ public partial class MainWindow : Window
         ActualThemeVariantChanged += (_, _) => RefreshSeparatorBrushes();
         _gesture = new SelectionGesture(_selection);
         Canvas.Selection = _selection;
+        _selection.Changed += () => _vm.SetSelectionState(!_selection.IsEmpty);
         Canvas.MarkView = _vm.MarkView;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
@@ -987,6 +988,23 @@ public partial class MainWindow : Window
     }
 
     async void OnOpenClick(object? sender, RoutedEventArgs e) => await _vm.OpenFileAsync(this);
+
+    async void OnExportMarkedClick(object? sender, RoutedEventArgs e) => await _vm.ExportMarkedAsync(this);
+
+    async void OnExportSelectedClick(object? sender, RoutedEventArgs e)
+    {
+        if (_selection.IsEmpty || _vm.Provider is not { } provider)
+        {
+            return;
+        }
+        // 触发时刻的区间快照（design D3，与 Ctrl+C 同源）：闭区间 [Start, End] 转 [Start, Count)
+        var ranges = _selection.OrderedRanges
+            .Select(range => new ExportRowRange(range.Start, range.Length))
+            .ToList();
+        await _vm.ExportSelectionAsync(this, ranges, provider);
+    }
+
+    void OnExportCancelClick(object? sender, RoutedEventArgs e) => _vm.CancelExport();
 
     async void OnRefreshDevicesClick(object? sender, RoutedEventArgs e) =>
         await _vm.RefreshDevicesAsync();

@@ -71,6 +71,9 @@
       <MenuItem Header="{loc:Loc Key=Menu.File}">
         <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" IsEnabled="{Binding OpenEnabled}" />
         <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />
+        <Separator />
+        <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
+        <MenuItem Header="{loc:Loc Key=Menu.ExportSelected}" Click="OnExportSelectedClick" IsEnabled="{Binding CanExportSelection}" />
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Language}">
         <MenuItem Header="{loc:Loc Key=Lang.Zh}" Tag="zh-CN" Click="OnLanguageClick" />
@@ -207,12 +210,16 @@
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
         <TextBlock Grid.Column="0" Text="{Binding StatusText}"
                    TextTrimming="CharacterEllipsis"
                    Foreground="{DynamicResource Text.Primary}"
                    VerticalAlignment="Center" />
-        <TextBlock Grid.Column="1" Text="{Binding CounterText}"
+        <Button Grid.Column="1" Content="{loc:Loc Key=Status.ExportCancel}"
+                Click="OnExportCancelClick" IsVisible="{Binding ExportActive}"
+                Margin="12,0,0,0" VerticalAlignment="Center" />
+        <TextBlock Grid.Column="2" Text="{Binding CounterText}"
                    Margin="12,0,0,0" IsHitTestVisible="False"
                    Foreground="{DynamicResource Text.Muted}"
                    VerticalAlignment="Center" />
