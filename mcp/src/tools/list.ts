@@ -31,9 +31,11 @@ export const listToolTitle = 'Open or inspect the log document';
 /**
  * 工具描述（面向模型）。
  *
- * UTF-8-only 与 GBK 乱码的已知行为在此如实披露（design D7）；只读边界
- * 一并声明，避免模型尝试写入类操作。标记口径与 search/marks 一致：
- * markedCount 为当前总数（打开恢复 + 本会话写入的实时回填值）。
+ * 编码口径如实披露（mcp/log-access「正文按引擎归一后的文本返回」）：
+ * UTF-8 与 GBK 均受支持，编码标识取引擎判定结果，GBK 源正文已归一为
+ * UTF-8 返回（不是乱码）。只读边界一并声明，避免模型尝试写入类操作。
+ * 标记口径与 search/marks 一致：markedCount 为当前总数（打开恢复 +
+ * 本会话写入的实时回填值）。
  */
 export const listToolDescription =
   'Open a log file by absolute path and return its metadata (document id, path, total row ' +
@@ -42,10 +44,11 @@ export const listToolDescription =
   'marked in the document — marks restored from the companion mark file at open plus any ' +
   'marks written via the "marks" tool in this session; query them with "rows" using a ' +
   'filter {"markedOnly": true}. Files are opened ' +
-  'read-only; this tool never modifies the file. Only UTF-8 text logs are supported: ' +
-  'non-UTF-8 text (e.g. GBK) opens without error but its content will show mojibake, and ' +
-  'binary files are rejected. Opening a large file may take a while (progress is reported ' +
-  'when supported); cancellation is honored.';
+  'read-only; this tool never modifies the file. UTF-8 and GBK text logs are supported: ' +
+  'the log engine detects the file encoding and the "encoding" field reports it ("Utf8" ' +
+  'or "Gbk"); GBK files are transcoded to UTF-8, so their Chinese text is returned ' +
+  'readable instead of garbled. Binary files are rejected. Opening a large file may take ' +
+  'a while (progress is reported when supported); cancellation is honored.';
 
 /** 构造 list 工具的元信息条目（无驻留文档时 docs 为空数组）。 */
 function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {

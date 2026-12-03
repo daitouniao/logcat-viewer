@@ -77,6 +77,8 @@ function logLine(n: number): string {
 let fixtureDir: string;
 let fixturePath: string;
 let bigPath: string;
+/** GBK 夹具路径（编码判定与正文归一的端到端取证）。 */
+let gbkPath: string;
 /** 夹具逐行字节长度（侧车夹具的行偏移复验口径）。 */
 let fixtureLineBytes: number[] = [];
 
@@ -91,6 +93,19 @@ before(() => {
   }
   appendFileSync(fixturePath, `${lines.join('\n')}\n`, 'utf8');
   fixtureLineBytes = lines.map((line) => Buffer.byteLength(line, 'utf8'));
+
+  // GBK 夹具：GBK 字节字面量（固定字节，不用编码器生成，避免同库自证）。
+  // 首行含 "中文" 的 GBK 字节（d6 d0 ce c4），落在引擎头部判定窗口内。
+  gbkPath = path.join(fixtureDir, 'gbk.log');
+  writeFileSync(
+    gbkPath,
+    Buffer.concat([
+      Buffer.from('10-08 00:00:00.000 1000 2000 D SurfaceFlinger: ', 'utf8'),
+      Buffer.from([0xd6, 0xd0, 0xce, 0xc4]),
+      Buffer.from('\n', 'utf8'),
+      Buffer.from('10-08 00:00:01.000 1000 2000 D SurfaceFlinger: routine event\n', 'utf8'),
+    ]),
+  );
 
   // 大样本（打开取消/进度用）：约 1.2M 行，装载耗时以秒计，给取消留窗口。
   bigPath = path.join(fixtureDir, 'big.log');
@@ -865,6 +880,31 @@ describe('log access e2e', () => {
       const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_CHINESE_LINE, count: 1 }));
       const row = (page.rows as Array<Record<string, unknown>>)[0];
       assert.match(String(row?.text), /加载完成，用时 9994ms/);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('GBK 日志：编码如实上报且正文归一为可读中文（非乱码）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: gbkPath }));
+      const doc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.encoding, 'Gbk', '编码标识取引擎判定结果');
+
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: 1, count: 2 }));
+      const rows = page.rows as Array<Record<string, unknown>>;
+      assert.match(String(rows[0]?.text), /中文/, 'GBK 正文归一为可读中文');
+      assert.doesNotMatch(String(rows[0]?.text), /\uFFFD/, '不得出现替换字符（乱码）');
+
+      const count = assertSuccess(
+        await callTool(server, 4, 'search', {
+          mode: 'count',
+          query: { msg: { values: ['中文'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(count.count, 1, '中文子串在 GBK 源上可命中');
     } finally {
       server.kill();
     }

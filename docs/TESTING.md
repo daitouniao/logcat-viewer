@@ -15,6 +15,11 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-03 **mcp-encoding-desc-fix**：只动 MCP 侧，MCP 用例数 167 → **168**（+1：GBK 日志端到端
+> ——编码标识如实上报 `Gbk`、正文归一为可读中文且无替换字符、中文子串在 GBK 源上可命中）。
+> 全量实测 **168/168**（引擎 e2e 启用）。本 change 未触 C# / Rust 代码，主仓 en-US 与 Next.Tests
+> 口径不变（沿用 2026-12-03 基线，本次未复跑 C# 侧）；主仓覆盖率未重采。
+
 > 2026-12-03 **dlt-log-format**：本 change 只动 Rust core，C# / Next / MCP 用例数均不变——
 > 主仓 en-US **932/932**、Next.Tests **316/316**、MCP `npm test` **167/167**（引擎 e2e 启用）全绿。
 > Rust 侧 730 → **770**（见 §6）；Rust 侧另登记 2 条 `#[ignore]`（合成解码探针与双进程活性锁实机
@@ -861,6 +866,12 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 处理的信号（`child.kill('SIGTERM')` 与 `SIGBREAK` 都是强杀），而本仓 dev 与 CI
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
+
+> 2026-12-03 **mcp-encoding-desc-fix**：MCP 全量实测 **168 条，168 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **167 条 +1**——
+> log access e2e 1（GBK 夹具：编码标识如实上报 `Gbk`、正文归一为可读中文且无替换字符、
+> 中文子串在 GBK 源上可命中）；另在工具描述断言组补 4 条编码口径断言（正向 2 + 反向 2，
+> 防「仅支持 UTF-8 / GBK 乱码」旧文案回流）。本次只动 MCP 侧文案与测试，Rust / C# 侧零改动。
 
 > 2026-11-30 **rust-core-panic-isolation**：MCP 全量实测 **154 条，154 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **153 条 +1**——

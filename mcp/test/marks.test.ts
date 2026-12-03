@@ -259,6 +259,12 @@ describe('marks tool contract', () => {
       assert.match(list.description, /current total/i);
       assert.doesNotMatch(list.description, /read-only here/);
       assert.doesNotMatch(list.description, /never writes marks/);
+      // 编码口径（mcp/log-access「正文按引擎归一后的文本返回」）：UTF-8 与 GBK 均受支持，
+      // GBK 源由引擎判定并转码为 UTF-8 返回；不得再宣称「仅支持 UTF-8」或「GBK 乱码」。
+      assert.match(list.description, /UTF-8 and GBK text logs are supported/i);
+      assert.match(list.description, /transcoded to UTF-8/i);
+      assert.doesNotMatch(list.description, /Only UTF-8/i);
+      assert.doesNotMatch(list.description, /mojibake/i);
       const rows = tools.find((tool) => tool.name === 'rows');
       assert.ok(rows, 'rows 工具必须已注册');
       assert.match(rows.description, /marks written via the "marks" tool/i);
