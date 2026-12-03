@@ -17,15 +17,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::descriptor::{Descriptor, LoadMode, Route};
+use crate::descriptor::{Descriptor, Format, LoadMode, Route, WarningEntry};
 use crate::encoding::{self, Encoding};
 use crate::error::{
-    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID,
-    INTERNAL, INVALID_STATE, IO_ERROR, NOT_FOUND, PANIC, PROXY_DISCONNECT, STOPPED,
-    UNSUPPORTED_FORMAT,
+    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED, FAILED,
+    HANDLE_INVALID, INTERNAL, INVALID_STATE, IO_ERROR, NOT_FOUND, PANIC, PROXY_DISCONNECT,
+    STOPPED, UNSUPPORTED_FORMAT,
 };
 use crate::events::{Event, EventQueue, Progress, Stage};
 use crate::format;
+use crate::format::dlt::decode::{DecodeStats, DltDecoder, WIRE_DLT_RECORD_SKIPPED, WIRE_DLT_TRUNCATED};
 use crate::identity::Identity;
 use crate::locks;
 use crate::marks::Marks;
@@ -410,6 +411,8 @@ impl Shared {
 struct Inner {
     request: Request,
     route: Route,
+    /// 格式轴（design D14）：plan 阶段定值；暂存副本判出 DLT 在装载开始时更新。
+    format: Format,
     plan: Value,
     plan_identity: Option<Identity>,
     /// plan 阶段的编码判定；`None` 表示嗅探窗口不可读，装载开始时补定。
@@ -431,6 +434,9 @@ struct Inner {
     spool_marker: Option<File>,
     capture_path: Option<PathBuf>,
     capture_marker: Option<File>,
+    /// 本地解码产物（design D3/D5）：路径与锁标记，生命周期 = 源句柄。
+    decode_artifact: Option<PathBuf>,
+    decode_marker: Option<File>,
     /// 采集文件写句柄：消费者写入与句柄定位读共用同一文件对象（D5）。
     capture_file: Option<Arc<File>>,
     sender: Option<Sender<Batch>>,
@@ -620,11 +626,28 @@ impl SourceHandle {
                     direct_ok = true;
                     match probe::read_window(&mut f, req.options.probe_window_bytes) {
                         Ok(sample) => {
-                            if let Some(fmt) = format::detect_unsupported_format(&sample) {
-                                return Err(reject_unsupported(fmt));
+                            // 魔数先于嗅探与代理决策（design D14 / 规范「魔数判定与格式路由」）
+                            if format::detect_format(&sample) == Some(format::FormatDetect::Dlt) {
+                                let identity = Identity::capture(Path::new(&open_path))
+                                    .map_err(|e| direct_error(&display, &e))?;
+                                let size = identity.size;
+                                inner.route = Route::LocalDecode;
+                                inner.format = Format::Dlt;
+                                inner.plan_identity = Some(identity);
+                                inner.plan = json!({
+                                    "route": "LocalDecode",
+                                    "format": "Dlt",
+                                    "estimatedSize": size,
+                                });
+                                return Ok(Box::new(SourceHandle::new(inner)));
                             }
                             if !probe::sample_is_text(&sample, req.options.probe_threshold) {
                                 return Err(reject_unsupported("Binary"));
+                            }
+                            // DLT 导出行首形态匹配（design D15）：判文本后判出 Dlt，
+                            // 路由仍为本地直读，受理骨架期列声明即为 DLT 列集
+                            if format::looks_like_dlt_export(&sample) {
+                                inner.format = Format::Dlt;
                             }
                             inner.plan_encoding = Some(encoding_from_window(
                                 &sample,
@@ -670,23 +693,31 @@ impl SourceHandle {
                 .map_err(|e| direct_error(&display, &e))?;
             let size = identity.size;
             inner.plan_identity = Some(identity.clone());
-            if let Some(cfg) = &req.options.sidecar {
-                let store = Arc::new(CacheStore::new(
-                    cfg.dir.clone(),
-                    cfg.entry_limit_bytes,
-                    cfg.dir_limit_bytes,
-                ));
-                // 编码不可知（嗅探窗口读失败）时不探测：装载开始重判编码后再落盘，
-                // 避免按 Utf8 键登记、注销时键不一致。
-                if let Some(enc) = inner.plan_encoding {
-                    inner.cache_hit = store.probe_header(&display, &identity, enc);
-                    if inner.cache_hit.is_some() {
-                        inner.cache_marked = Some(enc);
+            // 本地解码源不产生缓存查找与条目（规范「本地解码源不入缓存」）；
+            // 导出文本源为本地直读文本源，缓存照常可用
+            if inner.format == Format::Logcat {
+                if let Some(cfg) = &req.options.sidecar {
+                    let store = Arc::new(CacheStore::new(
+                        cfg.dir.clone(),
+                        cfg.entry_limit_bytes,
+                        cfg.dir_limit_bytes,
+                    ));
+                    // 编码不可知（嗅探窗口读失败）时不探测：装载开始重判编码后再落盘，
+                    // 避免按 Utf8 键登记、注销时键不一致。
+                    if let Some(enc) = inner.plan_encoding {
+                        inner.cache_hit = store.probe_header(&display, &identity, enc);
+                        if inner.cache_hit.is_some() {
+                            inner.cache_marked = Some(enc);
+                        }
                     }
+                    inner.cache = Some(store);
                 }
-                inner.cache = Some(store);
             }
-            inner.plan = json!({ "route": "LocalDirect", "estimatedSize": size });
+            inner.plan = json!({
+                "route": "LocalDirect",
+                "format": inner.format.wire(),
+                "estimatedSize": size,
+            });
         }
 
         Ok(Box::new(SourceHandle::new(inner)))
@@ -777,6 +808,17 @@ impl SourceHandle {
                     return;
                 }
             }
+        } else if inner.route == Route::LocalDecode {
+            // DLT 解码源骨架（design D6/D14）：身份取源 .dlt 文件，显示路径取源路径，
+            // 源路径先给计划产物路径（解码开始时创建实际产物并更新）
+            let planned = planned_dlt_path(&req.options.temp_dir);
+            let lease_id = planned.file_stem().map(|s| s.to_string_lossy().to_string());
+            inner.descriptor = Some(Descriptor::skeleton_dlt(
+                inner.plan_identity.clone(),
+                display,
+                planned.to_string_lossy().to_string(),
+                lease_id,
+            ));
         } else {
             let encoding = inner.plan_encoding.unwrap_or(Encoding::Utf8);
             let mut desc = Descriptor::skeleton(
@@ -791,6 +833,7 @@ impl SourceHandle {
                 open_path,
                 None,
             );
+            desc.format = inner.format;
             desc.encoding = encoding;
             inner.encoding = encoding;
             inner.descriptor = Some(desc);
@@ -1457,6 +1500,7 @@ fn new_inner(req: Request) -> Inner {
     Inner {
         request: req,
         route: Route::LocalDirect,
+        format: Format::Logcat,
         plan: Value::Null,
         plan_identity: None,
         plan_encoding: None,
@@ -1474,6 +1518,8 @@ fn new_inner(req: Request) -> Inner {
         spool_marker: None,
         capture_path: None,
         capture_marker: None,
+        decode_artifact: None,
+        decode_marker: None,
         capture_file: None,
         sender: None,
         consumer: None,
@@ -1500,6 +1546,12 @@ fn cleanup_resources(inner: &mut Inner) {
     }
     if let Some(path) = inner.capture_path.take() {
         inner.capture_marker.take();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(locks::marker_path(&path));
+    }
+    // 解码产物与锁标记：关闭 / 取消 / 失败收尾一律删除（租约 Ephemeral，design D5）
+    if let Some(path) = inner.decode_artifact.take() {
+        inner.decode_marker.take();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(locks::marker_path(&path));
     }
@@ -1604,8 +1656,9 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
     let route = inner.lock().unwrap().route;
     let result = match route {
         Route::LocalDirect => load_local(&inner, &shared, &marks),
-        Route::ProxySpool => load_proxy(&inner, &shared),
+        Route::ProxySpool => load_proxy(&inner, &shared, &marks),
         Route::DeviceStream => Ok(()),
+        Route::LocalDecode => load_decode_local(&inner, &shared, &marks),
     };
     match result {
         Ok(()) => {
@@ -1782,7 +1835,7 @@ fn parse_source(
     Ok((payload, identity.size, pending))
 }
 
-fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()> {
+fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks>) -> CoreResult<()> {
     let (dest, total) = {
         let g = inner.lock().unwrap();
         if g.spool_dir.is_none() || g.spool_marker.is_none() {
@@ -1820,8 +1873,11 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) -> CoreResult<()>
     let dest_display = dest.to_string_lossy().to_string();
     let mut file = open_source(&dest_display).map_err(|e| io_error(dest_display.clone(), &e))?;
     if let Ok(sample) = probe::read_window(&mut file, probe_window) {
-        if let Some(fmt) = format::detect_unsupported_format(&sample) {
-            return Err(reject_unsupported(fmt));
+        // 暂存副本判出 DLT：按本地解码执行（解码对象 = 暂存副本，design D2），
+        // 不按非文本拒收（规范「代理路由三态判定」暂存副本场景）
+        if format::detect_format(&sample) == Some(format::FormatDetect::Dlt) {
+            drop(file);
+            return load_decode(inner, shared, marks, &dest_display, true);
         }
         if !probe::sample_is_text(&sample, probe_threshold) {
             return Err(reject_unsupported("Binary"));
@@ -1880,6 +1936,261 @@ fn store_result(
     g.payload = Some(payload);
     g.source_file = Some(source_file);
 }
+
+// ── 本地解码装载（design D5 / D12 / D14）──
+
+/// 解码装载入口（直读 `.dlt` 源）：解码源 = 用户所选源文件本体。
+fn load_decode_local(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+) -> CoreResult<()> {
+    let open_path = {
+        let g = inner.lock().unwrap();
+        open_path_for(&g.request.path.clone().unwrap())
+    };
+    load_decode(inner, shared, marks, &open_path, false)
+}
+
+/// 解码装载主体：流式解码产出规范文本临时产物，再走既有索引路径（两遍 I/O，D12）。
+/// `decode_src` 为解码对象（直读 `.dlt` 本体或暂存副本）；`from_spool` 表示暂存副本判出。
+#[allow(clippy::too_many_arguments)]
+fn load_decode(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    _marks: &Arc<Marks>,
+    decode_src: &str,
+    from_spool: bool,
+) -> CoreResult<()> {
+    let temp_dir = inner.lock().unwrap().request.options.temp_dir.clone();
+    let total = fs::metadata(decode_src)
+        .map(|m| m.len())
+        .map_err(|e| io_error(decode_src.to_string(), &e))?;
+
+    // commit 受理前口径的磁盘预检（规范「解码产物生命周期」）：估算需求 = 源大小 × 1.5，
+    // 不足报错不开始解码，MUST NOT 自动清理腾挪
+    if let Some(avail) = available_space(&temp_dir) {
+        if avail < total + total / 2 {
+            return Err(CoreError::new(IO_ERROR)
+                .with("path", Value::from(temp_dir.to_string_lossy().to_string()))
+                .with("osError", Value::from(DISK_FULL_OS_ERROR)));
+        }
+    }
+
+    // 锁标记先于产物创建；产物独占创建（冲突递增重试，与采集同形，design D5）
+    let (artifact, marker, out) = create_decode_artifact(&temp_dir)
+        .map_err(|e| io_error(temp_dir.to_string_lossy().to_string(), &e))?;
+    {
+        let mut g = inner.lock().unwrap();
+        g.decode_artifact = Some(artifact.clone());
+        g.decode_marker = Some(marker);
+        g.encoding = Encoding::Utf8;
+        if let Some(desc) = g.descriptor.as_mut() {
+            desc.format = Format::Dlt;
+            desc.encoding = Encoding::Utf8;
+            desc.load_mode = LoadMode::Progressive;
+            if !from_spool {
+                // 装载开始复核身份（规范「三轴源描述」：本地解码源复核后更新）
+                if let Ok(identity) = Identity::capture(Path::new(decode_src)) {
+                    desc.identity = Some(identity);
+                }
+            }
+            desc.source_path = artifact.to_string_lossy().to_string();
+            desc.lease_id = artifact
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string());
+        }
+    }
+
+    // 解码阶段：字节进度、记录粒度取消（规范「解码进度与取消」）
+    enter_stage(shared, Stage::Decoding, Some(total));
+    let mut src = open_source(decode_src).map_err(|e| io_error(decode_src.to_string(), &e))?;
+    let mut decoder = DltDecoder::new();
+    let mut writer = std::io::BufWriter::new(out);
+    let mut lines: Vec<String> = Vec::new();
+    let mut buf = vec![0u8; DECODE_BLOCK_BYTES];
+    let mut off: u64 = 0;
+    let mut rows: u64 = 0;
+    let decode_result = 'decode: loop {
+        if shared.cancelled.load(Ordering::SeqCst) {
+            break 'decode Err(CoreError::new(CLOSED));
+        }
+        let want = DECODE_BLOCK_BYTES.min((total - off).max(0) as usize);
+        if want == 0 {
+            break 'decode Ok(());
+        }
+        let read = match std::io::Read::read(&mut src, &mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) => break 'decode Err(io_error(decode_src.to_string(), &e)),
+        };
+        if read == 0 {
+            break 'decode Ok(());
+        }
+        decoder.feed(&buf[..read], &mut lines);
+        off += read as u64;
+        for line in lines.drain(..) {
+            rows += 1;
+            if let Err(e) = std::io::Write::write_all(&mut writer, line.as_bytes())
+                .and_then(|_| std::io::Write::write_all(&mut writer, b"\n"))
+            {
+                break 'decode Err(io_error(artifact.to_string_lossy().to_string(), &e));
+            }
+        }
+        shared.progress.advance(off);
+    };
+    let result = match decode_result {
+        Err(e) => Err(e),
+        Ok(()) => {
+            decoder.finish(&mut lines);
+            let mut write_err = None;
+            for line in lines.drain(..) {
+                rows += 1;
+                if write_err.is_none() {
+                    if let Err(e) = std::io::Write::write_all(&mut writer, line.as_bytes())
+                        .and_then(|_| std::io::Write::write_all(&mut writer, b"\n"))
+                    {
+                        write_err = Some(io_error(artifact.to_string_lossy().to_string(), &e));
+                    }
+                }
+            }
+            if let Some(e) = write_err {
+                Err(e)
+            } else if let Err(e) = std::io::Write::flush(&mut writer) {
+                Err(io_error(artifact.to_string_lossy().to_string(), &e))
+            } else {
+                let stats = decoder.stats();
+                // 首条失败不打开（规范「重同步与损坏计数」）：零行 + 存在跳过 = 首条失败
+                if rows == 0 && stats.corrupt_skips + stats.truncated_skips > 0 {
+                    Err(CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)))
+                } else {
+                    Ok(stats)
+                }
+            }
+        }
+    };
+    drop(writer);
+    let stats = match result {
+        Ok(stats) => stats,
+        Err(e) => return Err(e),
+    };
+
+    // 警告计数随描述快照更新（design D7）
+    {
+        let mut g = inner.lock().unwrap();
+        if let Some(desc) = g.descriptor.as_mut() {
+            desc.warnings = build_warnings(&stats);
+        }
+    }
+
+    // 索引阶段：复用既有流式装载路径（同一条索引路径，零 DLT 分支）
+    let artifact_display = artifact.to_string_lossy().to_string();
+    let file = Arc::new(open_source(&artifact_display).map_err(|e| io_error(artifact_display.clone(), &e))?);
+    let size = file
+        .metadata()
+        .map_err(|e| io_error(artifact_display.clone(), &e))?
+        .len();
+    enter_stage(shared, Stage::Indexing, Some(size));
+    let (payload, segments) = stream_load(
+        &file,
+        &artifact_display,
+        size,
+        Encoding::Utf8,
+        shared.chunk_sizes(),
+        &shared.progress,
+        &check_cancel_hook(shared),
+        &pause_hook(shared),
+        &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
+    )?;
+    shared.live.publish(segments, Arc::new(LiveMeta::default()));
+    check_cancel(shared)?;
+    store_result(inner, shared, Arc::new(payload), size, file);
+    Ok(())
+}
+
+/// 警告计数组装：有跳过才产码，无警告为空集合。
+fn build_warnings(stats: &DecodeStats) -> Vec<WarningEntry> {
+    let mut warnings = Vec::new();
+    if stats.corrupt_skips > 0 {
+        warnings.push(WarningEntry {
+            code: WIRE_DLT_RECORD_SKIPPED,
+            count: stats.corrupt_skips,
+        });
+    }
+    if stats.truncated_skips > 0 {
+        warnings.push(WarningEntry {
+            code: WIRE_DLT_TRUNCATED,
+            count: stats.truncated_skips,
+        });
+    }
+    warnings
+}
+
+/// 先取得同名锁标记、再独占创建解码产物（design D5）；已存在则递增序号重试。
+fn create_decode_artifact(temp: &Path) -> std::io::Result<(PathBuf, File, File)> {
+    fs::create_dir_all(temp)?;
+    loop {
+        let path = planned_dlt_path(temp);
+        let marker_path = locks::marker_path(&path);
+        let marker = match locks::claim(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let mut opts = File::options();
+        opts.write(true).create_new(true);
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, marker, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(marker);
+                let _ = fs::remove_file(&marker_path);
+            }
+            Err(e) => {
+                drop(marker);
+                let _ = fs::remove_file(&marker_path);
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn planned_dlt_path(temp: &Path) -> PathBuf {
+    temp.join(format!("logcat_dlt_{}", next_seq()))
+}
+
+/// Windows ERROR_DISK_FULL（磁盘预检不足时的 osError 参数值）。
+const DISK_FULL_OS_ERROR: i64 = 28;
+/// 解码流式块大小：256 KiB（取消粒度受其影响的记录级上限近似）。
+const DECODE_BLOCK_BYTES: usize = 256 * 1024;
+
+/// 临时目录所在卷可用空间（Windows）；不可得返回 None（跳过预检，不构成失败）。
+#[cfg(windows)]
+fn available_space(path: &Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_to_caller: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    (ok != 0).then_some(free_to_caller)
+}
+
+#[cfg(not(windows))]
+fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
 
 /// 装载成功后把 sidecar 落盘交后台线程：Done 事件已发，退出不等待，失败静默。
 /// 非关键写线程（Q1 甲）：panic 只结束该线程，不作废句柄、不发 panic 事件。
@@ -2355,7 +2666,7 @@ fn compact_timestamp() -> String {
 }
 
 /// Howard Hinnant 的 civil_from_days：天数 → (年, 月, 日)。
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;

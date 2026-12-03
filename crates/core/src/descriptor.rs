@@ -10,6 +10,9 @@ pub enum Route {
     LocalDirect,
     ProxySpool,
     DeviceStream,
+    /// 本地解码（design D2）：core 本地执行解码，解码对象（直读文件或暂存副本）
+    /// 由 core 内部记录，不出现在描述符。
+    LocalDecode,
 }
 
 impl Route {
@@ -18,14 +21,31 @@ impl Route {
             Route::LocalDirect => "LocalDirect",
             Route::ProxySpool => "ProxySpool",
             Route::DeviceStream => "DeviceStream",
+            Route::LocalDecode => "LocalDecode",
         }
     }
 
     pub fn channel(self) -> &'static str {
         match self {
-            Route::LocalDirect => "Local",
+            Route::LocalDirect | Route::LocalDecode => "Local",
             Route::ProxySpool => "FileProxy",
             Route::DeviceStream => "AdbCapture",
+        }
+    }
+}
+
+/// 格式轴（design D14）：首版两值，DLT 随本 change 加入。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Logcat,
+    Dlt,
+}
+
+impl Format {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Format::Logcat => "Logcat",
+            Format::Dlt => "Dlt",
         }
     }
 }
@@ -92,9 +112,55 @@ pub const COLUMNS: [ColumnDef; 6] = [
     ColumnDef { id: "message", label_key: "column.message", width: 600 },
 ];
 
+/// DLT 列集（design D6）：4 数据列，无 pid/tid，行号不作为数据列下发。
+/// id 复用 logcat 现有 id 与 label_key，宿主文案零新增。
+pub const DLT_COLUMNS: [ColumnDef; 4] = [
+    ColumnDef { id: "time", label_key: "column.time", width: 150 },
+    ColumnDef { id: "level", label_key: "column.level", width: 90 },
+    ColumnDef { id: "tag", label_key: "column.tag", width: 160 },
+    ColumnDef { id: "message", label_key: "column.message", width: 600 },
+];
+
+/// 列集按格式组装（design D6）：宿主只按声明渲染。
+pub fn columns_for(format: Format) -> &'static [ColumnDef] {
+    match format {
+        Format::Logcat => &COLUMNS,
+        Format::Dlt => &DLT_COLUMNS,
+    }
+}
+
+/// 警告计数元素（design D7）：`{ code, count }`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarningEntry {
+    pub code: &'static str,
+    pub count: u64,
+}
+
+/// 已知警告码集（新增只追加，宿主按 code 映射文案）。
+pub const WARNING_CODES: [&str; 2] = ["DLT_RECORD_SKIPPED", "DLT_TRUNCATED"];
+
+/// 警告码合法性校验：未知码拒绝（描述符出口不携带未声明码）。
+pub fn validate_warnings(warnings: &[WarningEntry]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for w in warnings {
+        if !WARNING_CODES.contains(&w.code) {
+            return Err(format!("未知警告码：{}", w.code));
+        }
+        if !seen.insert(w.code) {
+            return Err(format!("警告码重复：{}", w.code));
+        }
+        if w.count == 0 {
+            return Err(format!("警告码计数为零：{}", w.code));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct Descriptor {
     pub route: Route,
+    /// 格式轴（design D14）：受理骨架期即定值，装载期不变。
+    pub format: Format,
     pub identity: Option<Identity>,
     pub load_mode: LoadMode,
     pub encoding: Encoding,
@@ -103,6 +169,8 @@ pub struct Descriptor {
     pub lease_id: Option<String>,
     pub display_path: Option<String>,
     pub source_path: String,
+    /// 警告计数（design D7）：装载推进中累加并随快照更新，非 DLT 源恒空。
+    pub warnings: Vec<WarningEntry>,
 }
 
 impl Descriptor {
@@ -116,6 +184,7 @@ impl Descriptor {
     ) -> Self {
         Self {
             route,
+            format: Format::Logcat,
             identity,
             load_mode,
             encoding: Encoding::Utf8,
@@ -124,6 +193,29 @@ impl Descriptor {
             lease_id,
             display_path,
             source_path,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// DLT 解码源骨架（design D6 / D9 / D3）：装载模式恒分块渐进、编码恒 `Utf8`。
+    pub fn skeleton_dlt(
+        identity: Option<Identity>,
+        display_path: String,
+        source_path: String,
+        lease_id: Option<String>,
+    ) -> Self {
+        Self {
+            route: Route::LocalDecode,
+            format: Format::Dlt,
+            identity,
+            load_mode: LoadMode::Progressive,
+            encoding: Encoding::Utf8,
+            row_count: 0,
+            doc_size: 0,
+            lease_id,
+            display_path: Some(display_path),
+            source_path,
+            warnings: Vec::new(),
         }
     }
 
@@ -137,8 +229,8 @@ impl Descriptor {
     pub fn lease_kind(&self) -> LeaseKind {
         match self.route {
             Route::LocalDirect => LeaseKind::None,
-            // 暂存目录与采集文件均为关闭即删的临时产物（D13）
-            Route::ProxySpool | Route::DeviceStream => LeaseKind::Ephemeral,
+            // 暂存目录、采集文件与解码产物均为关闭即删的临时产物（D13 / D4）
+            Route::ProxySpool | Route::DeviceStream | Route::LocalDecode => LeaseKind::Ephemeral,
         }
     }
 
@@ -157,9 +249,9 @@ impl Descriptor {
     pub fn to_json(&self) -> Value {
         json!({
             "channel": self.route.channel(),
-            "format": "Logcat",
+            "format": self.format.wire(),
             "encoding": self.encoding.wire(),
-            "columns": COLUMNS.iter().map(|c| json!({
+            "columns": columns_for(self.format).iter().map(|c| json!({
                 "id": c.id,
                 "labelKey": c.label_key,
                 "width": c.width
@@ -172,19 +264,28 @@ impl Descriptor {
             "leaseKind": self.lease_kind().wire(),
             "leaseId": self.lease_id,
             "timeSemantics": "Original",
+            "warnings": self.warnings.iter().map(|w| json!({
+                "code": w.code,
+                "count": w.count,
+            })).collect::<Vec<_>>(),
             "displayPath": self.display_path,
             "sourcePath": self.source_path,
         })
     }
 
-    /// 包内校验：列声明顺序与稳定 id 一致（行/列读取不在本阶段导出面，D20）。
+    /// 包内校验：列声明顺序与稳定 id 一致（按格式选表）；警告码合法。
     pub fn validate_columns(&self) -> Result<(), String> {
-        let ids: Vec<&str> = COLUMNS.iter().map(|c| c.id).collect();
-        if ids != ["time", "level", "pid", "tid", "tag", "message"] {
+        let columns = columns_for(self.format);
+        let ids: Vec<&str> = columns.iter().map(|c| c.id).collect();
+        let expected: &[&str] = match self.format {
+            Format::Logcat => &["time", "level", "pid", "tid", "tag", "message"],
+            Format::Dlt => &["time", "level", "tag", "message"],
+        };
+        if ids != expected {
             return Err("列 id 顺序漂移".to_string());
         }
         let mut seen = std::collections::HashSet::new();
-        for c in &COLUMNS {
+        for c in columns {
             if !seen.insert(c.id) {
                 return Err(format!("列 id 重复：{}", c.id));
             }
@@ -192,6 +293,7 @@ impl Descriptor {
                 return Err(format!("列 labelKey 非法：{}", c.label_key));
             }
         }
+        validate_warnings(&self.warnings)?;
         Ok(())
     }
 }
@@ -235,6 +337,12 @@ mod tests {
                 None,
                 "C:\\temp\\logcat_live_20261114_120000_4.log".into(),
                 Some("logcat_live_20261114_120000_4".into()),
+            ),
+            Route::LocalDecode => Descriptor::skeleton_dlt(
+                Some(ident()),
+                "C:\\logs\\a.dlt".into(),
+                "C:\\temp\\logcat_dlt_1.txt".into(),
+                Some("logcat_dlt_1".into()),
             ),
         }
     }
@@ -310,6 +418,7 @@ mod tests {
             "leaseKind",
             "leaseId",
             "timeSemantics",
+            "warnings",
             "displayPath",
             "sourcePath",
         ];
@@ -375,5 +484,101 @@ mod tests {
             let json = d(route).to_json();
             assert!(json["identity"].is_null(), "{route:?} 身份应为整体 null");
         }
+    }
+
+    fn dlt_desc() -> Descriptor {
+        Descriptor::skeleton_dlt(
+            Some(ident()),
+            "C:\\logs\\a.dlt".into(),
+            "C:\\temp\\logcat_dlt_1.txt".into(),
+            Some("logcat_dlt_1".into()),
+        )
+    }
+
+    #[test]
+    fn columns_for_format_matches_contract() {
+        // logcat：现有 6 列 id 与顺序不变（跨版本稳定承诺）
+        let logcat_ids: Vec<&str> = columns_for(Format::Logcat).iter().map(|c| c.id).collect();
+        assert_eq!(logcat_ids, ["time", "level", "pid", "tid", "tag", "message"]);
+        // DLT：4 数据列，无 pid/tid，行号不作为数据列
+        let dlt_ids: Vec<&str> = columns_for(Format::Dlt).iter().map(|c| c.id).collect();
+        assert_eq!(dlt_ids, ["time", "level", "tag", "message"]);
+        // 两列集 id 均稳定、labelKey 复用、validate 均通过
+        for fmt in [Format::Logcat, Format::Dlt] {
+            let mut desc = d(Route::LocalDirect);
+            desc.format = fmt;
+            desc.validate_columns().unwrap();
+        }
+    }
+
+    #[test]
+    fn warnings_serialization_shape() {
+        // 空集合输出 []
+        let json = d(Route::LocalDirect).to_json();
+        assert_eq!(json["warnings"].as_array().unwrap().len(), 0);
+        // 带码元素 { code, count } 字段齐全
+        let mut desc = dlt_desc();
+        desc.warnings = vec![
+            WarningEntry { code: "DLT_RECORD_SKIPPED", count: 3 },
+            WarningEntry { code: "DLT_TRUNCATED", count: 1 },
+        ];
+        let arr = desc.to_json()["warnings"].as_array().unwrap().clone();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["code"], "DLT_RECORD_SKIPPED");
+        assert_eq!(arr[0]["count"], 3);
+        assert_eq!(arr[1]["code"], "DLT_TRUNCATED");
+        assert_eq!(arr[1]["count"], 1);
+        desc.validate_columns().unwrap();
+        // 非法码拒绝、重复码拒绝、零计数拒绝
+        let bad = vec![WarningEntry { code: "NOT_A_CODE", count: 1 }];
+        assert!(validate_warnings(&bad).is_err());
+        let dup = vec![
+            WarningEntry { code: "DLT_RECORD_SKIPPED", count: 1 },
+            WarningEntry { code: "DLT_RECORD_SKIPPED", count: 2 },
+        ];
+        assert!(validate_warnings(&dup).is_err());
+        let zero = vec![WarningEntry { code: "DLT_RECORD_SKIPPED", count: 0 }];
+        assert!(validate_warnings(&zero).is_err());
+    }
+
+    #[test]
+    fn dlt_descriptor_axes() {
+        let desc = dlt_desc();
+        let json = desc.to_json();
+        assert_eq!(json["channel"], "Local");
+        assert_eq!(json["format"], "Dlt");
+        assert_eq!(json["encoding"], "Utf8");
+        assert_eq!(json["loadMode"], "Progressive");
+        assert_eq!(json["appendMode"], "ReloadOnly", "DLT 禁用自动重载");
+        assert_eq!(json["leaseKind"], "Ephemeral");
+        assert_eq!(json["leaseId"], "logcat_dlt_1");
+        assert_eq!(json["timeSemantics"], "Original");
+        // 显示路径取源文件，源路径为内部解码产物
+        assert_eq!(json["displayPath"], "C:\\logs\\a.dlt");
+        assert_eq!(json["sourcePath"], "C:\\temp\\logcat_dlt_1.txt");
+        assert_ne!(json["displayPath"], json["sourcePath"]);
+        // 列集为 DLT 4 列
+        let ids: Vec<&str> = json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["time", "level", "tag", "message"]);
+        desc.validate_columns().unwrap();
+        // 身份随骨架可读（受理即给全）
+        assert!(json["identity"].is_object());
+    }
+
+    #[test]
+    fn dlt_lease_id_forms() {
+        let json = dlt_desc().to_json();
+        assert!(json["leaseId"].as_str().unwrap().starts_with("logcat_dlt_"));
+    }
+
+    #[test]
+    fn localdecode_route_wire_and_channel() {
+        assert_eq!(Route::LocalDecode.wire(), "LocalDecode");
+        assert_eq!(Route::LocalDecode.channel(), "Local");
     }
 }

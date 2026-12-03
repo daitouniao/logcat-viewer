@@ -16,12 +16,13 @@ use super::{
 use crate::identity::Identity;
 use crate::marks_persist;
 use crate::error::{
-    BUSY, CLOSED, DIRECT_OPEN_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG, INVALID_STATE,
-    IO_ERROR, PANIC, PROXY_DISCONNECT, REGEX_INVALID, STOPPED, SUBSTR_INVALID,
+    BUSY, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG,
+    INVALID_STATE, IO_ERROR, PANIC, PROXY_DISCONNECT, REGEX_INVALID, STOPPED, SUBSTR_INVALID,
     UNSUPPORTED_FORMAT,
 };
 use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
+use crate::format::dlt::gen;
 use crate::locks;
 use crate::proxy;
 use crate::proxy_support::{test_proxy_exe, TestProxyServer};
@@ -789,9 +790,10 @@ fn plan_rejects_non_text_in_off_mode() {
 }
 
 #[test]
-fn plan_rejects_dlt_magic_with_label() {
-    let dir = temp_dir("plan-reject-dlt");
+fn plan_dlt_magic_routes_local_decode() {
+    let dir = temp_dir("plan-dlt-decode");
     let file = dir.join("sample.dlt");
+    // 魔数命中但内容尚不完整：plan 只判定不装载
     let mut bytes = vec![0x44u8, 0x4C, 0x54, 0x01];
     bytes.extend(vec![0x01u8; 252]);
     fs::write(&file, bytes).unwrap();
@@ -799,18 +801,16 @@ fn plan_rejects_dlt_magic_with_label() {
         &file,
         &dir,
         &dir.join("cache"),
-        &unique_pipe("reject-dlt"),
+        &unique_pipe("dlt-decode"),
         "",
         &[],
         500,
         "Auto",
     );
-    let err = match SourceHandle::plan(&req) {
-        Ok(_) => panic!("DLT 魔数应先于嗅探给出格式标签"),
-        Err(e) => e,
-    };
-    assert_eq!(err.code, UNSUPPORTED_FORMAT);
-    assert_eq!(err.params.get("format").and_then(|v| v.as_str()), Some("Dlt"));
+    let h = SourceHandle::plan(&req).unwrap();
+    // 魔数先于嗅探与代理决策：不拒收、不拉代理，本地解码路由随计划返回
+    assert_eq!(h.plan_json()["route"], "LocalDecode");
+    assert_eq!(h.plan_json()["format"], "Dlt");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -5862,4 +5862,461 @@ fn marks_writer_panic_keeps_handle_loaded() {
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ── DLT 装载（dlt-log-format change：tasks 5.1–5.9 / 7.1 / 2.4）──
+
+fn dlt_write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn dlt_request(file: &Path, dir: &Path, mode: &str) -> String {
+    file_request(
+        file,
+        dir,
+        &dir.join("cache"),
+        &unique_pipe("dlt"),
+        "",
+        &[],
+        500,
+        mode,
+    )
+}
+
+/// 三条记录：verbose STRG、verbose UINT、non-verbose。
+fn dlt_one_record() -> Vec<u8> {
+    gen::log_record(
+        1_700_000_000,
+        0,
+        1,
+        0,
+        4,
+        true,
+        "TAPP",
+        "TCTX",
+        &gen::str_param("first", false),
+        1,
+    )
+}
+
+fn dlt_three_records() -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend(gen::log_record(
+        1_700_000_000,
+        0,
+        1,
+        0,
+        4,
+        true,
+        "TAPP",
+        "TCTX",
+        &gen::str_param("first", false),
+        1,
+    ));
+    b.extend(gen::log_record(
+        1_700_000_000,
+        500_000,
+        2,
+        0,
+        5,
+        true,
+        "TAPP",
+        "TCTX",
+        &gen::uint_param(42, 32, false),
+        1,
+    ));
+    b.extend(gen::nonverbose_record(1_700_000_001, 3, 4660, &[0xe8, 0x03]));
+    b
+}
+
+fn assert_no_dlt_artifact(dir: &Path) {
+    let left: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("logcat_dlt_"))
+        .collect();
+    assert!(left.is_empty(), "解码产物与锁标记应删净：{left:?}");
+}
+
+#[test]
+fn dlt_plan_commit_decode_full_flow() {
+    let dir = temp_dir("dlt-full-flow");
+    let bytes = dlt_three_records();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    assert_eq!(h.plan_json()["route"], "LocalDecode");
+    assert_eq!(h.plan_json()["format"], "Dlt");
+    // plan 不写盘（规范「两段式获取流程」）
+    assert!(
+        !fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("logcat_dlt_")
+        }),
+        "plan 阶段不得产生解码产物"
+    );
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["channel"], "Local");
+    assert_eq!(desc["format"], "Dlt");
+    assert_eq!(desc["encoding"], "Utf8", "DLT 编码恒 Utf8");
+    assert_eq!(desc["loadMode"], "Progressive", "恒分块渐进（不入缓存）");
+    assert_eq!(desc["appendMode"], "ReloadOnly", "禁用自动重载");
+    assert_eq!(desc["leaseKind"], "Ephemeral");
+    assert_eq!(desc["timeSemantics"], "Original");
+    assert!(desc["leaseId"].as_str().unwrap().starts_with("logcat_dlt_"));
+    assert_eq!(desc["displayPath"], file.to_string_lossy().as_ref());
+    let source_path = desc["sourcePath"].as_str().unwrap();
+    assert!(
+        source_path.contains("logcat_dlt_") && !source_path.contains("sample.dlt"),
+        "源路径指向解码产物、不含源文件路径"
+    );
+    // 身份取源 .dlt 文件（受理骨架即给全）
+    assert_eq!(desc["identity"]["size"].as_u64(), Some(bytes.len() as u64));
+    assert_eq!(desc["warnings"].as_array().unwrap().len(), 0, "无损坏为空集合");
+    // 列集为 DLT 4 列
+    let cols: Vec<&str> = desc["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cols, ["time", "level", "tag", "message"]);
+
+    assert_eq!(h.row_count().unwrap(), 3);
+    let texts = page_texts(&h.page(0, 3).unwrap());
+    assert_eq!(texts[0], "2023-11-14 22:13:20.000000 [TAPP/TCTX] [log] [info] first");
+    assert_eq!(texts[1], "2023-11-14 22:13:20.500000 [TAPP/TCTX] [log] [debug] 42");
+    assert_eq!(texts[2], "2023-11-14 22:13:21.000000 [TAPP/TCTX] [log] [info] [4660] e8 03");
+    // 状态矩阵臂与文件源一致（2.4）：查询 / 标记可用
+    h.mark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    assert!(h.query_snapshot().is_ok(), "LocalDecode 源放行 OpenQuery");
+
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_first_record_failure_does_not_open() {
+    let dir = temp_dir("dlt-first-fail");
+    // 魔数命中但内容全为损坏记录（len=0）
+    let mut bytes = vec![0x44u8, 0x4C, 0x54, 0x01];
+    bytes.extend_from_slice(&[0x00u8; 32]);
+    let file = dlt_write(&dir, "bad.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(err) => Some(err),
+            _ => None,
+        })
+        .expect("应有终态错误事件");
+    assert_eq!(err.code, DLT_DECODE_FAILED);
+    assert_eq!(err.params.get("offset").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(h.row_count().unwrap_err().code, INVALID_STATE);
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_middle_corruption_counts_warnings() {
+    let dir = temp_dir("dlt-corrupt-warn");
+    // 完整记录边界之间插入一条损坏记录（len=0 → resync 到下一魔数）
+    let corrupt = gen::corrupt_record(b"garbage");
+    let mut full = dlt_one_record();
+    full.extend_from_slice(&corrupt);
+    full.extend_from_slice(&dlt_one_record());
+    full.extend_from_slice(&dlt_one_record());
+    let bytes = &full[..];
+    let file = dlt_write(&dir, "corrupt.dlt", &full);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3, "损坏记录被跳过，其余正常产出");
+    let desc = h.descriptor_json().unwrap();
+    let warnings = desc["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "损坏跳过计一次");
+    assert_eq!(warnings[0]["code"], "DLT_RECORD_SKIPPED");
+    assert_eq!(warnings[0]["count"], 1);
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_empty_file_opens_empty_doc() {
+    let dir = temp_dir("dlt-empty");
+    let file = dlt_write(&dir, "empty.dlt", &[]);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 0, "空文件打开为空文档");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_decode_not_cached() {
+    let dir = temp_dir("dlt-no-cache");
+    let file = dlt_write(&dir, "sample.dlt", &dlt_three_records());
+    let req = dlt_request(&file, &dir, "Auto");
+    for round in 1..=2 {
+        let h = SourceHandle::plan(&req).unwrap();
+        h.commit().unwrap();
+        wait_state(&h, State::Loaded);
+        let desc = h.descriptor_json().unwrap();
+        assert_eq!(
+            desc["loadMode"], "Progressive",
+            "第 {round} 次打开：DLT 恒完整重解码"
+        );
+        assert_eq!(h.row_count().unwrap(), 3);
+        h.close().unwrap();
+        drop(h);
+    }
+    // 缓存目录无该源条目（本地解码源不产生缓存查找与条目）
+    let cache = dir.join("cache");
+    if cache.exists() {
+        let entries: Vec<String> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().all(|n| !n.contains("dlt")),
+            "缓存目录不得出现 DLT 条目：{entries:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_export_text_direct_read() {
+    let dir = temp_dir("dlt-export-text");
+    // dlt-viewer 2.31.0 导出形态（design D15 锁定）
+    let lines = [
+        "2 2026/10/13 08:00:02.000222 3.0000 2 TEST TAPP TCTX 1 log info non-verbose 0 [4660] e8 03 00 00 07",
+        "3 2026/10/13 08:00:03.000333 4.0000 3 TEST TAPP TCTX 1 log error non-verbose 0 [22136] aa bb",
+    ];
+    let file = text_file(&dir, "export.txt", &lines);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    // plan 阶段行首形态判出：路由本地直读、格式 Dlt、骨架期列声明即 DLT 列集
+    assert_eq!(h.plan_json()["route"], "LocalDirect");
+    assert_eq!(h.plan_json()["format"], "Dlt");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["format"], "Dlt");
+    assert_eq!(desc["sourcePath"], file.to_string_lossy().as_ref());
+    let cols: Vec<&str> = desc["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cols, ["time", "level", "tag", "message"]);
+    assert_eq!(h.row_count().unwrap(), 2);
+    let texts = page_texts(&h.page(0, 2).unwrap());
+    assert_eq!(texts[0], lines[0]);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_decode_progress_total_is_source_size() {
+    let dir = temp_dir("dlt-progress");
+    let bytes = dlt_three_records();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    // 阶段事件携带总量：解码阶段总量 = 源文件大小（不可得时为空）；阶段单调：解码 → 索引
+    let events = h.poll_events().unwrap();
+    let stage_events: Vec<(&str, Option<u64>)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Stage { stage, total, .. } => Some((stage.wire(), *total)),
+            _ => None,
+        })
+        .collect();
+    let decode_pos = stage_events.iter().position(|(s, _)| *s == "Decoding").unwrap();
+    let index_pos = stage_events.iter().position(|(s, _)| *s == "Indexing").unwrap();
+    assert!(decode_pos < index_pos, "阶段序固定：解码先于索引（{stage_events:?}）");
+    assert_eq!(
+        stage_events[decode_pos].1,
+        Some(bytes.len() as u64),
+        "解码阶段总量 = 源文件大小"
+    );
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_decode_cancel_removes_artifact() {
+    let dir = temp_dir("dlt-cancel");
+    let mut bytes = Vec::new();
+    for i in 0..200u32 {
+        bytes.extend(gen::nonverbose_record(i, (i % 255) as u8, i, &[0x00]));
+    }
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_loader();
+    h.commit().unwrap();
+    h.cancel().unwrap();
+    // 取消后产物删除（规范「解码进度与取消」）
+    assert!(wait_until(|| {
+        !fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("logcat_dlt_")
+        })
+    }));
+    h.release_loader();
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn maintain_spares_held_dlt_artifact_and_cleans_orphans() {
+    let dir = temp_dir("dlt-maintain");
+    let artifact = dir.join("logcat_dlt_99");
+    fs::write(&artifact, b"text").unwrap();
+    let orphan = dir.join("logcat_dlt_100");
+    fs::write(&orphan, b"text").unwrap();
+    // 活动源持锁：本进程独占取得标记 → 维护必须跳过（7.1 core 侧单测）
+    let held = locks::claim(&artifact).unwrap();
+    // 孤儿无标记 → 无主删除
+    let req = json!({
+        "cacheDir": dir.join("cache").to_string_lossy(),
+        "tempDir": dir.to_string_lossy(),
+        "entryLimitBytes": 8_388_608,
+        "dirLimitBytes": 134_217_728,
+    })
+    .to_string();
+    crate::maintain::maintain(&req).unwrap();
+    assert!(artifact.exists(), "标记被占用的解码产物 MUST 跳过");
+    assert!(!orphan.exists(), "无主解码产物被维护删除");
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_proxy_spool_copy_decodes_locally() {
+    // 显式开启模式：暂存副本判出 DLT → 按本地解码执行，不按非文本拒收（5.3）
+    let dir = temp_dir("dlt-proxy");
+    let file = dlt_write(&dir, "sample.dlt", &dlt_three_records());
+    let pipe = unique_pipe("dlt-proxy");
+    let req = file_request(&file, &dir, &dir.join("cache"), &pipe, "", &[], 5000, "On");
+    let _server = TestProxyServer::start(&pipe);
+    let h = match SourceHandle::plan(&req) {
+        Ok(h) => h,
+        Err(e) => panic!("显式开启模式 plan 应成功拉起代理：{e:?}"),
+    };
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["format"], "Dlt");
+    assert_eq!(h.row_count().unwrap(), 3, "暂存副本按本地解码");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 8.1 合成大样本解码探针（ignored 单跑，不设阈值）：20 万条 verbose STRG，
+/// 输出解码耗时、索引耗时、总耗时与规范文本体积比；结论记验收说明。
+/// 真实样本探针待外部路径提供后以同口径补跑（外部路径不入库）。
+#[test]
+#[ignore = "解码探针：cargo test -p logcore_core --lib dlt_decode_probe_synthetic -- --ignored --nocapture"]
+fn dlt_decode_probe_synthetic() {
+    const ROWS: u32 = 200_000;
+    let dir = temp_dir("dlt-probe");
+    let mut bytes = Vec::new();
+    for i in 0..ROWS {
+        let msg = format!("sensor value row {i} with padding text for realistic size");
+        bytes.extend(gen::log_record(
+            i / 10_000,
+            ((i % 10_000) * 100) as i32,
+            (i % 256) as u8,
+            0, // MSTP=log
+            4, // MTIN=info
+            true,
+            "TAPP",
+            "TCTX",
+            &gen::str_param(&msg, false),
+            1,
+        ));
+    }
+    let source_len = bytes.len() as u64;
+    let file = dlt_write(&dir, "probe.dlt", &bytes);
+
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    let started = std::time::Instant::now();
+    h.commit().unwrap();
+
+    // 轮询阶段切换：解码耗时 / 索引耗时（轮询间隔 2ms，大样本不会错过阶段）
+    let mut decode_ms = None;
+    let mut index_ms = None;
+    let mut artifact_len = 0u64;
+    let loaded;
+    loop {
+        if h.state() == State::Loaded {
+            loaded = started.elapsed();
+            break;
+        }
+        if let Ok(p) = h.progress_json() {
+            let stage = p["stage"].as_str().unwrap_or("");
+            let ms = started.elapsed().as_millis();
+            if stage == "Decoding" && decode_ms.is_none() {
+                decode_ms = Some(ms);
+            }
+            if stage == "Indexing" {
+                index_ms = Some(ms);
+            }
+        }
+        // 产物大小在 Loaded 前探测（Loaded 即清理）；解码未完成时按当前落盘值计
+        for entry in dir.read_dir().unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("logcat_dlt_") {
+                if let Ok(m) = entry.metadata() {
+                    artifact_len = artifact_len.max(m.len());
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(h.row_count().unwrap(), ROWS as u64);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+
+    let decode_ms = decode_ms.unwrap_or(0);
+    let index_ms = index_ms.unwrap_or_else(|| loaded.as_millis());
+    println!("== DLT 解码探针（合成 20 万条 verbose STRG） ==");
+    println!("源大小: {source_len} bytes");
+    println!("产物大小(峰值): {artifact_len} bytes（体积比 {:.2}x）", artifact_len as f64 / source_len as f64);
+    println!("解码耗时: {} ms（commit 到进入 Indexing）", index_ms);
+    println!("索引耗时: {} ms（进入 Indexing 到 Loaded）", loaded.as_millis() - index_ms);
+    println!("回填总耗时: {} ms", loaded.as_millis());
 }

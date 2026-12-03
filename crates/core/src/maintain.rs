@@ -18,6 +18,8 @@ use crate::sidecar::{self, EXTENSION};
 const TEMP_MARK: &str = ".tmp-";
 const SPOOL_PREFIX: &str = "logcat_spool_";
 const LIVE_PREFIX: &str = "logcat_live_";
+/// 本地解码产物前缀（design 产物命名）。
+const DLT_PREFIX: &str = "logcat_dlt_";
 const LIVE_EXT: &str = ".log";
 const LOCK_EXT: &str = ".lock";
 const DEFAULT_ENTRY_LIMIT: u64 = 1 << 30;
@@ -221,7 +223,7 @@ fn maintain_temp(dir: &Path, stats: &mut Stats) {
             }
             continue;
         }
-        if is_spool_dir(name, meta) || is_capture_file(name, meta) {
+        if is_spool_dir(name, meta) || is_capture_file(name, meta) || is_decode_file(name, meta) {
             match locks::try_take(&locks::marker_path(path)) {
                 Ok(held) => {
                     drop(held);
@@ -268,7 +270,7 @@ fn maintain_temp(dir: &Path, stats: &mut Stats) {
 /// `.lock` 标记名 → 对应产物名。
 fn marker_owner(name: &str) -> Option<String> {
     let base = name.strip_suffix(LOCK_EXT)?;
-    if is_spool_name(base) || is_live_name(base) {
+    if is_spool_name(base) || is_live_name(base) || is_dlt_name(base) {
         Some(base.to_string())
     } else {
         None
@@ -306,6 +308,17 @@ fn is_spool_dir(name: &str, meta: &fs::Metadata) -> bool {
 
 fn is_capture_file(name: &str, meta: &fs::Metadata) -> bool {
     meta.is_file() && is_live_name(name)
+}
+
+/// 本地解码产物：`logcat_dlt_<纯数字>` 文件（design 产物命名，无扩展名）。
+fn is_decode_file(name: &str, meta: &fs::Metadata) -> bool {
+    meta.is_file() && is_dlt_name(name)
+}
+
+fn is_dlt_name(name: &str) -> bool {
+    name.strip_prefix(DLT_PREFIX)
+        .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
 }
 
 fn remove_artifact(path: &Path) -> bool {
@@ -609,5 +622,103 @@ mod tests {
         let err = maintain(&relative.to_string()).unwrap_err();
         assert_eq!(err.code, INVALID_ARG);
         assert_eq!(err.params["field"], "cacheDir");
+    }
+
+    /// 7.2 helper 进程入口：由 `dlt_marker_liveness_two_processes` 以子进程方式触发。
+    /// `LOGCORE_DLT_LOCK_HELPER=lock` + 参数为产物路径：独占锁标记后挂起等待被杀；
+    /// `=maintain` + 参数为请求 JSON 文件路径：执行维护并打印结果 JSON。
+    #[test]
+    fn dlt_marker_liveness_helper() {
+        let Ok(mode) = std::env::var("LOGCORE_DLT_LOCK_HELPER") else {
+            return; // 常规全量运行时空操作
+        };
+        let arg = std::env::var("LOGCORE_DLT_LOCK_ARG").expect("helper 参数");
+        match mode.as_str() {
+            "lock" => {
+                use std::io::Write;
+                let artifact = std::path::PathBuf::from(arg);
+                let _held = locks::claim(&artifact).expect("helper 取锁标记");
+                println!("locked");
+                std::io::stdout().flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            "maintain" => {
+                let request = fs::read_to_string(arg).unwrap();
+                let result = maintain(&request).unwrap();
+                println!("{result}");
+            }
+            other => panic!("未知 helper 模式：{other}"),
+        }
+        std::process::exit(0);
+    }
+
+    /// 7.2 双进程实机验证（ignored 单跑）：进程 A 持 DLT 产物锁标记存活时，
+    /// 进程 B 启动维护不删产物（判定被占用）；A 异常退出（被杀）后 OS 释放锁，
+    /// B 维护判无主删除。结论记验收说明。
+    #[test]
+    #[ignore = "双进程实机验证：cargo test -p logcore_core --lib dlt_marker_liveness_two_processes -- --ignored"]
+    fn dlt_marker_liveness_two_processes() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        fn spawn_helper(mode: &str, arg: &str) -> Command {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["maintain::tests::dlt_marker_liveness_helper", "--exact", "--nocapture"])
+                .env("LOGCORE_DLT_LOCK_HELPER", mode)
+                .env("LOGCORE_DLT_LOCK_ARG", arg)
+                .stdout(Stdio::piped());
+            cmd
+        }
+
+        /// 跑一个 maintain helper 进程，从 stdout（含 harness 前缀行）中解析结果 JSON。
+        fn run_maintain_helper(req_file: &Path, mut cmd: Command) -> serde_json::Value {
+            let out = cmd.spawn().unwrap().wait_with_output().unwrap();
+            out.stdout
+                .split(|b| *b == b'\n')
+                .find_map(|raw| {
+                    let line = String::from_utf8_lossy(raw).trim().to_string();
+                    if line.starts_with('{') {
+                        serde_json::from_str(&line).ok()
+                    } else {
+                        None
+                    }
+                })
+                .expect("解析 B 的维护结果")
+        }
+
+        let cache = temp_dir("maint-live-cache");
+        let temp = temp_dir("maint-live-temp");
+        let artifact = temp.join("logcat_dlt_42");
+        fs::write(&artifact, b"decoded-bytes").unwrap();
+
+        // 进程 A：独占锁标记后挂起（模拟持锁存活的宿主进程）
+        let mut a = spawn_helper("lock", &artifact.to_string_lossy())
+            .spawn()
+            .unwrap();
+        let locked = std::io::BufRead::lines(std::io::BufReader::new(a.stdout.take().unwrap()))
+            .map_while(Result::ok)
+            .any(|l| l.trim() == "locked");
+        assert!(locked, "进程 A 已持锁");
+
+        // 进程 B：维护跑在独立进程里；A 存活 → 锁标记独占失败，判被占用跳过
+        let req_file = temp.parent().unwrap().join("maint-live-req.json");
+        fs::write(&req_file, request(&cache, &temp)).unwrap();
+        let stats = run_maintain_helper(&req_file, spawn_helper("maintain", &req_file.to_string_lossy()));
+        assert_eq!(stats["status"], "Ok");
+        assert_eq!(stats["skippedInUse"], 1, "A 持锁存活：维护判定被占用");
+        assert_eq!(stats["removedOrphans"], 0);
+        assert!(artifact.exists(), "产物保留");
+
+        // A 异常退出（kill）：OS 释放锁 → B 维护判无主删除
+        a.kill().unwrap();
+        a.wait().unwrap();
+        let stats = run_maintain_helper(&req_file, spawn_helper("maintain", &req_file.to_string_lossy()));
+        assert_eq!(stats["removedOrphans"], 1, "A 死亡：维护判无主删除");
+        assert!(!artifact.exists());
+        assert!(!locks::marker_path(&artifact).exists(), "锁标记一并清除");
+
+        let _ = fs::remove_dir_all(&cache);
+        let _ = fs::remove_dir_all(&temp);
+        let _ = fs::remove_file(&req_file);
     }
 }
