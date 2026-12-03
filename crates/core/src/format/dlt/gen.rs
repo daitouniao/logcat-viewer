@@ -1,0 +1,258 @@
+//! 合成 `.dlt` 生成器（design D13，仅测试）：已知答案覆盖六类参数、控制报文、
+//! non-verbose、层序组合（有无 Extra/UEH/MSBF/WTMS）、损坏记录。
+//! 与采集样本 `sample_gen.rs` 分立。v1 标准头 len 为 u16，超长记录物理不可达
+//! （design D16），超长触发路径以逻辑单测直测，不在此造样本。
+
+use crate::format::DLT_MAGIC;
+
+/// 存储头：魔数 + seconds + microseconds + ECU（LE）。
+pub fn storage(seconds: u32, micros: i32, ecu: &str) -> Vec<u8> {
+    let mut v = DLT_MAGIC.to_vec();
+    v.extend_from_slice(&seconds.to_le_bytes());
+    v.extend_from_slice(&micros.to_le_bytes());
+    let mut ecu_b = ecu.as_bytes().to_vec();
+    ecu_b.resize(4, 0);
+    v.extend_from_slice(&ecu_b);
+    v
+}
+
+/// 参数：STRG（TypeInfo + u16 长度 + 字节）。
+pub fn str_param(s: &str, msbf: bool) -> Vec<u8> {
+    let mut v = 0x0000_0100u32.to_le_bytes().to_vec();
+    let bytes = s.as_bytes();
+    let mut body = (bytes.len() as u16).to_le_bytes().to_vec();
+    body.extend_from_slice(bytes);
+    if msbf {
+        v = 0x0000_0100u32.to_be_bytes().to_vec();
+        body[0..2].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+    }
+    v.extend_from_slice(&body);
+    v
+}
+
+/// 参数：SINT（有符号，bits=8/16/32/64）。
+pub fn sint_param(v: i64, bits: u32, msbf: bool) -> Vec<u8> {
+    let tyle = match bits {
+        8 => 0x1u32,
+        16 => 0x2,
+        32 => 0x3,
+        64 => 0x4,
+        _ => unreachable!("gen: 不支持的位宽"),
+    };
+    let ti = 0x0000_0200 | (tyle << 12);
+    let mut out = param_word(ti, msbf);
+    let nb = (bits / 8) as usize;
+    let mut b = v.to_le_bytes()[..nb].to_vec();
+    if msbf {
+        b = v.to_be_bytes()[8 - nb..].to_vec();
+    }
+    out.extend_from_slice(&b);
+    out
+}
+
+/// 参数：UINT（无符号，bits=8/16/32/64/128）。
+pub fn uint_param(v: u128, bits: u32, msbf: bool) -> Vec<u8> {
+    let tyle = match bits {
+        8 => 0x1u32,
+        16 => 0x2,
+        32 => 0x3,
+        64 => 0x4,
+        128 => 0x5,
+        _ => unreachable!("gen: 不支持的位宽"),
+    };
+    let ti = 0x0000_0300 | (tyle << 12);
+    let mut out = param_word(ti, msbf);
+    let nb = (bits / 8) as usize;
+    let le = v.to_le_bytes()[..nb].to_vec();
+    if msbf {
+        out.extend_from_slice(&v.to_be_bytes()[16 - nb..]);
+    } else {
+        out.extend_from_slice(&le);
+    }
+    out
+}
+
+/// 参数：FLOA（bits=32/64）。
+pub fn floa_param(v: f64, bits: u32, msbf: bool) -> Vec<u8> {
+    let tyle = match bits {
+        32 => 0x3u32,
+        64 => 0x4,
+        _ => unreachable!("gen: 不支持的位宽"),
+    };
+    let ti = 0x0000_0400 | (tyle << 12);
+    let mut out = param_word(ti, msbf);
+    if bits == 32 {
+        let b = (v as f32).to_le_bytes();
+        if msbf {
+            out.extend_from_slice(&(v as f32).to_be_bytes());
+        } else {
+            out.extend_from_slice(&b);
+        }
+    } else if msbf {
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// 参数：BOOL（1 字节）。
+pub fn bool_param(v: bool) -> Vec<u8> {
+    let mut out = 0x0000_0500u32.to_le_bytes().to_vec();
+    out.push(v as u8);
+    out
+}
+
+/// 参数：RAWD（TypeInfo + u16 长度 + 原始字节）。
+pub fn raw_param(bytes: &[u8], msbf: bool) -> Vec<u8> {
+    let mut out = param_word(0x0000_0600, msbf);
+    if msbf {
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn param_word(ti: u32, msbf: bool) -> Vec<u8> {
+    (if msbf { ti.to_be_bytes() } else { ti.to_le_bytes() }).to_vec()
+}
+
+/// 组装一条完整记录：标准头（htyp/mcnt/len BE）+ Extra + UEH + payload。
+#[allow(clippy::too_many_arguments)]
+pub fn record(
+    seconds: u32,
+    micros: i32,
+    ecu: &str,
+    mcnt: u8,
+    msbf: bool,
+    weid: Option<u32>,
+    wsid: Option<u32>,
+    wtms: Option<u32>,
+    ueh: Option<(u8, u8, &str, &str)>, // (msin, noar, apid, ctid)
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x01 | (if msbf { 0x02 } else { 0 })); // UEH 位由 ueh 参数决定，见下
+    body.push(mcnt);
+    let mut htyp = 0x20u8; // v1（高 3 位 = 001）
+    let mut extra = Vec::new();
+    if let Some(v) = weid {
+        htyp |= 0x04;
+        extra.extend_from_slice(&v.to_be_bytes());
+    }
+    if let Some(v) = wsid {
+        htyp |= 0x08;
+        extra.extend_from_slice(&v.to_be_bytes());
+    }
+    if let Some(v) = wtms {
+        htyp |= 0x10;
+        extra.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut ueh_bytes = Vec::new();
+    if let Some((msin, noar, apid, ctid)) = ueh {
+        htyp |= 0x01;
+        ueh_bytes.push(msin);
+        ueh_bytes.push(noar);
+        let mut a = apid.as_bytes().to_vec();
+        a.resize(4, 0);
+        ueh_bytes.extend_from_slice(&a);
+        let mut c = ctid.as_bytes().to_vec();
+        c.resize(4, 0);
+        ueh_bytes.extend_from_slice(&c);
+    }
+    body[0] = htyp | (if msbf { 0x02 } else { 0 });
+    let len = STD + extra.len() + ueh_bytes.len() + payload.len();
+    body.extend_from_slice(&(len as u16).to_be_bytes());
+    body.extend_from_slice(&extra);
+    body.extend_from_slice(&ueh_bytes);
+    body.extend_from_slice(payload);
+
+    let mut v = storage(seconds, micros, ecu);
+    v.extend_from_slice(&body);
+    v
+}
+
+const STD: usize = 4; // 标准头 htyp + mcnt + len
+
+/// verbose 日志记录便捷构造（无 Extra）。
+pub fn log_record(
+    seconds: u32,
+    micros: i32,
+    mcnt: u8,
+    mstp: u8,
+    mtin: u8,
+    verbose: bool,
+    apid: &str,
+    ctid: &str,
+    params: &[u8],
+    noar: u8,
+) -> Vec<u8> {
+    let msin = (verbose as u8) | (mstp << 1) | (mtin << 5);
+    record(seconds, micros, "ECU1", mcnt, false, None, None, None, Some((msin, noar, apid, ctid)), params)
+}
+
+/// 控制记录便捷构造。
+pub fn control_record(seconds: u32, mcnt: u8, payload: &[u8]) -> Vec<u8> {
+    let msin = (3u8 << 1) | (0u8 << 5); // MSTP=control, MTIN=request, VERB=0
+    record(seconds, 0, "ECU1", mcnt, false, None, None, None, Some((msin, 0, "CM", "TST")), payload)
+}
+
+/// non-verbose 记录便捷构造（与 dlt-viewer 实测形态对齐：log + info 子类型）。
+pub fn nonverbose_record(seconds: u32, mcnt: u8, id: u32, data: &[u8]) -> Vec<u8> {
+    let msin = (0u8 << 1) | (4u8 << 5); // MSTP=log, MTIN=info, VERB=0
+    let mut payload = id.to_le_bytes().to_vec();
+    payload.extend_from_slice(data);
+    record(seconds, 0, "ECU1", mcnt, false, None, None, None, Some((msin, 0, "TAPP", "TCTX")), &payload)
+}
+
+/// 损坏记录：给定长度字段的垃圾块（魔数命中但内容非法）。
+pub fn corrupt_record(garbage: &[u8]) -> Vec<u8> {
+    let mut v = storage(0, 0, "ECU1");
+    // 标准头：v1、len=0（< 4 → 层序不可信）
+    v.extend_from_slice(&[0x20, 0x01, 0x00, 0x00]);
+    v.extend_from_slice(garbage);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gen_storage_header_layout() {
+        let s = storage(1_700_000_000, 123_456, "ECU1");
+        assert_eq!(&s[0..4], &[0x44, 0x4C, 0x54, 0x01]);
+        assert_eq!(&s[4..8], &1_700_000_000u32.to_le_bytes());
+        assert_eq!(&s[8..12], &123_456i32.to_le_bytes());
+        assert_eq!(&s[12..16], b"ECU1");
+        assert_eq!(s.len(), 16);
+    }
+
+    #[test]
+    fn gen_record_len_is_big_endian_and_excludes_storage() {
+        let rec = log_record(100, 0, 7, 0, 4, true, "AP", "CT", &str_param("hi", false), 1);
+        // 标准 htyp: v1|UEH = 0x21
+        assert_eq!(rec[16], 0x21);
+        assert_eq!(rec[17], 7);
+        let len = ((rec[18] as usize) << 8) | rec[19] as usize;
+        assert_eq!(len, rec.len() - 16);
+        // 无 Extra：UEH 从 rec[20] 起。msin = VERB|MSTP<<1|MTIN<<5 = 1|0|4<<5
+        assert_eq!(rec[20], 1 | (4 << 5));
+        assert_eq!(rec[21], 1); // noar
+        assert_eq!(&rec[22..26], b"AP\0\0");
+        assert_eq!(&rec[26..30], b"CT\0\0");
+        // payload = str_param("hi")
+        assert_eq!(&rec[30..34], &0x0000_0100u32.to_le_bytes());
+    }
+
+    #[test]
+    fn gen_uint_param_word_layout() {
+        let p = uint_param(65500, 32, false);
+        assert_eq!(&p[..4], &(0x0000_0300u32 | (0x3u32 << 12)).to_le_bytes());
+        assert_eq!(&p[4..8], &65500u32.to_le_bytes());
+        let pbe = uint_param(65500, 32, true);
+        assert_eq!(&pbe[4..8], &65500u32.to_be_bytes());
+    }
+}

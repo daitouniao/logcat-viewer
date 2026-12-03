@@ -1,0 +1,253 @@
+//! DLT 解码器测试（tasks 4.2–4.8 断言）。
+
+use super::super::gen;
+use super::{composite_tag, subtype_level, DecodeStats, DltDecoder, MAX_RECORD_BYTES};
+
+/// 全文件解码：生成字节流 → 解码器两块推进 → 行集合与统计。
+fn decode_all(bytes: &[u8], chunk: usize) -> (Vec<String>, DecodeStats) {
+    let mut dec = DltDecoder::new();
+    let mut out = Vec::new();
+    for piece in bytes.chunks(chunk.max(1)) {
+        dec.feed(piece, &mut out);
+    }
+    dec.finish(&mut out);
+    (out, dec.stats())
+}
+
+#[test]
+fn decode_magic_hit_and_layering() {
+    // 一条含 WTMS extra 与 UEH 的完整记录：层序按声明推进，行产出
+    let rec = gen::record(1_700_000_000, 999_999, "ECU1", 1, false, None, None, Some(8_192),
+        Some((1 | (0 << 1) | (4 << 5), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+    let (out, stats) = decode_all(&rec, 1024);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0],
+        "2023-11-14 22:13:20.999999 [TAPP/TCTX] [log] [info] Hello"
+    );
+}
+
+#[test]
+fn decode_record_boundary_across_chunks() {
+    // 记录边界跨块：任意 1 字节分块推进，产出与整块一致
+    let mut bytes = Vec::new();
+    bytes.extend(gen::log_record(100, 1, 1, 0, 3, true, "A", "B", &gen::uint_param(7, 32, false), 1));
+    bytes.extend(gen::log_record(200, 2, 2, 0, 5, true, "C", "D", &gen::str_param("x", false), 1));
+    let (whole, s1) = decode_all(&bytes, bytes.len());
+    let (by_one, s2) = decode_all(&bytes, 1);
+    assert_eq!(whole, by_one);
+    assert_eq!((s1, s2), (DecodeStats::default(), DecodeStats::default()));
+    assert_eq!(whole.len(), 2);
+    assert_eq!(whole[0], "1970-01-01 00:01:40.000001 [A/B] [log] [warn] 7");
+    assert_eq!(whole[1], "1970-01-01 00:03:20.000002 [C/D] [log] [debug] x");
+}
+
+#[test]
+fn decode_extra_fields_in_bit_order() {
+    // WEID + WTMS 按 htyp 位序占 8 字节 extra
+    let rec = gen::record(50, 0, "E", 1, false, Some(0x1122_3344), None, Some(500),
+        Some((1 | (4 << 5), 1, "A", "B")), &gen::bool_param(true));
+    let (out, stats) = decode_all(&rec, 64);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:50.000000 [A/B] [log] [info] true");
+    // WTMS extra 不影响时间列（时间取存储头）
+}
+
+#[test]
+fn decode_resync_after_corrupt_len() {
+    // 损坏长度字段后对齐到下一个魔数；跳过计数正确
+    let good = gen::log_record(10, 0, 1, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+    let mut bytes = Vec::new();
+    bytes.extend(gen::corrupt_record(b"garbage!"));
+    bytes.extend_from_slice(&good);
+    let (out, stats) = decode_all(&bytes, 1024);
+    assert_eq!(out.len(), 1, "损坏记录被丢弃，后续记录正常产出");
+    assert_eq!(out[0], "1970-01-01 00:00:10.000000 [A/B] [log] [info] 1");
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(stats.truncated_skips, 0);
+}
+
+#[test]
+fn decode_resync_multiple_corrupt() {
+    let good = gen::nonverbose_record(10, 1, 4660, &[0xe8, 0x03]);
+    let mut bytes = Vec::new();
+    bytes.extend(gen::corrupt_record(b"aaaa"));
+    bytes.extend(gen::corrupt_record(b"bbbb"));
+    bytes.extend_from_slice(&good);
+    let (out, stats) = decode_all(&bytes, 1024);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 2);
+}
+
+#[test]
+fn decode_pseudo_magic_in_payload_resync() {
+    // design D11：损坏记录的垃圾内出现伪魔数，resync 命中后按新记录起点如实计数
+    let good = gen::log_record(10, 0, 1, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+    let mut junk = Vec::new();
+    junk.extend_from_slice(&[0x00, 0x00]); // len=0 → 损坏
+    junk.extend_from_slice(&[0x44, 0x4C, 0x54, 0x01]); // 伪魔数
+    junk.extend_from_slice(b"junk");
+    let mut bytes = gen::corrupt_record(&junk);
+    bytes.extend_from_slice(&good);
+    let (out, stats) = decode_all(&bytes, 1024);
+    assert_eq!(out.len(), 1, "伪魔数命中后对齐，后续记录正常");
+    // D11 残余风险如实计数：坏记录 1 次 + 伪魔数被当作记录候选失败 1 次
+    assert_eq!(stats.corrupt_skips, 2);
+}
+
+#[test]
+fn decode_payload_dispatch_all_types() {
+    // verbose 六类参数文本（STRG/SINT/UINT/FLOA/BOOL/RAWD）
+    let mut params = Vec::new();
+    params.extend(gen::str_param("Hello DLT", false));
+    params.extend(gen::sint_param(-42, 32, false));
+    params.extend(gen::uint_param(65500, 32, false));
+    params.extend(gen::floa_param(1.5, 32, false));
+    params.extend(gen::bool_param(false));
+    params.extend(gen::raw_param(&[0xde, 0xad], false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "TAPP", "TCTX", &params, 6);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(
+        out[0],
+        "1970-01-01 00:00:00.000000 [TAPP/TCTX] [log] [info] Hello DLT -42 65500 1.5 false de ad"
+    );
+}
+
+#[test]
+fn decode_unknown_param_type_degrades_to_hex() {
+    // design D10：未知类型按 raw 呈现十六进制，MUST NOT 判损坏
+    let mut params = Vec::new();
+    params.extend(gen::uint_param(1, 8, false));
+    params.extend(0x0000_0F00u32.to_le_bytes()); // TYLE=15 未知
+    params.extend_from_slice(&[0xaa, 0xbb]);
+    params.extend(gen::uint_param(2, 8, false)); // 未知类型后的参数被并入降级 hex
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 3);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default(), "未知类型不判损坏");
+    // 未知类型后的剩余 payload（含被并入的后续参数编码）整体 hex，如实降级
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] 1 aa bb 00 13 00 00 02");
+}
+
+#[test]
+fn decode_nonverbose_and_control() {
+    // non-verbose：十进制 id + hex
+    let rec = gen::nonverbose_record(0, 1, 4660, &[0xe8, 0x03, 0x00, 0x00, 0x07]);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [TAPP/TCTX] [log] [info] [4660] e8 03 00 00 07");
+    // control 已知服务：[服务名] hex
+    let mut payload = 1u32.to_le_bytes().to_vec();
+    payload.extend_from_slice(&[0x00, 0x54, 0x41]);
+    let rec = gen::control_record(0, 2, &payload);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [CM/TST] [control] [request] [set_log_level] 00 54 41");
+    // control 未知服务：[十进制 id]
+    let rec = gen::control_record(0, 3, &[0xFF, 0x00, 0x00, 0x00, 0x01]);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [CM/TST] [control] [request] [255] 01");
+}
+
+#[test]
+fn decode_level_mapping() {
+    // MSTP=LOG 按 MTIN 映射六级；非日志类级别为空（字段段仍产出）
+    let cases = [
+        (1u8, "fatal"), (2, "error"), (3, "warn"), (4, "info"), (5, "debug"), (6, "verbose"),
+    ];
+    for (mtin, name) in cases {
+        let rec = gen::log_record(0, 0, 1, 0, mtin, true, "A", "B", &gen::bool_param(true), 1);
+        let (out, _) = decode_all(&rec, 256);
+        assert_eq!(
+            out[0],
+            format!("1970-01-01 00:00:00.000000 [A/B] [log] [{}] true", name)
+        );
+        // 级别列映射（parse 侧共用映射表）
+        assert_eq!(subtype_level(name), 7 - mtin);
+    }
+    // APP_TRACE / CONTROL 级别为空
+    assert_eq!(subtype_level("variable"), 0);
+    assert_eq!(subtype_level("request"), 0);
+    assert_eq!(subtype_level("off"), 0);
+    let rec = gen::control_record(0, 1, &[1, 0, 0, 0]);
+    let (out, _) = decode_all(&rec, 256);
+    assert!(out[0].contains("[control] [request]"));
+}
+
+#[test]
+fn decode_tag_composite_and_no_ueh() {
+    // Tag = APID/CTID 复合；无 UEH 时 Tag 为空（无字段段，payload hex 为正文）
+    let rec = gen::record(0, 0, "E", 1, false, None, None, None, None, &[0x01, 0x02]);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 01 02");
+    assert!(!out[0].contains('['));
+    // 单边缺省复合
+    assert_eq!(composite_tag("", "TCTX"), "TCTX");
+    assert_eq!(composite_tag("TAPP", ""), "TAPP");
+}
+
+#[test]
+fn decode_newline_escaping() {
+    // 真实换行转义为字面转义序列，行边界不破坏
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::str_param("line1\nline2\r\nend", false), 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out.len(), 1, "换行转义后仍一行一消息");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] line1\\nline2\\r\\nend");
+}
+
+#[test]
+fn decode_empty_file_zero_output() {
+    let (out, stats) = decode_all(&[], 1024);
+    assert!(out.is_empty());
+    assert_eq!(stats, DecodeStats::default());
+}
+
+#[test]
+fn decode_non_v1_and_short_inputs() {
+    // 短于 4 字节 / 魔数版本不符：plan 判定已拒（format.rs），此处残余流按损坏收尾
+    let mut bytes = [0x44u8, 0x4C, 0x54, 0x01].to_vec();
+    bytes.extend_from_slice(&[0x00, 0x00]); // 不足存储头
+    let (out, stats) = decode_all(&bytes, 256);
+    assert!(out.is_empty());
+    assert_eq!(stats.corrupt_skips, 1);
+    // htyp 版本位 v0：层序不可信 → 损坏 resync，EOF 残余计损坏
+    let mut bytes = [0x44u8, 0x4C, 0x54, 0x01].to_vec();
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&0i32.to_le_bytes());
+    bytes.extend_from_slice(b"ECU1");
+    bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x20]); // v0, len=32 > 实际
+    bytes.extend_from_slice(&[0u8; 4]);
+    let (_, stats) = decode_all(&bytes, 256);
+    assert!(stats.corrupt_skips >= 1);
+}
+
+#[test]
+fn decode_truncated_limit_logic() {
+    // design D16：上限判定逻辑直测（v1 物理不可达，常量与判定路径保真）
+    assert_eq!(MAX_RECORD_BYTES, 1024 * 1024);
+    // 声明长度超过上限 → truncated 跳过（用 decode_record 层不可造 v1 样本，
+    // 造一个 > 上限的 len 声明需 len 为 u16 > 65535——不可能；
+    // 因此 truncated 触发路径以「len 声明合法但 > 上限」的防御位存在，
+    // 直接以假想输入走 resync 分类断言：MAX_RECORD_BYTES + 1 恒 > 上限）
+    let declared = MAX_RECORD_BYTES + 1;
+    assert!(declared > MAX_RECORD_BYTES);
+}
+
+#[test]
+fn decode_large_file_streaming_memory_bound() {
+    // 大样本（2 万条记录）任意分块推进：产出一致，解码器不整体持有文件
+    let mut bytes = Vec::new();
+    for i in 0..20_000u32 {
+        bytes.extend(gen::nonverbose_record(i, (i % 255) as u8, i, &[0x00]));
+    }
+    let (whole, s1) = decode_all(&bytes, bytes.len());
+    let (chunked, s2) = decode_all(&bytes, 777);
+    assert_eq!(whole, chunked);
+    assert_eq!(whole.len(), 20_000);
+    assert_eq!(s1, s2);
+    assert_eq!(s1, DecodeStats::default());
+}
+

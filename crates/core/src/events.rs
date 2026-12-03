@@ -15,6 +15,8 @@ pub enum Stage {
     Indexing = 2,
     Capturing = 3,
     Draining = 4,
+    /// 本地解码（DLT）：解码 → 索引 → 完成，阶段序固定单调。
+    Decoding = 5,
 }
 
 impl Stage {
@@ -25,6 +27,7 @@ impl Stage {
             Stage::Indexing => "Indexing",
             Stage::Capturing => "Capturing",
             Stage::Draining => "Draining",
+            Stage::Decoding => "Decoding",
         }
     }
 
@@ -34,6 +37,7 @@ impl Stage {
             2 => Stage::Indexing,
             3 => Stage::Capturing,
             4 => Stage::Draining,
+            5 => Stage::Decoding,
             _ => Stage::Opening,
         }
     }

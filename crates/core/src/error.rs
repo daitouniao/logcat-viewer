@@ -24,6 +24,8 @@ pub const SUBSTR_INVALID: i32 = 18;
 pub const PANIC: i32 = 19;
 /// 作废句柄上被拒操作的返回码。
 pub const HANDLE_INVALID: i32 = 20;
+/// DLT 首条记录解析失败且无法重同步（design D8）；params 携带失败记录偏移。
+pub const DLT_DECODE_FAILED: i32 = 21;
 
 #[derive(Debug, Clone)]
 pub struct CoreError {
@@ -77,6 +79,7 @@ pub fn code_name(code: i32) -> &'static str {
         SUBSTR_INVALID => "SUBSTR_INVALID",
         PANIC => "PANIC",
         HANDLE_INVALID => "HANDLE_INVALID",
+        DLT_DECODE_FAILED => "DLT_DECODE_FAILED",
         _ => "UNKNOWN",
     }
 }
@@ -96,6 +99,7 @@ pub fn param_keys(code: i32) -> &'static [&'static str] {
         PROXY_LAUNCH_FAILED => &["proxyPath", "osError"],
         REGEX_INVALID => &["reason"],
         SUBSTR_INVALID => &["reason"],
+        DLT_DECODE_FAILED => &["offset"],
         _ => &[],
     }
 }
@@ -142,6 +146,7 @@ mod tests {
             (SUBSTR_INVALID, 18),
             (PANIC, 19),
             (HANDLE_INVALID, 20),
+            (DLT_DECODE_FAILED, 21),
         ];
         for (code, expected) in table {
             assert_eq!(code, expected, "码值漂移：{}", code_name(code));
@@ -153,7 +158,8 @@ mod tests {
         assert_eq!(code_name(18), "SUBSTR_INVALID");
         assert_eq!(code_name(19), "PANIC");
         assert_eq!(code_name(20), "HANDLE_INVALID");
-        assert_eq!(code_name(21), "UNKNOWN");
+        assert_eq!(code_name(21), "DLT_DECODE_FAILED");
+        assert_eq!(code_name(22), "UNKNOWN");
     }
 
     #[test]
@@ -178,6 +184,7 @@ mod tests {
             (SUBSTR_INVALID, &["reason"]),
             (PANIC, &[]),
             (HANDLE_INVALID, &[]),
+            (DLT_DECODE_FAILED, &["offset"]),
         ];
         for (code, keys) in expected {
             assert_eq!(param_keys(*code), *keys, "params 键集漂移：{}", code_name(*code));

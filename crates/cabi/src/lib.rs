@@ -743,7 +743,7 @@ pub extern "C" fn logcore_test_panic() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logcore_core::error::CLOSED;
+    use logcore_core::error::{CLOSED, DLT_DECODE_FAILED};
     use logcore_core::testutil::{file_request, temp_dir, text_file, wait_until};
     use std::ffi::CString;
 
@@ -919,6 +919,32 @@ mod tests {
             .expect("失败经错误事件上报");
         assert_eq!(err["code"], 12);
         assert_eq!(err["params"]["path"], file.to_string_lossy().as_ref());
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn dlt_decode_failure_surfaces_as_error_event() {
+        let dir = temp_dir("ffi-dlt-fail");
+        // 魔数命中但内容全为损坏记录（len=0）→ 解码装载首条即失败
+        let mut bytes = vec![0x44u8, 0x4C, 0x54, 0x01];
+        bytes.extend_from_slice(&[0x00u8; 32]);
+        let file = dir.join("bad.dlt");
+        std::fs::write(&file, &bytes).unwrap();
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-dlt-f", "", &[], 500, "Auto");
+        let (_, handle, plan_value) = plan(&req);
+        assert_eq!(plan_value["route"], "LocalDecode");
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Failed));
+        let events = poll(handle);
+        let err = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["type"] == "error")
+            .expect("失败经错误事件上报");
+        assert_eq!(err["code"], DLT_DECODE_FAILED);
+        assert_eq!(err["params"]["offset"], 0);
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
     }
