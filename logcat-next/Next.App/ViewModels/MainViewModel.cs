@@ -272,7 +272,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool CanStopCapture => IsCapturing;
 
-    public bool CanClearLog => SelectedDevice is not null && !CaptureActive;
+    public bool CanClearLog => SelectedDevice is not null && !ExportActive
+        && _captureState is not (CaptureState.Starting or CaptureState.Stopping);
 
     /// <summary>另存为：有内容且未在采集 / 收尾中。</summary>
     public bool CanSaveAs => HasRows && !CaptureActive && (_captureFilePath is not null || _openedFilePath is not null);
@@ -647,21 +648,118 @@ public sealed class MainViewModel : INotifyPropertyChanged
         });
     }
 
-    /// <summary>清空当前选中设备的日志缓冲区（显式动作，采集期间禁用）。</summary>
+    /// <summary>
+    /// 清空当前选中设备的日志缓冲区（显式动作）。采集运行中先确认，再丢弃已采集内容并清缓冲、重开采集；
+    /// 非采集态维持直清。确认委托由窗口注入，缺省直接通过（无界面测试口径）。
+    /// </summary>
+    public Func<Task<bool>>? ConfirmCaptureClear { get; set; }
+
+    /// <summary>测试 seam：无窗口环境用假重开代替 StartCaptureAsync 的 UI 调度。</summary>
+    internal Func<Task>? RestartCaptureForTest { get; set; }
+
+    /// <summary>测试 seam：停流阶段失败的既有收尾（无窗口环境用假收尾代替）。</summary>
+    internal Func<Task>? StopFallbackForTest { get; set; }
+
+    /// <summary>采集态清空确认对话框的本地化文案（窗口据此构造，语言切换即时刷新）。</summary>
+    public string ClearConfirmTitle => _loc["Capture.ClearConfirmTitle"];
+    public string ClearConfirmText => _loc["Capture.ClearConfirmText"];
+    public string ClearConfirmOk => _loc["Capture.ClearConfirmOk"];
+    public string ClearConfirmCancel => _loc["Capture.ClearConfirmCancel"];
+
     public async Task ClearLogAsync()
     {
-        if (SelectedDevice is not { } device || CaptureActive)
+        if (SelectedDevice is not { } device || !CanClearLog)
         {
             return;
         }
+        if (_captureState != CaptureState.Capturing)
+        {
+            try { await ClearDeviceLogAsync(device.Serial); } catch { /* 状态已由 ClearDeviceLogAsync 落 */ }
+            return;
+        }
+
+        var confirmed = ConfirmCaptureClear is { } confirm
+            ? await confirm()
+            : true;
+        if (!confirmed)
+        {
+            return;   // 取消确认零副作用
+        }
+
+        var controller = _capture;
         try
         {
-            await Task.Run(() => _adb.ClearLogAsync(device.Serial, CancellationToken.None));
+            if (controller is not null)
+            {
+                UnhookCapture(controller);
+                await controller.DiscardAsync();
+                controller.Dispose();
+                _capture = null;
+            }
+        }
+        catch (Exception error)
+        {
+            // 停流阶段失败：内容尚未丢弃，按既有掉线收尾提升为文件视图
+            if (controller is not null)
+            {
+                _capture = controller;
+                controller.Changed += OnCaptureChanged;
+                controller.StreamEnded += OnCaptureStreamEnded;
+                if (StopFallbackForTest is { } fallback)
+                {
+                    await fallback();
+                }
+                else
+                {
+                    await StopCaptureAsync();
+                }
+            }
+            SetStatus("Status.ClearLogStopFailed", error.Message);
+            return;
+        }
+
+        Exception? clearError = null;
+        try
+        {
+            await ClearDeviceLogAsync(device.Serial);
+        }
+        catch (Exception error)
+        {
+            clearError = error;   // 清缓冲失败不影响重开
+        }
+        SetCaptureState(CaptureState.Idle);
+        try
+        {
+            if (RestartCaptureForTest is { } restart)
+            {
+                await restart();
+            }
+            else
+            {
+                await StartCaptureAsync();
+            }
+            SetStatus(clearError is null
+                ? "Status.ClearLogCaptureRestarted"
+                : "Status.ClearLogPartial", clearError?.Message ?? "");
+        }
+        catch (Exception error)
+        {
+            SetCaptureState(CaptureState.Idle);
+            SetStatus("Status.ClearLogRestartFailed", error.Message);
+        }
+    }
+
+    async Task ClearDeviceLogAsync(string serial)
+    {
+        try
+        {
+            await Task.Run(() => _adb.ClearLogAsync(serial, CancellationToken.None));
             SetStatus("Status.ClearLogSucceeded");
         }
         catch (Exception error)
         {
             SetStatus("Status.ClearLogFailed", error.Message);
+            throw;
         }
     }
 
@@ -1269,6 +1367,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>测试 seam：直接切换采集状态（可用性断言）。</summary>
     internal void SetCaptureStateForTest(CaptureState state) => SetCaptureState(state);
+
+    /// <summary>测试 seam：注入采集控制器（丢弃 / 停流失败分支）。</summary>
+    internal void SetCaptureControllerForTest(CaptureController controller)
+    {
+        _capture = controller;
+        controller.Changed += OnCaptureChanged;
+        controller.StreamEnded += OnCaptureStreamEnded;
+    }
 
     /// <summary>测试 seam：当前采集文件路径（另存为 / 兜底断言）。</summary>
     internal string? CaptureFilePathForTest => _captureFilePath;

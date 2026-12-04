@@ -57,6 +57,7 @@ public partial class MainWindow : Window
         Canvas.Selection = _selection;
         _selection.Changed += () => _vm.SetSelectionState(!_selection.IsEmpty);
         Canvas.MarkView = _vm.MarkView;
+        _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
         // 采集期间上滚立即暂停跟随：滚轮与追加贴底同时发生时会互相拉扯造成闪烁
@@ -1020,6 +1021,39 @@ public partial class MainWindow : Window
 
     async void OnClearLogClick(object? sender, RoutedEventArgs e) =>
         await _vm.ClearLogAsync();
+
+    /// <summary>采集态清空确认：确认文案与按钮随运行时语言切换即时刷新。</summary>
+    async Task<bool> ConfirmClearCaptureLogAsync()
+    {
+        var ok = new Button { Content = _vm.ClearConfirmOk, IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = _vm.ClearConfirmCancel, IsCancel = true };
+        var dialog = new Window
+        {
+            Title = _vm.ClearConfirmTitle,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(20),
+                Spacing = 16,
+                Children =
+                {
+                    new TextBlock { Text = _vm.ClearConfirmText, TextWrapping = TextWrapping.Wrap },
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { ok, cancel },
+                    },
+                },
+            },
+        };
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(this);
+    }
 
     async void OnSaveAsClick(object? sender, RoutedEventArgs e) =>
         await _vm.SaveAsAsync(this);

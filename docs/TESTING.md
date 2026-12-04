@@ -15,6 +15,12 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-04 **next-clear-logcat**：Next.Tests 382 → **391**（+9：`ClearLogFlowTests` 7 条——取消确认零副作用、
+> 确认后丢弃清缓冲重开、清缓冲失败仍继续采集、重开失败回到未打开、采集态门控放开、非采集态不弹确认、
+> 双语键在位；`ClearDiscardTests` 2 条——关闭即丢弃无提升、停流阶段失败不设备清缓冲并提示未完成；
+> 另 `CaptureAvailabilityTests` 1 条门控断言由「采集中清空禁用」改为「可用」）。全量实测 Next **391/391**，
+> 主仓 `logcat.Tests` en-US **932/932** 全绿，无跳过；覆盖率未重采。
+
 > 2026-12-04 **next-export-rows**：Next.Tests 351 → **382**（+31：`RowSetExportContentTests` 4 条内容契约
 > ——多段区间按行序写出、原文逐字节一致、续行内部换行保留、无页头列名 BOM、空区间零字节文件；
 > `RowSetExportOutcomeTests` 5 条——取数失败整体失败、短页计失败、取消中途不留产物、覆盖失败保留原目标、

@@ -71,14 +71,14 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void ClearLog_DisabledWhileCapturing()
+    public void ClearLog_EnabledWhileCapturing()
     {
         var vm = MakeViewModel();
         vm.SelectedDevice = new AdbDevice("S1", "Pixel", true);
         Assert.True(vm.CanClearLog);
 
         vm.SetCaptureStateForTest(CaptureState.Capturing);
-        Assert.False(vm.CanClearLog);
+        Assert.True(vm.CanClearLog);
         Assert.False(vm.CanStartCapture);
         Assert.True(vm.CanStopCapture);
     }
