@@ -12,6 +12,7 @@ import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS } from '../tools/rows.js';
 import { CRASH_KIND_UNKNOWN, crashKindName } from '../logcore/crash-kind.js';
+import { invalidArgumentMessage } from '../logcore/codes.js';
 import type { LogcoreEngine } from '../logcore/engine.js';
 
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
@@ -97,6 +98,21 @@ function normalizeEngineError(error: unknown): ToolError {
   if (error instanceof ToolError) return error;
   const message = error instanceof Error ? error.message : String(error);
   return new ToolError(ToolErrorCode.EngineUnavailable, `Logcore engine failure: ${message}`);
+}
+
+/**
+ * 打开阶段的引擎错误描述（可单测的纯函数，design D1/D7）。
+ *
+ * 引擎已把失败归因到具体字段时，描述按参数类形态指明该字段（不外露引擎码）；
+ * 否则沿用既有文案，保留「打开失败需重开文档」的提示。
+ */
+export function openEngineErrorMessage(code: number, params: unknown): string {
+  const p = (params ?? {}) as Record<string, unknown>;
+  const field = typeof p['field'] === 'string' ? p['field'] : '';
+  if (field !== '') {
+    return invalidArgumentMessage(field);
+  }
+  return `Logcore failed during load (engine code ${code}); reopen the document`;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -358,7 +374,7 @@ export class DocumentManager {
       default:
         return new ToolError(
           ToolErrorCode.EngineHandleInvalid,
-          `Logcore failed during load (engine code ${code}); reopen the document`,
+          openEngineErrorMessage(code, params),
         );
     }
   }

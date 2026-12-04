@@ -9,6 +9,7 @@ import { describe, it } from 'node:test';
 
 import { ToolErrorCode } from '../src/contract.js';
 import { EngineCode, engineCodeName, mapEngineError } from '../src/logcore/codes.js';
+import { openEngineErrorMessage } from '../src/docs/manager.js';
 
 describe('binding error map', () => {
   it('文件缺失映射 TOOL_FILE_NOT_FOUND，描述回显路径', () => {
@@ -89,5 +90,33 @@ describe('binding error map', () => {
       const mapped = mapEngineError({ code, params: {} });
       assert.equal(mapped.code, ToolErrorCode.Failed, `engine code ${code}`);
     }
+  });
+
+  it('参数类拒绝带字段归属时，描述指明该字段且不外露引擎原始错误码', () => {
+    const mapped = mapEngineError({ code: EngineCode.InvalidArg, params: { field: 'row' } });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /row/, '描述须指明出错的字段名');
+    assert.doesNotMatch(mapped.message, /InvalidArg/i, '不得泄漏引擎原始错误码');
+    assert.doesNotMatch(mapped.message, /engine code/i, '不得泄漏引擎原始错误码');
+  });
+
+  it('无字段归属的失败沿用既有兜底文案', () => {
+    const mapped = mapEngineError({ code: EngineCode.InvalidArg, params: {} });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.equal(mapped.message, 'Logcore operation failed (engine code 6 InvalidArg)');
+  });
+});
+
+describe('open engine error message', () => {
+  it('打开阶段的字段归属：指明字段且不外露引擎码', () => {
+    const message = openEngineErrorMessage(EngineCode.InvalidArg, { field: 'options.tempDir' });
+    assert.match(message, /options\.tempDir/, '描述须指明出错的字段名');
+    assert.doesNotMatch(message, /InvalidArg/i, '不得泄漏引擎原始错误码');
+    assert.doesNotMatch(message, /engine code/i, '不得泄漏引擎原始错误码');
+  });
+
+  it('打开阶段无字段归属：沿用既有文案与重开提示', () => {
+    const message = openEngineErrorMessage(EngineCode.InvalidArg, {});
+    assert.equal(message, 'Logcore failed during load (engine code 6); reopen the document');
   });
 });
