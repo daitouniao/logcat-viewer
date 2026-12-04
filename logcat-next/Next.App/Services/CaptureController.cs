@@ -322,6 +322,31 @@ public sealed class CaptureController : IDisposable
         return null;
     }
 
+    /// <summary>
+    /// 丢弃当前采集源并回到空闲（采集中清空日志的第②步）：停取流、关闭句柄、删除采集文件。
+    /// 不排空、不提升；取流阶段已有错误时抛错，由宿主按既有掉线收尾保留内容。
+    /// </summary>
+    public async Task DiscardAsync(CancellationToken token = default)
+    {
+        await _lifecycle.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            if (_feedError is { } error)
+            {
+                throw error;
+            }
+            await CloseCoreAsync().ConfigureAwait(false);
+            Rows = 0;
+            CapturePath = null;
+            State = CaptureState.Idle;
+            Raise();
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
     /// <summary>关闭采集源并回到空闲（失败兜底完成、退出或开始新的文档时调用）。</summary>
     public async Task CloseAsync()
     {
