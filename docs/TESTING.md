@@ -28,6 +28,9 @@
 > 双语键在位；`ClearDiscardTests` 2 条——关闭即丢弃无提升、停流阶段失败不设备清缓冲并提示未完成；
 > 另 `CaptureAvailabilityTests` 1 条门控断言由「采集中清空禁用」改为「可用」）。全量实测 Next **391/391**，
 > 主仓 `logcat.Tests` en-US **932/932** 全绿，无跳过；覆盖率未重采。
+>
+> 2026-12-04 **合入 master 后复验**：两 change 叠加后在同一工作树复跑，Next.Tests **410/410**
+> （382 + 19 + 9）、主仓 `logcat.Tests` en-US **932/932** 全绿，无跳过；覆盖率未重采。
 
 > 2026-12-04 **next-export-rows**：Next.Tests 351 → **382**（+31：`RowSetExportContentTests` 4 条内容契约
 > ——多段区间按行序写出、原文逐字节一致、续行内部换行保留、无页头列名 BOM、空区间零字节文件；

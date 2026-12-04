@@ -45,7 +45,7 @@
 - [x] 6.1 在 wt 内跑 `Next.Tests` 全量、主仓测试与 en-US 全量（口径见 `docs/TESTING.md`），无新增失败；构建 0 警告 0 错误
 - [x] 6.2 `docs/TESTING.md` 的用例数与覆盖率数字联动更新；核查 README 功能清单与源码中「采集期过滤禁用 / 随后续 change 接入」类注释、zh/en 文案，描述与实现一致
 - [x] 6.3 `openspec validate next-capture-live-filter --strict` 通过
-- [ ] 6.4 wt 合入目标分支：`git merge wt/next-capture-live-filter` 合入 `master`，合入后在主树重跑全量确认无新增失败（归档前置条件，归档前勾选关闭）
+- [x] 6.4 wt 合入目标分支：`git merge wt/next-capture-live-filter` 合入 `master`，合入后在主树重跑全量确认无新增失败（归档前置条件，归档前勾选关闭）
 
 ## Workflow follow-up
 
