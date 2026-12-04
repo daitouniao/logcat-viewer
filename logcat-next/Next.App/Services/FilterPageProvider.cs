@@ -12,8 +12,8 @@ namespace Next.App.Services;
 public sealed class FilterPageProvider : IViewRowSource, IDisposable
 {
     readonly IQueryPageSource _query;
-    readonly ulong _hitCount;
-    readonly long _docRows;
+    ulong _hitCount;
+    long _docRows;
     readonly object _lock = new();
     readonly List<CachedPage> _pages = [];                 // 按 FirstOrd 升序
     readonly HashSet<long> _forwardInflight = [];
@@ -33,7 +33,34 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
 
     public event Action? Changed;
 
-    public ulong TotalRows => _hitCount;
+    public ulong TotalRows
+    {
+        get { lock (_lock) { return _hitCount; } }
+    }
+
+    /// <summary>当前文档总行数（采集期随发布增长，用于任意位置跳转的二分上界）。</summary>
+    public long DocRows
+    {
+        get { lock (_lock) { return _docRows; } }
+    }
+
+    /// <summary>
+    /// 命中数 / 文档行数增长通知（design D4）：结果集只追加，已有缓存页保持有效；
+    /// 命中增长时清除前向终止，允许继续在旧尾部之后取页。
+    /// </summary>
+    public void UpdateCounts(ulong hitCount, ulong docTotalRows)
+    {
+        lock (_lock)
+        {
+            if (hitCount > _hitCount)
+            {
+                _forwardTerminal.Clear();
+            }
+            _hitCount = hitCount;
+            _docRows = docTotalRows > long.MaxValue ? long.MaxValue : (long)docTotalRows;
+        }
+        NotifyChanged();
+    }
 
     public bool HasFailedPages
     {

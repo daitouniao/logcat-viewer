@@ -801,7 +801,7 @@ public class FilterStateTests
 
         vm.FilterText = "hit";
 
-        Assert.Equal(300, MainViewModel.AutoApplyDelayMilliseconds);
+        Assert.Equal(300, vm.AutoApplyDelayMilliseconds);
         Assert.Equal(TimeSpan.FromMilliseconds(300), scheduler.LastDelay);
     }
 

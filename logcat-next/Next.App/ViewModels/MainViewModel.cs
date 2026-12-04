@@ -45,9 +45,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
     bool _captureDeviceLost;
     bool _followEnabled = true;
 
-    /// <summary>文本条件自动生效的尾沿防抖（design D1）。</summary>
-    internal const int AutoApplyDelayMilliseconds = 300;
-
     readonly Func<TimeSpan, Action, IDisposable>? _scheduleAutoApply;
     IDisposable? _pendingAutoApply;
     bool _autoApplyDirty;
@@ -145,7 +142,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             if (_filter.IsFiltering)
             {
-                return _loc["Status.Filtering"];
+                return _loc[_captureState == CaptureState.Capturing
+                    ? "Status.CaptureFilterSwitching"
+                    : "Status.Filtering"];
             }
             var text = _statusKey is null ? "" : _loc[_statusKey];
             try
@@ -320,11 +319,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>复选框说明文字：方括号包裹当前源标记总数（如 `[3]`）。</summary>
     public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
 
-    /// <summary>级别入口与「仅看标记」的可用性：无文档、查询进行中或采集禁用时不可用。</summary>
-    public bool FilterEnabled => HasRows && !_filter.IsFiltering && !CaptureActive && !ExportActive;
+    /// <summary>级别入口与「仅看标记」的可用性：采集中仅级别可用；「仅看标记」由 MarkedOnlyEnabled 独立于采集态禁用。</summary>
+    public bool FilterEnabled => HasRows && !_filter.IsFiltering && !(_captureState is CaptureState.Starting or CaptureState.Stopping) && !ExportActive;
 
-    /// <summary>五个文本条件的可用性：采集期间禁用；查询进行中仍可编辑。</summary>
-    public bool TextFilterEnabled => HasRows && !CaptureActive && !ExportActive;
+    /// <summary>五个文本条件的可用性：采集运行中可用；启动 / 停止收尾与查询进行中保持可编辑。</summary>
+    public bool TextFilterEnabled => HasRows && !(_captureState is CaptureState.Starting or CaptureState.Stopping) && !ExportActive;
+
+    /// <summary>采集期自动生效防抖（design D3）：约 1 秒；文件视图维持 300 ms。</summary>
+    internal int AutoApplyDelayMilliseconds => IsCapturing ? 1000 : 300;
 
     public bool IsFiltering => _filter.IsFiltering;
 
@@ -618,6 +620,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (controller is null || !CanStopCapture)
         {
             return;
+        }
+        CancelAutoApply();   // 停止收尾取消尚未到点的自动过滤
+        while (_filter.IsFiltering)
+        {
+            await Task.Delay(10);   // 已开始的回填不可中断，等待在途切换完成后再收尾
         }
         SetCaptureState(CaptureState.Stopping);
         SetStatus("Status.CaptureStopping");
@@ -913,6 +920,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _ = Task.Run(() => old.Dispose());
         }
         _captureFilePath = null;
+        _filter.LiveMode = false;
         ResetForLoad();
     }
 
@@ -933,6 +941,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Provider = live;
         SetMarks(null);
         FollowEnabled = true;
+        _filter.LiveMode = false;   // 采集开始已清空过滤；后续套用时再置位
         SetCaptureState(CaptureState.Capturing);
         SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", controller.Rows);
     }
@@ -951,7 +960,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 var rows = controller.Rows;
                 _liveProvider?.UpdateTotalRows(rows);
                 TotalRows = rows;
-                ViewRowCount = rows;
+                if (_filter.IsActive)
+                {
+                    var counts = controller.FilterCounts;
+                    _filter.UpdateLiveCounts(counts.MatchedTotalRows, counts.DocTotalRows);
+                    // 命中视图行数取命中数，不用文档行数覆盖
+                    ViewRowCount = _filter.View?.TotalRows ?? 0;
+                    if (FollowEnabled && counts.MatchedRows > 0)
+                    {
+                        ScrollRequested?.Invoke((long)ViewRowCount - 1);
+                    }
+                }
+                else
+                {
+                    ViewRowCount = rows;
+                }
                 SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", rows);
             }
             SetCaptureState(controller.State);
@@ -973,6 +996,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     void FinishStopPromoted(CaptureController controller, CaptureStopOutcome outcome)
     {
+        _filter.LiveMode = false;   // 提升后改条件走文件查询路径
         var source = controller.TakePromotedSource();
         if (source is null)
         {
@@ -999,6 +1023,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     void FinishStopEmpty(CaptureController controller)
     {
+        _filter.LiveMode = false;
+        _filter.Reset();   // 零行停止：源关闭，过滤与命中视图一并清除
         UnhookCapture(controller);
         controller.Dispose();
         _capture = null;
@@ -1029,6 +1055,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 copy, AppStorage.Roots, onLoaded: null, CancellationToken.None);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                _filter.LiveMode = false;
+                _filter.Reset();   // 落盘失败兜底：清空过滤与命中视图，不重放旧条件
                 _fallbackCopyPath = copy;
                 _source = loaded.Source;
                 _captureFilePath = null;
@@ -1085,20 +1113,44 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow)
     {
-        if (CaptureActive)
+        if (_captureState is CaptureState.Starting or CaptureState.Stopping)
         {
-            return FilterAction.Unchanged;   // 采集期过滤随后续 change 接入
+            return FilterAction.Unchanged;   // 启动中与停止收尾不接受过滤切换
         }
         _pendingAutoApply?.Dispose();
         _pendingAutoApply = null;
+        var live = _captureState == CaptureState.Capturing;
+        _filter.LiveMode = live;
+        if (live)
+        {
+            // 跟随态过滤生效跳到命中视图末尾；暂停态沿用调用方给的锚点
+            if (FollowEnabled)
+            {
+                anchorDocRow = (long)TotalRows;
+            }
+            // 释放旧查询前排空残留事件，避免旧条件计数污染新结果集
+            _capture?.DrainEvents();
+        }
         var action = await _filter.ApplyAsync(anchorDocRow, TotalRows);
         if (action == FilterAction.Applied)
         {
-            SetStatus("");
+            if (live)
+            {
+                _followTailOnce = FollowEnabled;
+                if (_capture is { } capture)
+                {
+                    var counts = capture.FilterCounts;
+                    _filter.UpdateLiveCounts(counts.MatchedTotalRows, counts.DocTotalRows);
+                }
+            }
+            else
+            {
+                SetStatus("");
+            }
         }
         else if (action == FilterAction.Cleared)
         {
-            RestoreLoadedStatus();
+            RestoreStatusAfterClear();
         }
         if (action != FilterAction.Busy)
         {
@@ -1106,6 +1158,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         return action;
     }
+
+    bool _followTailOnce;
 
     /// <summary>挂起自动生效（输入法组合 / 级别面板展开）；恢复时若期间有变更则重新计时。</summary>
     public bool AutoApplySuspended
@@ -1154,7 +1208,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         _pendingAutoApply?.Dispose();
         _pendingAutoApply = _scheduleAutoApply(
-            TimeSpan.FromMilliseconds(AutoApplyDelayMilliseconds), OnAutoApplyDue);
+            TimeSpan.FromMilliseconds(AutoApplyDelayMilliseconds), OnAutoApplyDue);   // 采集期 1 s / 文件视图 300 ms
     }
 
     void OnAutoApplyDue()
@@ -1178,10 +1232,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public FilterAction ClearFilter(long? visibleFirstDocRow)
     {
         CancelAutoApply();
+        if (_captureState == CaptureState.Capturing && FollowEnabled)
+        {
+            visibleFirstDocRow = (long)TotalRows - 1;   // 采集中跟随态清除过滤贴底
+        }
         var action = _filter.Clear(visibleFirstDocRow);
         if (action == FilterAction.Cleared)
         {
-            RestoreLoadedStatus();
+            RestoreStatusAfterClear();
         }
         return action;
     }
@@ -1427,6 +1485,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    /// <summary>清除过滤后：采集态恢复采集状态，文件视图恢复装载完成信息。</summary>
+    void RestoreStatusAfterClear()
+    {
+        if (_captureState == CaptureState.Capturing)
+        {
+            SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", TotalRows);
+        }
+        else
+        {
+            RestoreLoadedStatus();
+        }
+    }
+
     /// <summary>复制成功：状态栏「已复制 N 行」（选中记录数，当前区域千分位）。</summary>
     public void ShowCopied(long rows) => SetStatus("Status.Copied", rows);
 
@@ -1458,7 +1529,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(StatusText));
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
-        if (_filter.ConsumeScrollRow() is { } row)
+        var filterRow = _filter.ConsumeScrollRow();
+        if (_followTailOnce)
+        {
+            _followTailOnce = false;
+            filterRow = Math.Max(filterRow ?? 0, (long)ViewRowCount - 1);   // 过滤生效贴到命中末尾
+        }
+        if (filterRow is { } row)
         {
             ScrollRequested?.Invoke(row);
         }
@@ -1469,8 +1546,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    IQueryPageSource OpenQueryFromSource(string filterJson) =>
-        (_source ?? throw new InvalidOperationException("未装载日志源")).OpenQuery(filterJson);
+    IQueryPageSource OpenQueryFromSource(string filterJson)
+    {
+        if (_source is { } source)
+        {
+            return source.OpenQuery(filterJson);
+        }
+        // 采集态：在同一采集句柄上开启实时查询（core 允许采集运行 / 排空 / 停止态开查询）
+        if (_capture?.Session?.Source is { } captureSource)
+        {
+            return captureSource.OpenQuery(filterJson);
+        }
+        throw new InvalidOperationException("未装载日志源");
+    }
 
     void Raise([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));

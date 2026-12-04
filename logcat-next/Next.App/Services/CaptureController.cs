@@ -46,6 +46,9 @@ public interface ICaptureSession : IPageFetcher, IDisposable
 
     void Feed(IReadOnlyList<byte[]> lines);
 
+    /// <summary>取走当前句柄的事件（未识别类型由解析层忽略）；替身返回空。</summary>
+    IReadOnlyList<LogcoreEvent> PollEvents() => [];
+
     void Stop();
 
     void Promote();
@@ -106,6 +109,8 @@ public sealed class LogcoreCaptureSession : ICaptureSession
 
     public void Feed(IReadOnlyList<byte[]> lines) => _source.Feed(lines);
 
+    public IReadOnlyList<LogcoreEvent> PollEvents() => _source.PollEvents();
+
     public void Stop() => _source.Stop();
 
     public void Promote() => _source.Promote();
@@ -158,6 +163,38 @@ public sealed class CaptureController : IDisposable
     public event Action? StreamEnded;
 
     public ulong Rows { get; private set; }
+
+    /// <summary>最近一次事件轮询得到的命中增量 / 命中总数 / 文档总行数。</summary>
+    public (ulong MatchedRows, ulong MatchedTotalRows, ulong DocTotalRows) FilterCounts
+    {
+        get { lock (_pendingLock) { return (_matchedRows, _matchedTotalRows, _docTotalRows); } }
+    }
+
+    ulong _matchedRows;
+    ulong _matchedTotalRows;
+    ulong _docTotalRows;
+
+    /// <summary>丢弃当前事件队列（切换查询前排空旧条件残留事件）。</summary>
+    public void DrainEvents()
+    {
+        try { _session?.PollEvents(); } catch (LogcoreException) { /* 排空失败不阻断切换 */ }
+    }
+
+    void ApplyEvents(IReadOnlyList<LogcoreEvent> events)
+    {
+        lock (_pendingLock)
+        {
+            foreach (var item in events)
+            {
+                if (item.Type == "filter_appended")
+                {
+                    _matchedRows = item.MatchedRows ?? 0;
+                    _matchedTotalRows = item.MatchedTotalRows ?? _matchedTotalRows;
+                    _docTotalRows = item.DocTotalRows ?? _docTotalRows;
+                }
+            }
+        }
+    }
 
     public string? CapturePath { get; private set; }
 
@@ -434,6 +471,7 @@ public sealed class CaptureController : IDisposable
                     }
                     session.Feed(batch);
                     Rows = session.Rows;
+                    ApplyEvents(session.PollEvents());   // 每批排空事件队列，避免采集期无界积累
                 }
                 finally
                 {
@@ -457,6 +495,9 @@ public sealed class CaptureController : IDisposable
         lock (_pendingLock)
         {
             _pending.Clear();
+            _matchedRows = 0;
+            _matchedTotalRows = 0;
+            _docTotalRows = 0;
         }
     }
 

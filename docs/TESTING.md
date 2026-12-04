@@ -15,6 +15,14 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-04 **next-capture-live-filter**：Next.Tests 382 → **401**（+19：`LogcoreEventTests` 2 条
+> `filter_appended` 三字段与未知类型忽略；`CaptureEventPollingTests` 3 条按批轮询、计数更新与多批不积累；
+> `FilterPageProviderLiveTests` 3 条命中增长后续取、缓存页有效与文档行数更新；
+> `CaptureFilterBehaviorTests` 9 条释放后开启、失败回落全量、计数更新不重置耗时、采集期 1 s 防抖与门控、
+> 命中视图行数、切换中状态文案与双语键；`CaptureSelectionTests` 2 条追加不清选择、整体替换清选择；
+> 另 `CaptureAvailabilityTests` 1 条门控断言由「采集期过滤禁用」改为「可用但仅看标记禁用」）。
+> 全量实测 Next **401/401**、主仓 `logcat.Tests` en-US **932/932** 全绿，无跳过；覆盖率未重采。
+
 > 2026-12-04 **next-export-rows**：Next.Tests 351 → **382**（+31：`RowSetExportContentTests` 4 条内容契约
 > ——多段区间按行序写出、原文逐字节一致、续行内部换行保留、无页头列名 BOM、空区间零字节文件；
 > `RowSetExportOutcomeTests` 5 条——取数失败整体失败、短页计失败、取消中途不留产物、覆盖失败保留原目标、
