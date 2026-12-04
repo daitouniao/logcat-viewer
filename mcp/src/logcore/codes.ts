@@ -42,12 +42,24 @@ export interface EngineErrorInfo {
 }
 
 /**
+ * 参数类失败的描述形态：指明出错的字段名，不外露引擎原始错误码（design D3）。
+ *
+ * 引擎已把失败归因到具体字段，字段名即工具入参名；对外只给字段指向，
+ * 与导出受理守卫既有的拒绝文案口径一致。引擎原始错误码在宿主内部另行承载。
+ */
+export function invalidArgumentMessage(field: string): string {
+  return `Invalid argument: ${field}`;
+}
+
+/**
  * 引擎错误映射（design D5）：码归一、原文保留。
  *
  * - 文件系统与格式类映射到 spec 冻结的专用码，描述保留引擎给的 path/format。
  * - 句柄类（状态错、已关闭、内部 panic）归 `TOOL_ENGINE_HANDLE_INVALID`：
  *   句柄不可再信任，文档需重新打开。
  * - 其余（未知码、参数类、正则/子串拒绝、代理类）一律归 `TOOL_FAILED`。
+ * - 参数类拒绝另有一条口径（design D2/D3）：引擎已把失败归因到具体字段时，
+ *   描述指明该字段名，且不外露引擎原始错误码；无字段归属时沿用既有文案。
  */
 export function mapEngineError(info: EngineErrorInfo | null): {
   code: ToolErrorCodeValue;
@@ -95,6 +107,11 @@ export function mapEngineError(info: EngineErrorInfo | null): {
         message: `Logcore handle is no longer usable (engine code ${info.code} ${codeName}); reopen the document`,
       };
     default: {
+      const field = typeof params.field === 'string' ? params.field : '';
+      if (field !== '') {
+        // 参数类拒绝：透出字段归属，不外露引擎原始错误码（design D2/D3）。
+        return { code: ToolErrorCode.Failed, message: invalidArgumentMessage(field) };
+      }
       const reason =
         typeof params.reason === 'string' ? `: ${params.reason}` : ` (engine code ${info.code} ${codeName})`;
       return { code: ToolErrorCode.Failed, message: `Logcore operation failed${reason}` };

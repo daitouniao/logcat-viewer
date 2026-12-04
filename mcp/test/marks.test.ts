@@ -136,11 +136,12 @@ async function callTool(
   return (response.result ?? {}) as ToolResult;
 }
 
-function assertFailure(result: ToolResult, code: string): void {
+function assertFailure(result: ToolResult, code: string): { message: string } {
   assert.equal(result.isError, true, '失败必须以错误信封返回');
   const error = (result.structuredContent as { error?: { code?: string; message?: string } }).error;
   assert.equal(error?.code, code);
   assert.ok((error?.message ?? '').length > 0);
+  return { message: error?.message ?? '' };
 }
 
 function assertSuccess(result: ToolResult): Record<string, unknown> {
@@ -353,7 +354,12 @@ describe('marks write e2e', () => {
       assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, '标记写入不改动日志文件修改时间');
 
       assertFailure(await callTool(server, 5, 'marks', { action: 'mark', row: 0 }), 'TOOL_FAILED');
-      assertFailure(await callTool(server, 6, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT + 1 }), 'TOOL_FAILED');
+      const outOfRange = assertFailure(
+        await callTool(server, 6, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT + 1 }),
+        'TOOL_FAILED',
+      );
+      assert.match(outOfRange.message, /row/, '越界拒绝的错误描述须指明出错的行号字段');
+      assert.doesNotMatch(outOfRange.message, /InvalidArg/i, '不得泄漏引擎原始错误码');
 
       // 会话内标记对查询即时可见。
       const rows = assertSuccess(await callTool(server, 7, 'rows', { filter: { markedOnly: true } }));
