@@ -766,8 +766,16 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **770/770**（串行，2026-12-03；`--workspace` 口径：core 724 + cabi 46，
-另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**。
+「串行口径 N 条」。本机实测：Rust UT **773/773**（串行，2026-12-04；`--workspace` 口径：core 727 + cabi 46，
+另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（本次未复跑，
+沿用 2026-12-03 基线——该 change 零 C# 改动且 C# 测试无 DLT 夹具）。
+
+> 2026-12-04 **dlt-typeinfo-encoding-fix**：Rust UT 770 → **773**（+3，全在 core：真实样本首条 144 字节
+> 内嵌回归 `decode_real_sample_strg_record`、STRG 尾部 NUL 剥除 `decode_strg_trailing_nul_stripped`、
+> 合成器官方 TypeInfo 布局断言 `gen_official_typeinfo_layout`；另 2 条既有断言随编码重算——gen 布局自测
+> 与未识别降级夹具改官方 VARI `0x0800`。行为修复本身不改用例数：verbose 分派改官方 AUTOSAR 位标志、
+> 定长宽度取 `TYPE` 低四位、辅助位降级、合成器六类参数同步切官方编码）。串行实测 **773/773**；
+> C# 侧零改动 **932/932**（en-US，未复跑，沿用 2026-12-03）；Next.Tests 与 MCP 零改动。
 
 > 2026-12-03 **dlt-log-format**：Rust UT 730 → **770**（+40：core +39——格式判定三态与 `Route::LocalDecode`
 > 线格式、`columns_for` 双列集与 `warnings[]`、DLT 骨架五轴、解码器 23 条（层序/跨块/resync/伪魔数/

@@ -16,14 +16,14 @@ pub fn storage(seconds: u32, micros: i32, ecu: &str) -> Vec<u8> {
     v
 }
 
-/// 参数：STRG（TypeInfo + u16 长度 + 字节）。
+/// 参数：STRG（TypeInfo + u16 长度 + 字节）。官方 TypeInfo：STRG=0x200。
 pub fn str_param(s: &str, msbf: bool) -> Vec<u8> {
-    let mut v = 0x0000_0100u32.to_le_bytes().to_vec();
+    let mut v = 0x0000_0200u32.to_le_bytes().to_vec();
     let bytes = s.as_bytes();
     let mut body = (bytes.len() as u16).to_le_bytes().to_vec();
     body.extend_from_slice(bytes);
     if msbf {
-        v = 0x0000_0100u32.to_be_bytes().to_vec();
+        v = 0x0000_0200u32.to_be_bytes().to_vec();
         body[0..2].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
     }
     v.extend_from_slice(&body);
@@ -39,7 +39,8 @@ pub fn sint_param(v: i64, bits: u32, msbf: bool) -> Vec<u8> {
         64 => 0x4,
         _ => unreachable!("gen: 不支持的位宽"),
     };
-    let ti = 0x0000_0200 | (tyle << 12);
+    // 官方 TypeInfo：SINT=0x20，数据宽度在 TYPE 低四位
+    let ti = 0x0000_0020 | tyle;
     let mut out = param_word(ti, msbf);
     let nb = (bits / 8) as usize;
     let mut b = v.to_le_bytes()[..nb].to_vec();
@@ -60,7 +61,8 @@ pub fn uint_param(v: u128, bits: u32, msbf: bool) -> Vec<u8> {
         128 => 0x5,
         _ => unreachable!("gen: 不支持的位宽"),
     };
-    let ti = 0x0000_0300 | (tyle << 12);
+    // 官方 TypeInfo：UINT=0x40，数据宽度在 TYPE 低四位
+    let ti = 0x0000_0040 | tyle;
     let mut out = param_word(ti, msbf);
     let nb = (bits / 8) as usize;
     let le = v.to_le_bytes()[..nb].to_vec();
@@ -79,7 +81,8 @@ pub fn floa_param(v: f64, bits: u32, msbf: bool) -> Vec<u8> {
         64 => 0x4,
         _ => unreachable!("gen: 不支持的位宽"),
     };
-    let ti = 0x0000_0400 | (tyle << 12);
+    // 官方 TypeInfo：FLOA=0x80，数据宽度在 TYPE 低四位
+    let ti = 0x0000_0080 | tyle;
     let mut out = param_word(ti, msbf);
     if bits == 32 {
         let b = (v as f32).to_le_bytes();
@@ -96,16 +99,16 @@ pub fn floa_param(v: f64, bits: u32, msbf: bool) -> Vec<u8> {
     out
 }
 
-/// 参数：BOOL（1 字节）。
+/// 参数：BOOL（1 字节）。官方 TypeInfo：BOOL=0x10。
 pub fn bool_param(v: bool) -> Vec<u8> {
-    let mut out = 0x0000_0500u32.to_le_bytes().to_vec();
+    let mut out = 0x0000_0010u32.to_le_bytes().to_vec();
     out.push(v as u8);
     out
 }
 
-/// 参数：RAWD（TypeInfo + u16 长度 + 原始字节）。
+/// 参数：RAWD（TypeInfo + u16 长度 + 原始字节）。官方 TypeInfo：RAWD=0x400。
 pub fn raw_param(bytes: &[u8], msbf: bool) -> Vec<u8> {
-    let mut out = param_word(0x0000_0600, msbf);
+    let mut out = param_word(0x0000_0400, msbf);
     if msbf {
         out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
     } else {
@@ -243,16 +246,30 @@ mod tests {
         assert_eq!(rec[21], 1); // noar
         assert_eq!(&rec[22..26], b"AP\0\0");
         assert_eq!(&rec[26..30], b"CT\0\0");
-        // payload = str_param("hi")
-        assert_eq!(&rec[30..34], &0x0000_0100u32.to_le_bytes());
+        // payload = str_param("hi")：官方 STRG TypeInfo = 0x200
+        assert_eq!(&rec[30..34], &0x0000_0200u32.to_le_bytes());
     }
 
     #[test]
     fn gen_uint_param_word_layout() {
         let p = uint_param(65500, 32, false);
-        assert_eq!(&p[..4], &(0x0000_0300u32 | (0x3u32 << 12)).to_le_bytes());
+        // 官方 TypeInfo：UINT=0x40，TYPE=3（32 位）
+        assert_eq!(&p[..4], &0x0000_0043u32.to_le_bytes());
         assert_eq!(&p[4..8], &65500u32.to_le_bytes());
         let pbe = uint_param(65500, 32, true);
         assert_eq!(&pbe[4..8], &65500u32.to_be_bytes());
+    }
+
+    #[test]
+    fn gen_official_typeinfo_layout() {
+        // 六类参数 TypeInfo 与官方 AUTOSAR 位标志逐值对齐
+        // （BOOL=0x10 SINT=0x20 UINT=0x40 FLOA=0x80 STRG=0x200 RAWD=0x400，宽度在低四位）
+        assert_eq!(&str_param("x", false)[..4], &0x0000_0200u32.to_le_bytes());
+        assert_eq!(&sint_param(-1, 8, false)[..4], &0x0000_0021u32.to_le_bytes());
+        assert_eq!(&uint_param(1, 64, false)[..4], &0x0000_0044u32.to_le_bytes());
+        assert_eq!(&floa_param(1.0, 32, false)[..4], &0x0000_0083u32.to_le_bytes());
+        assert_eq!(&floa_param(1.0, 64, false)[..4], &0x0000_0084u32.to_le_bytes());
+        assert_eq!(&bool_param(true)[..4], &0x0000_0010u32.to_le_bytes());
+        assert_eq!(&raw_param(&[0xab], false)[..4], &0x0000_0400u32.to_le_bytes());
     }
 }

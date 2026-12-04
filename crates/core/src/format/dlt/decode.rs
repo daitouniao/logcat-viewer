@@ -234,8 +234,8 @@ fn extra_bytes(htyp: u8) -> usize {
     n
 }
 
-/// verbose 参数逐个解析（design D10）：六类已知类型按格式呈现；
-/// 未知类型把剩余 payload 全部按十六进制降级呈现并停止后续参数（MUST NOT 判损坏）；
+/// verbose 参数逐个解析（design D10）：TypeInfo 按官方 AUTOSAR 位标志识别六类已知类型；
+/// 未知类型或辅助结构位把剩余 payload 全部按十六进制降级呈现并停止后续参数（MUST NOT 判损坏）；
 /// 参数字节不足（层序不可信）返回 `None`。
 fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<String>) -> Option<()> {
     let mut rest = payload;
@@ -245,8 +245,22 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
         }
         let ti = read_u32(rest, msbf);
         rest = &rest[4..];
-        match (ti >> 8) & 0x0F {
-            1 => {
+        // 官方 AUTOSAR TypeInfo 为独立位标志（对照 dlt-daemon dlt_protocol.h）：
+        // BOOL=0x10 SINT=0x20 UINT=0x40 FLOA=0x80 STRG=0x200 RAWD=0x400，定长类型
+        // 数据宽度在 TYPE 低四位（1/2/3/4/5 → 1/2/4/8/16 字节）；SCOD 位（0x38000）
+        // 与类型位不重叠，直接忽略（dlt-daemon UTF8 字符串即 STRG|SCOD_UTF8=0x8200）；
+        // 辅助结构位 ARAY=0x100 VARI=0x800 FIXP=0x1000 TRAI=0x2000 STRU=0x4000 任一
+        // 置位时 TI 与数据间存在本代不解析的附加字段，按未识别降级（防误析、不判损坏）。
+        const AUX_BITS: u32 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x4000;
+        const TYPE_BITS: u32 = 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400;
+        let type_bits = ti & TYPE_BITS;
+        if ti & AUX_BITS != 0 || type_bits == 0 || type_bits & (type_bits - 1) != 0 {
+            // 未识别（design D10）：剩余全部按十六进制呈现，停止后续参数
+            out.push(hex_string(rest));
+            break;
+        }
+        match type_bits {
+            0x200 => {
                 // STRG：u16 长度 + 字符串
                 if rest.len() < 2 {
                     return None;
@@ -261,19 +275,34 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
                 if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
                     s = &s[3..];
                 }
-                out.push(String::from_utf8_lossy(s).into_owned());
+                // 声明长度含终止符：剥除尾部连续 NUL（中间 NUL 与换行不动）
+                let s = String::from_utf8_lossy(s).trim_end_matches('\0').to_string();
+                out.push(s);
                 rest = &rest[slen..];
             }
-            t @ (2 | 3) => {
-                // SINT / UINT：位数在 TypeInfo bits 12-15
-                let size = match (ti >> 12) & 0x0F {
+            0x400 => {
+                // RAWD：u16 长度 + 原始字节
+                if rest.len() < 2 {
+                    return None;
+                }
+                let rlen = read_u16(rest, msbf) as usize;
+                rest = &rest[2..];
+                if rest.len() < rlen {
+                    return None;
+                }
+                out.push(hex_string(&rest[..rlen]));
+                rest = &rest[rlen..];
+            }
+            t @ (0x20 | 0x40) => {
+                // SINT / UINT：数据宽度在 TYPE 低四位
+                let size = match ti & 0x0F {
                     1 => 1,
                     2 => 2,
                     3 => 4,
                     4 => 8,
                     5 => 16,
                     _ => {
-                        // 位数声明非法：按未知类型降级（不判损坏）
+                        // 宽度声明非法：按未知类型降级（不判损坏）
                         out.push(hex_string(rest));
                         break;
                     }
@@ -284,7 +313,7 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
                 let bytes = &rest[..size];
                 rest = &rest[size..];
                 let text = match t {
-                    2 => match size {
+                    0x20 => match size {
                         1 => (bytes[0] as i8).to_string(),
                         2 => i16::from_le_bytes([bytes[0], bytes[1]]).to_string(),
                         4 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
@@ -309,9 +338,9 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
                 };
                 out.push(text);
             }
-            4 => {
-                // FLOA
-                let size = match (ti >> 12) & 0x0F {
+            0x80 => {
+                // FLOA：数据宽度在 TYPE 低四位
+                let size = match ti & 0x0F {
                     3 => 4,
                     4 => 8,
                     _ => {
@@ -332,31 +361,13 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
                     out.push(format_float(v));
                 }
             }
-            5 => {
-                // BOOL
+            _ => {
+                // 前置检查保证此处只剩 BOOL：固定 1 字节
                 if rest.is_empty() {
                     return None;
                 }
                 out.push(if rest[0] != 0 { "true" } else { "false" }.to_string());
                 rest = &rest[1..];
-            }
-            6 => {
-                // RAWD：u16 长度 + 原始字节
-                if rest.len() < 2 {
-                    return None;
-                }
-                let rlen = read_u16(rest, msbf) as usize;
-                rest = &rest[2..];
-                if rest.len() < rlen {
-                    return None;
-                }
-                out.push(hex_string(&rest[..rlen]));
-                rest = &rest[rlen..];
-            }
-            _ => {
-                // 未知类型（design D10）：剩余全部按十六进制呈现，停止后续参数
-                out.push(hex_string(rest));
-                break;
             }
         }
     }

@@ -117,17 +117,74 @@ fn decode_payload_dispatch_all_types() {
 
 #[test]
 fn decode_unknown_param_type_degrades_to_hex() {
-    // design D10：未知类型按 raw 呈现十六进制，MUST NOT 判损坏
+    // design D10：未知类型按 raw 呈现十六进制，MUST NOT 判损坏。
+    // 0x0000_0800 = 官方 VARI 辅助位：TI 与数据间存在本代不解析的附加字段 → 降级
     let mut params = Vec::new();
     params.extend(gen::uint_param(1, 8, false));
-    params.extend(0x0000_0F00u32.to_le_bytes()); // TYLE=15 未知
+    params.extend(0x0000_0800u32.to_le_bytes()); // VARI 辅助位：本代不支持
     params.extend_from_slice(&[0xaa, 0xbb]);
     params.extend(gen::uint_param(2, 8, false)); // 未知类型后的参数被并入降级 hex
     let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 3);
     let (out, stats) = decode_all(&rec, 256);
     assert_eq!(stats, DecodeStats::default(), "未知类型不判损坏");
-    // 未知类型后的剩余 payload（含被并入的后续参数编码）整体 hex，如实降级
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] 1 aa bb 00 13 00 00 02");
+    // 未知类型后的剩余 payload（含被并入的后续参数编码 TI=0x41）整体 hex，如实降级
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] 1 aa bb 41 00 00 00 02");
+}
+
+#[test]
+fn decode_strg_trailing_nul_stripped() {
+    // 长度声明含终止符：剥除尾部连续 NUL；无终止符原样呈现
+    fn strg(body: &[u8]) -> Vec<u8> {
+        let mut p = 0x0000_0200u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        p.extend_from_slice(body);
+        p
+    }
+    // 长度含终止符："abc\0"（slen=4）→ 正文 "abc"
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"abc\0"), 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] abc");
+    // 尾部连续 NUL："ab\0\0"（slen=4）→ 正文 "ab"
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"ab\0\0"), 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] ab");
+    // 无终止符："abc"（slen=3）→ 原样 "abc"
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"abc"), 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] abc");
+}
+
+#[test]
+fn decode_real_sample_strg_record() {
+    // 真实样本首条记录 144 字节快照（testdata/1.dlt，样本不入库）：
+    // 存储头 + 含 WTMS Extra 的标准头（htyp=0x31）+ UEH（MON/CPUS, MTIN=2→error）
+    // + 单个 STRG 参数（官方 TypeInfo 0x200，长度 104 含 \n\0 终止符）
+    const REC: &[u8] = &[
+        0x44, 0x4C, 0x54, 0x01, 0x75, 0xDB, 0x7C, 0x5E,
+        0xB8, 0x5E, 0x07, 0x00, 0x4D, 0x47, 0x55, 0x4C,
+        0x31, 0x4D, 0x00, 0x80, 0x00, 0x0C, 0xBE, 0x99,
+        0x41, 0x01, 0x4D, 0x4F, 0x4E, 0x00, 0x43, 0x50,
+        0x55, 0x53, 0x00, 0x02, 0x00, 0x00, 0x68, 0x00,
+        0x43, 0x50, 0x55, 0x20, 0x75, 0x73, 0x61, 0x67,
+        0x65, 0x20, 0x69, 0x6E, 0x20, 0x69, 0x6E, 0x74,
+        0x65, 0x72, 0x76, 0x61, 0x6C, 0x20, 0x3A, 0x20,
+        0x31, 0x2E, 0x37, 0x39, 0x32, 0x35, 0x37, 0x25,
+        0x20, 0x69, 0x6F, 0x77, 0x61, 0x69, 0x74, 0x3A,
+        0x20, 0x30, 0x25, 0x20, 0x63, 0x70, 0x75, 0x20,
+        0x73, 0x69, 0x6E, 0x63, 0x65, 0x20, 0x62, 0x6F,
+        0x6F, 0x74, 0x20, 0x3A, 0x20, 0x31, 0x32, 0x2E,
+        0x38, 0x39, 0x32, 0x36, 0x25, 0x20, 0x54, 0x6F,
+        0x74, 0x61, 0x6C, 0x20, 0x74, 0x68, 0x72, 0x65,
+        0x61, 0x64, 0x20, 0x63, 0x70, 0x75, 0x20, 0x6C,
+        0x6F, 0x61, 0x64, 0x20, 0x3A, 0x20, 0x31, 0x2E,
+        0x30, 0x39, 0x39, 0x39, 0x39, 0x25, 0x0A, 0x00,
+    ];
+    let (out, stats) = decode_all(REC, 37);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(
+        out[0],
+        "2020-03-26 16:42:29.483000 [MON/CPUS] [log] [error] CPU usage in interval : 1.79257% iowait: 0% cpu since boot : 12.8926% Total thread cpu load : 1.09999%\\n"
+    );
 }
 
 #[test]
