@@ -150,5 +150,3 @@ jobs:
 
       - name: Test
         run: npm test
-
-        run: npm test
