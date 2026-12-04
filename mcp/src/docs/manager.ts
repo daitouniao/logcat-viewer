@@ -11,6 +11,7 @@ import { stat as statPath } from 'node:fs/promises';
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS } from '../tools/rows.js';
+import { CRASH_KIND_UNKNOWN, crashKindName } from '../logcore/crash-kind.js';
 import type { LogcoreEngine } from '../logcore/engine.js';
 
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
@@ -887,7 +888,9 @@ export class DocumentManager {
       text: row['text'] ?? '',
     };
     if (row['crashKind'] !== null && row['crashKind'] !== undefined) {
-      presented['crash'] = row['crashKind'];
+      const code = row['crashKind'];
+      presented['crash'] = typeof code === 'number' ? crashKindName(code) : CRASH_KIND_UNKNOWN;
+      presented['crashKind'] = code;
     }
     if (row['exception'] !== null && row['exception'] !== undefined) {
       presented['exception'] = row['exception'];
