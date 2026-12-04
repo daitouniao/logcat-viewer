@@ -43,7 +43,7 @@ public sealed record LogcoreProgress(string Stage, ulong Value, ulong? Total)
             : root.GetProperty("total").GetUInt64());
 }
 
-/// <summary>事件：stage / appended / warning / stopped / done / error。</summary>
+/// <summary>事件：stage / appended / filter_appended / warning / stopped / done / error。</summary>
 public sealed class LogcoreEvent
 {
     public string Type { get; init; } = "";
@@ -53,6 +53,12 @@ public sealed class LogcoreEvent
     public ulong? Total { get; init; }
     public ulong? Rows { get; init; }
     public ulong? TotalRows { get; init; }
+    /// <summary>filter_appended：本批新增命中行数。</summary>
+    public ulong? MatchedRows { get; init; }
+    /// <summary>filter_appended：命中总行数。</summary>
+    public ulong? MatchedTotalRows { get; init; }
+    /// <summary>filter_appended：文档总行数。</summary>
+    public ulong? DocTotalRows { get; init; }
     public int? Code { get; init; }
     public IReadOnlyDictionary<string, JsonElement>? Params { get; init; }
 
@@ -75,6 +81,13 @@ public sealed class LogcoreEvent
                 Type = type,
                 Rows = root.GetProperty("rows").GetUInt64(),
                 TotalRows = root.GetProperty("totalRows").GetUInt64(),
+            },
+            "filter_appended" => new LogcoreEvent
+            {
+                Type = type,
+                MatchedRows = root.GetProperty("matchedRows").GetUInt64(),
+                MatchedTotalRows = root.GetProperty("matchedTotalRows").GetUInt64(),
+                DocTotalRows = root.GetProperty("docTotalRows").GetUInt64(),
             },
             "warning" => new LogcoreEvent
             {

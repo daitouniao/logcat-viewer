@@ -65,6 +65,7 @@
   "Filter.Duration.Milliseconds": "{0} ms",
   "Filter.Duration.Seconds": "{0:0.0} s",
   "Status.Filtering": "正在过滤…",
+  "Status.CaptureFilterSwitching": "采集中正在重新判定过滤…",
   "Error.FilterFailed": "过滤失败",
   "Error.FilterFailedReason": "过滤失败：{0}",
   "Error.Filter.INVALID_ARG": "过滤条件无效",

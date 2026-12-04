@@ -6,7 +6,7 @@ using Xunit;
 namespace Next.Tests;
 
 /// <summary>
-/// 采集期间可用性（tasks 4.3/5.5/6.1/6.3/6.5）：过滤、标记与另存为禁用、
+/// 采集期间可用性（tasks 4.3/5.5/6.1/6.3/6.5）：过滤可用、标记与另存为禁用、
 /// 打开禁用、清空禁用与最近文件不写入。
 /// </summary>
 public class CaptureAvailabilityTests
@@ -20,13 +20,13 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void CaptureDisablesFilter()
+    public void CaptureEnablesFilterButNotMarkedOnly()
     {
         var vm = MakeViewModel();
         vm.SetCaptureStateForTest(CaptureState.Capturing);
 
-        Assert.False(vm.FilterEnabled);
-        Assert.False(vm.TextFilterEnabled);
+        Assert.True(vm.FilterEnabled);
+        Assert.True(vm.TextFilterEnabled);
         Assert.False(vm.MarkedOnlyEnabled);
         Assert.True(vm.HasRows);
     }

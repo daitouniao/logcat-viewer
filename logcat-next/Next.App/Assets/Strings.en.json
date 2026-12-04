@@ -65,6 +65,7 @@
   "Filter.Duration.Milliseconds": "{0} ms",
   "Filter.Duration.Seconds": "{0:0.0} s",
   "Status.Filtering": "Filtering…",
+  "Status.CaptureFilterSwitching": "Re-evaluating filter while capturing…",
   "Error.FilterFailed": "Filter failed",
   "Error.FilterFailedReason": "Filter failed: {0}",
   "Error.Filter.INVALID_ARG": "invalid filter",

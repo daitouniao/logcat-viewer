@@ -59,6 +59,12 @@ public sealed class FilterController
 
     public bool IsActive { get; private set; }
 
+    /// <summary>
+    /// 采集期实时过滤模式：同一采集源至多一个活动查询，切换条件须先释放旧结果集再开启新查询，
+    /// 失败后回到全量采集视图（文件视图仍保持"失败保持原视图"）。由宿主在采集态设置。
+    /// </summary>
+    public bool LiveMode { get; set; }
+
     /// <summary>「仅看标记」开关状态：与正文关键词按 AND 组合（design D6）。</summary>
     public bool MarkedOnly { get; set; }
 
@@ -130,6 +136,15 @@ public sealed class FilterController
         ClearError(raise: false);
         RaiseChanged();
 
+        // 采集态：引擎限制同一源至多一个活动查询，先释放旧实时结果集再开新查询。
+        var retired = LiveMode ? View : null;
+        if (retired is not null)
+        {
+            View = null;
+            IsActive = false;
+            _ = Task.Run(() => (retired as IDisposable)?.Dispose());
+        }
+
         try
         {
             var opened = await Task.Run(() => OpenQuery(payload, anchorDocRow)).ConfigureAwait(true);
@@ -140,9 +155,9 @@ public sealed class FilterController
                 return FilterAction.Busy;
             }
 
-            var retired = View;
+            var previous = View;
             View = new FilterPageProvider(opened.Query, opened.Hits, (long)docRows);
-            if (retired is IDisposable disposable)
+            if (previous is IDisposable disposable)
             {
                 _ = Task.Run(disposable.Dispose);
             }
@@ -162,10 +177,34 @@ public sealed class FilterController
             if (version == _version)
             {
                 IsFiltering = false;
+                if (LiveMode)
+                {
+                    // 旧查询已释放、新查询未建成：只能回落全量采集视图，不能声称保留旧命中
+                    View = null;
+                    IsActive = false;
+                    HitCount = 0;
+                    Elapsed = null;
+                    ActiveKeywords = [];
+                }
                 SetError(MapErrorKey(error));
             }
             return version == _version ? FilterAction.Unchanged : FilterAction.Busy;
         }
+    }
+
+    /// <summary>采集期事件驱动更新命中数与文档行数；增量追加不重置判定耗时。</summary>
+    public void UpdateLiveCounts(ulong matchedTotalRows, ulong docTotalRows)
+    {
+        if (!IsActive)
+        {
+            return;
+        }
+        HitCount = matchedTotalRows;
+        if (View is FilterPageProvider provider)
+        {
+            provider.UpdateCounts(matchedTotalRows, docTotalRows);
+        }
+        RaiseChanged();
     }
 
     /// <summary>清除过滤并恢复全量视图；进行中不生效。</summary>
