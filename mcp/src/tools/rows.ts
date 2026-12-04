@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
+import { CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN } from '../logcore/crash-kind.js';
 import { isEmptyCondition } from './search.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
@@ -24,6 +25,17 @@ export const rowSchema = z
     text: z.string(),
     /** 该行在当前文档中的标记状态（含文档打开时从侧车恢复的标记）。 */
     marked: z.boolean(),
+    /**
+     * 崩溃类别（命名枚举）：`java` / `native` / `anr` / `tombstone`，
+     * 引擎未覆盖的类别为 `unknown`。不可得时该字段缺省，不以空值占位。
+     */
+    crash: z.enum([...CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN]).optional(),
+    /** 崩溃类别的引擎原始数字编码（0 / 1 / 2 / 3）；与 `crash` 同时缺省或同时在位。 */
+    crashKind: z.number().int().optional(),
+    /** 异常类型；不可得时该字段缺省，不以空值占位。 */
+    exception: z.string().optional(),
+    /** 包名；不可得时该字段缺省，不以空值占位。 */
+    pkg: z.string().optional(),
   })
   .passthrough();
 
@@ -80,7 +92,12 @@ export const rowsToolDescription =
   'marks yields 0 hits; check "markedCount" via "list" first. An empty ' +
   '"filter" (no valid condition) is rejected with an error rather than falling back to ' +
   'paging all rows. Each row carries its line number, level, pid/tid, tag, the raw line ' +
-  'text and "marked" (whether the row carries a mark). Message text longer than the server ' +
+  'text and "marked" (whether the row carries a mark). Crash rows additionally carry ' +
+  '"crash" (the crash kind by name: "java", "native", "anr", "tombstone", or "unknown" ' +
+  'for a kind the engine does not cover) together with "crashKind" (the engine\'s numeric ' +
+  'code for that kind), plus "exception" and "pkg" when they are available; a non-crash ' +
+  'row carries none of these four fields, and a field that is not available is absent ' +
+  'rather than null. Message text longer than the server ' +
   'limit is truncated and flagged ("truncated": true with "originalLength"). To read the ' +
   'surrounding lines of a specific hit, prefer the "context" tool; to write a hit set to a ' +
   'file when it is too large to page, use "export". Page size defaults to ' +

@@ -42,7 +42,9 @@ export const contextToolDescription =
   'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +
   'negative values are rejected. The window is clipped to the document bounds automatically — ' +
   'near the first or last row the returned range shrinks instead of erroring. Returns rows in ' +
-  'ascending line order (same row shape as "rows" except without the "marked" field; message ' +
+  'ascending line order (same row shape as "rows" except without the "marked" field; ' +
+  'crash fields "crash" / "crashKind" / "exception" / "pkg" appear on crash rows only, ' +
+  'and a field that is not available is absent rather than null; message ' +
   'text longer than the server limit is truncated and flagged) plus "anchor", the actual ' +
   '"windowStart"/"windowEnd" after ' +
   'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +
