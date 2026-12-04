@@ -3685,6 +3685,43 @@ fn live_filter_marked_only_false_absent() {
 }
 
 #[test]
+fn live_filter_rejects_crash_condition() {
+    let dir = temp_dir("live-crash-kind");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("c", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"crashKinds":[0]}"#)
+        .err()
+        .expect("采集查询携带崩溃条件应被拒");
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|value| value.as_str()),
+        Some("crashKinds")
+    );
+    let ok = crate::query::open(&h, "{}").expect("拒绝不占用登记位");
+    drop(ok);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_empty_crash_absent() {
+    let dir = temp_dir("live-crash-kind-empty");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("e", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"crashKinds":[]}"#)
+        .expect("空集合视同未携带");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_filter_substr_limit_applies() {
     let dir = temp_dir("live-substr-limit");
     let h = device_plan(&dir);
@@ -4398,6 +4435,51 @@ fn live_query_survives_promote() {
     assert_eq!(page_texts(&q.page(0, 4).unwrap()), before, "页内容仍可读取");
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(q.row_count().unwrap(), 4, "不再增长");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn query_crash_condition_hits() {
+    let dir = temp_dir("query-crash-file");
+    let (h, _file) = local_plan(
+        &dir,
+        &[
+            "11-14 12:00:00.000  100  200 E R: FATAL EXCEPTION: main",
+            "11-14 12:00:00.001  100  200 E R: Process: com.example.app, PID: 100",
+            "11-14 12:00:00.002  100  200 E R: java.lang.RuntimeException: boom",
+            "11-14 12:00:00.003  100  200 I R: after",
+        ],
+    );
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let q = crate::query::open(&h, r#"{"crashKinds":[0]}"#).unwrap();
+    assert_eq!(q.row_count().unwrap(), 1);
+    assert_eq!(page_crash_kinds(&q.page(0, 1).unwrap()), vec![Some(0)]);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn query_crash_condition_after_promote() {
+    let dir = temp_dir("query-crash-promote");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let mut lines = crash_feed_lines();
+    lines.push(b"11-14 12:00:00.003  100  200 I R: after".to_vec());
+    h.feed(lines).unwrap();
+    wait_rows(&h, 4);
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    h.promote().unwrap();
+    assert_eq!(h.state(), State::Loaded);
+    let q = crate::query::open(&h, r#"{"crashKinds":[0]}"#).unwrap();
+    assert_eq!(q.row_count().unwrap(), 1);
+    assert_eq!(page_crash_kinds(&q.page(0, 1).unwrap()), vec![Some(0)]);
     drop(q);
     h.close().unwrap();
     drop(h);

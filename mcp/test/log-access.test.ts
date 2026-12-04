@@ -660,6 +660,67 @@ describe('log access e2e', () => {
     }
   });
 
+  it('按崩溃类别过滤只命中崩溃头行（crashKinds e2e）', dllGate, async () => {
+    const crashPath = path.join(fixtureDir, 'crash-kinds.log');
+    writeFileSync(
+      crashPath,
+      [
+        '10-08 00:00:00.000 1000 1001 E AndroidRuntime: FATAL EXCEPTION: main',
+        '10-08 00:00:00.001 1000 1001 E AndroidRuntime: Process: com.example.demo, PID: 1000',
+        '10-08 00:00:00.002 1000 1001 E AndroidRuntime: java.lang.RuntimeException: boom',
+        '10-08 00:00:00.003 1000 1001 I ActivityManager: after crash',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: crashPath }));
+      const docId = ((opened.docs as Array<Record<string, unknown>>)[0] as { docId: string }).docId;
+      const crashed = assertSuccess(
+        await callTool(server, 3, 'search', { doc: docId, mode: 'count', query: { crashKinds: [0] } }),
+      );
+      assert.equal(crashed.count, 1, '只有 Java 崩溃头行命中');
+      const all = assertSuccess(
+        await callTool(server, 4, 'search', {
+          doc: docId,
+          mode: 'count',
+          query: { levels: [1, 2, 3, 4, 5, 6, 7] },
+        }),
+      );
+      assert.equal(all.count, 4, '全量级别条件仍返回全部行');
+    } finally {
+      server.kill();
+      rmSync(crashPath, { force: true });
+    }
+  });
+
+  it('崩溃类别不匹配时返回 0（普通行不计入）', dllGate, async () => {
+    const crashPath = path.join(fixtureDir, 'crash-kinds-miss.log');
+    writeFileSync(
+      crashPath,
+      [
+        '10-08 00:00:00.000 1000 1001 E AndroidRuntime: FATAL EXCEPTION: main',
+        '10-08 00:00:00.001 1000 1001 E AndroidRuntime: Process: com.example.demo, PID: 1000',
+        '10-08 00:00:00.002 1000 1001 E AndroidRuntime: java.lang.RuntimeException: boom',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: crashPath }));
+      const docId = ((opened.docs as Array<Record<string, unknown>>)[0] as { docId: string }).docId;
+      const native = assertSuccess(
+        await callTool(server, 3, 'search', { doc: docId, mode: 'count', query: { crashKinds: [1] } }),
+      );
+      assert.equal(native.count, 0);
+    } finally {
+      server.kill();
+      rmSync(crashPath, { force: true });
+    }
+  });
+
   it('相对路径在真实链路上被显式拒绝（引擎不参与，不泄漏 InvalidArg）', dllGate, async () => {
     const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
     try {

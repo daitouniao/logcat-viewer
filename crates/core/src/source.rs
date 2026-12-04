@@ -1149,6 +1149,13 @@ impl SourceHandle {
         if expr.marked_only == Some(true) {
             return Err(CoreError::invalid_arg("markedOnly"));
         }
+        if expr
+            .crash_kinds
+            .as_ref()
+            .is_some_and(|kinds| !kinds.is_empty())
+        {
+            return Err(CoreError::invalid_arg("crashKinds"));
+        }
         let compiled = expr.compile()?;
         let (mut slot, token) = self.shared.live_query.begin()?;
         let opened = (|| {

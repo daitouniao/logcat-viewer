@@ -17,7 +17,7 @@ import { ToolErrorCode } from '../src/contract.js';
 import { ToolError } from '../src/tool-error.js';
 import { DocumentManager } from '../src/docs/manager.js';
 import type { LogcoreEngine } from '../src/logcore/engine.js';
-import { exportInputSchema, exportOutputSchema } from '../src/tools/export.js';
+import { exportInputSchema, exportOutputSchema, exportToolDescription } from '../src/tools/export.js';
 
 // ── FakeEngine：脚本化引擎操作（只覆盖 manager.export 触碰的面） ──
 
@@ -96,6 +96,14 @@ async function makeResident(
 }
 
 // ── 契约：schema ──
+
+describe('export tool description', () => {
+  it('列出崩溃条件 crashKinds（防描述漂移）', () => {
+    assert.match(exportToolDescription, /crashKinds/);
+    assert.match(exportToolDescription, /0–3|0-3/);
+    assert.match(exportToolDescription, /Java, Native, ANR, Tombstone/);
+  });
+});
 
 describe('export schema', () => {
   it('缺 path 拒绝', () => {

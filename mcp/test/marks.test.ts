@@ -248,6 +248,10 @@ describe('marks tool contract', () => {
       assert.match(search.description, /marks/);
       assert.match(search.description, /message body/i);
       assert.match(search.description, /case-insensitive by default/i);
+      // 崩溃条件（logcore-crash-filter）：描述必须列出 crashKinds 与其取值口径。
+      assert.match(search.description, /"crashKinds"/);
+      assert.match(search.description, /0 \(Java\)/);
+      assert.match(search.description, /Tombstone/);
       // 标题与能力一致：查询 + 定位，不再只说计数（mcp-tool-docs-sync）。
       assert.ok(search.title, 'search 工具必须携带标题');
       assert.doesNotMatch(search.title, /Count matching/);

@@ -53,8 +53,11 @@ export const searchToolDescription =
   '(e.g. searching a tag name with "msg") yields 0 hits; search tags with the "tags" ' +
   'condition instead; "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
-  '"exclude":bool}; "levels"/"minutes" — plain numeric arrays, e.g. {"levels":[3]}; ' +
-  '"markedOnly" — boolean; true matches rows marked in the document (marks restored at ' +
+  '"exclude":bool}; "levels"/"minutes"/"crashKinds" — plain numeric arrays, e.g. ' +
+  '{"levels":[3]} or {"crashKinds":[0]}; "crashKinds" accepts 0 (Java), 1 (Native), ' +
+  '2 (ANR), 3 (Tombstone) and matches only rows carrying one of those crash categories ' +
+  '(an empty array is treated as absent); "markedOnly" — boolean; true matches rows ' +
+  'marked in the document (marks restored at ' +
   'open plus marks written via the "marks" tool in this session). The query must contain ' +
   'at least one valid condition: an empty query or one whose every column is empty is ' +
   'rejected with an error (total row count is available via "list"). Invalid regexes are ' +
@@ -69,7 +72,7 @@ export const searchToolDescription =
 
 /**
  * 有效条件判定（design D1：与引擎判空谓词逐键一致，`crates/core/src/filter.rs`
- * 归一化空判定为事实源）。有效 = 任一数组列（levels/minutes）元素非空 ∨
+ * 归一化空判定为事实源）。有效 = 任一数组列（levels/minutes/crashKinds）元素非空 ∨
  * 任一对象列（pids/tids/tags/msg）values 非空 ∨ markedOnly === true。
  */
 export function hasValidCondition(query: Record<string, unknown>): boolean {

@@ -44,7 +44,8 @@ export const exportToolDescription =
   'raw record text followed by a newline, in ascending document order — byte-identical to ' +
   'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
-  'tags/pids/tids/levels/minutes, markedOnly). If "filter" is omitted or empty the WHOLE ' +
+  'tags/pids/tids/levels/minutes, markedOnly, and crashKinds — a numeric array of crash ' +
+  'kinds 0–3: Java, Native, ANR, Tombstone). If "filter" is omitted or empty the WHOLE ' +
   'document is exported — unlike "search"/"rows", an empty condition is intentional here, ' +
   'not rejected. An empty result set (0 matching rows, e.g. "markedOnly": true when the ' +
   'document has no marks) creates the target file with 0 bytes and still completes ' +

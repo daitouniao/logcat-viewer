@@ -1,6 +1,6 @@
 # 单元测试与覆盖率实操指南
 
-> 最后更新：2026-12-04
+> 最后更新：2026-12-05
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 > **CI 语言环境陷阱**（本地全绿、推送就红）见 §3.4。
@@ -15,6 +15,12 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-05 **logcore-crash-filter**：Rust UT 773 → **789**（+16，全在 core：`filter` 12 条——
+> 解析/越界/空集合/全选非恒等/单类/多类/全选/与 pid 组合/无崩溃/分块/GBK；`source_tests` 4 条——
+> 采集拒绝与空集合放行、文件源查询命中、停止提升后查询命中）。MCP 用例 **180/180**（本 change +3：
+> export 描述新增断言 1 条、真实引擎 e2e 2 条）。主仓 en-US **932/932**、Next.Tests **410/410** 均复跑全绿；
+> 覆盖率未重采。
+>
 > 2026-12-04 **next-capture-live-filter**：Next.Tests 382 → **401**（+19：`LogcoreEventTests` 2 条
 > `filter_appended` 三字段与未知类型忽略；`CaptureEventPollingTests` 3 条按批轮询、计数更新与多批不积累；
 > `FilterPageProviderLiveTests` 3 条命中增长后续取、缓存页有效与文档行数更新；
@@ -766,9 +772,9 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **773/773**（串行，2026-12-04；`--workspace` 口径：core 727 + cabi 46，
-另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（本次未复跑，
-沿用 2026-12-03 基线——该 change 零 C# 改动且 C# 测试无 DLT 夹具）。
+「串行口径 N 条」。本机实测：Rust UT **789/789**（串行，2026-12-05；`--workspace` 口径：core 743 + cabi 46，
+另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-05
+随主仓 en-US 全量复跑通过）。
 
 > 2026-12-04 **dlt-typeinfo-encoding-fix**：Rust UT 770 → **773**（+3，全在 core：真实样本首条 144 字节
 > 内嵌回归 `decode_real_sample_strg_record`、STRG 尾部 NUL 剥除 `decode_strg_trailing_nul_stripped`、

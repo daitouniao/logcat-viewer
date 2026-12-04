@@ -47,6 +47,8 @@ pub struct FilterExpr {
     pub msg: Option<MsgFilter>,
     #[serde(default)]
     pub marked_only: Option<bool>,
+    #[serde(default)]
+    pub crash_kinds: Option<Vec<i32>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -109,6 +111,7 @@ pub struct CompiledFilter {
     tags: Option<CompiledTag>,
     msg: Option<CompiledMsg>,
     marked_only: bool,
+    crash_kinds: Option<[bool; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +157,11 @@ impl FilterExpr {
         if let Some(minutes) = &self.minutes {
             if minutes.iter().any(|&minute| !(0..=59).contains(&minute)) {
                 return Err(CoreError::invalid_arg("minutes"));
+            }
+        }
+        if let Some(crash_kinds) = &self.crash_kinds {
+            if crash_kinds.iter().any(|&kind| !(0..=3).contains(&kind)) {
+                return Err(CoreError::invalid_arg("crashKinds"));
             }
         }
         if let Some(pids) = &self.pids {
@@ -220,6 +228,7 @@ impl FilterExpr {
             && self.tags.as_ref().map_or(true, |tags| tags.values.is_empty())
             && self.msg.as_ref().map_or(true, |msg| msg.values.is_empty())
             && self.marked_only != Some(true)
+            && self.crash_kinds.as_ref().map_or(true, Vec::is_empty)
     }
 
     pub fn compile(&self) -> CoreResult<CompiledFilter> {
@@ -289,6 +298,16 @@ impl FilterExpr {
             Some(msg) if !msg.values.is_empty() => Some(compile_msg(msg)?),
             _ => None,
         };
+        let crash_kinds = self.crash_kinds.as_ref().and_then(|kinds| {
+            if kinds.is_empty() {
+                return None;
+            }
+            let mut table = [false; 4];
+            for &kind in kinds {
+                table[kind as usize] = true;
+            }
+            Some(table)
+        });
         Ok(CompiledFilter {
             levels,
             minutes,
@@ -297,6 +316,7 @@ impl FilterExpr {
             tags,
             msg,
             marked_only: self.marked_only == Some(true),
+            crash_kinds,
         })
     }
 }
@@ -310,6 +330,7 @@ impl CompiledFilter {
             && self.tags.is_none()
             && self.msg.is_none()
             && !self.marked_only
+            && self.crash_kinds.is_none()
     }
 }
 
@@ -587,6 +608,7 @@ fn precheck(
     tag_id: i32,
     tag_hits: Option<&HashSet<i32>>,
     marked_snapshot: Option<&HashSet<u32>>,
+    crash_hits: Option<&HashSet<u32>>,
 ) -> bool {
     if let Some(levels) = &filter.levels {
         if !levels.get(level as usize).copied().unwrap_or(false) {
@@ -595,6 +617,11 @@ fn precheck(
     }
     if let Some(marked) = marked_snapshot {
         if !marked.contains(&doc_row) {
+            return false;
+        }
+    }
+    if let Some(hits) = crash_hits {
+        if !hits.contains(&doc_row) {
             return false;
         }
     }
@@ -680,6 +707,7 @@ pub fn scan_live_from(
                 tag_id,
                 tag_hits.as_ref(),
                 None,
+                None,
             ) {
                 continue;
             }
@@ -761,6 +789,17 @@ fn scan_inner(
     } else {
         None
     };
+    // 崩溃条件同样在扫描开始时冻结：由稀疏崩溃表一次性构建命中行集合。
+    let crash_hits: Option<HashSet<u32>> = filter.crash_kinds.as_ref().map(|kinds| {
+        payload
+            .crashes
+            .iter()
+            .filter(|entry| {
+                entry.row >= 0 && kinds.get(entry.kind as usize).copied().unwrap_or(false)
+            })
+            .map(|entry| entry.row as u32)
+            .collect()
+    });
     let tag_hits = filter
         .tags
         .as_ref()
@@ -785,6 +824,7 @@ fn scan_inner(
             tag_id,
             tag_hits.as_ref(),
             marked_snapshot.as_ref(),
+            crash_hits.as_ref(),
         ) {
             continue;
         }
@@ -1086,6 +1126,33 @@ mod tests {
         )
     }
 
+    fn crash_entry(row: usize, kind: u8) -> crate::sidecar::CrashEntry {
+        crate::sidecar::CrashEntry {
+            row: row as i32,
+            exc_id: -1,
+            pkg_id: -1,
+            pid: 1,
+            tid: 1,
+            kind,
+        }
+    }
+
+    fn crash_cols(n: usize, crashes: &[(usize, u8)], pids: &[i32]) -> Payload {
+        let mut payload = cols(
+            &vec![3u8; n],
+            pids,
+            &vec![1i32; n],
+            &vec![0u8; n],
+            &vec![-1i32; n],
+            &[],
+        );
+        payload.crashes = crashes
+            .iter()
+            .map(|&(row, kind)| crash_entry(row, kind))
+            .collect();
+        payload
+    }
+
     fn scan_cols(payload: &Payload, filter: &CompiledFilter) -> ResultSet {
         let tf = TestFile::new("scan-cols", b"");
         scan(payload, tf.file(), "dummy", filter).unwrap()
@@ -1290,6 +1357,36 @@ mod tests {
     }
 
     #[test]
+    fn filter_expr_parses_crash_condition() {
+        let parsed = expr(r#"{"crashKinds":[0,2]}"#);
+        assert_eq!(parsed.crash_kinds, Some(vec![0, 2]));
+        let compiled = parsed.compile().unwrap();
+        assert_eq!(compiled.crash_kinds, Some([true, false, true, false]));
+    }
+
+    #[test]
+    fn filter_expr_crash_out_of_range_rejected() {
+        assert_invalid(r#"{"crashKinds":[4]}"#, "crashKinds");
+        assert_invalid(r#"{"crashKinds":[-1]}"#, "crashKinds");
+    }
+
+    #[test]
+    fn filter_expr_empty_crash_disabled() {
+        let parsed = expr(r#"{"crashKinds":[]}"#);
+        assert!(parsed.normalized_is_empty());
+        assert!(parsed.compile().unwrap().is_identity());
+    }
+
+    #[test]
+    fn filter_expr_all_crash_kinds_not_identity() {
+        let parsed = expr(r#"{"crashKinds":[0,1,2,3]}"#);
+        assert!(!parsed.normalized_is_empty());
+        let compiled = parsed.compile().unwrap();
+        assert!(!compiled.is_identity());
+        assert_eq!(compiled.crash_kinds, Some([true, true, true, true]));
+    }
+
+    #[test]
     fn filter_expr_rejects_negative_pid_tid() {
         assert_invalid(r#"{"pids":{"values":[-1]}}"#, "pids.values");
         assert_invalid(r#"{"tids":{"values":[-2]}}"#, "tids.values");
@@ -1378,6 +1475,80 @@ mod tests {
         let payload = cols(&[2, 3, 5], &[1; 3], &[1; 3], &[0; 3], &[-1; 3], &[]);
         let set = scan_cols(&payload, &compile(r#"{"levels":[2,5]}"#));
         assert_eq!(rows(&set), vec![0, 2]);
+    }
+
+    #[test]
+    fn crash_filter_only_selected_kind() {
+        let payload = crash_cols(3, &[(0, 0), (1, 2)], &[1; 3]);
+        let set = scan_cols(&payload, &compile(r#"{"crashKinds":[0]}"#));
+        assert_eq!(rows(&set), vec![0]);
+    }
+
+    #[test]
+    fn crash_filter_multiple_kinds() {
+        let payload = crash_cols(3, &[(0, 0), (1, 1), (2, 2)], &[1; 3]);
+        let set = scan_cols(&payload, &compile(r#"{"crashKinds":[0,2]}"#));
+        assert_eq!(rows(&set), vec![0, 2]);
+    }
+
+    #[test]
+    fn crash_filter_all_kinds_only_crash_rows() {
+        let payload = crash_cols(4, &[(0, 0), (2, 3)], &[1; 4]);
+        let set = scan_cols(&payload, &compile(r#"{"crashKinds":[0,1,2,3]}"#));
+        assert_eq!(rows(&set), vec![0, 2]);
+        assert_ne!(set, ResultSet::identity(4));
+    }
+
+    #[test]
+    fn crash_filter_and_with_pid() {
+        let payload = crash_cols(2, &[(0, 0), (1, 0)], &[100, 200]);
+        let set = scan_cols(
+            &payload,
+            &compile(r#"{"crashKinds":[0],"pids":{"values":[100]}}"#),
+        );
+        assert_eq!(rows(&set), vec![0]);
+    }
+
+    #[test]
+    fn crash_filter_empty_set_identity() {
+        let payload = crash_cols(2, &[(0, 0)], &[1; 2]);
+        let set = scan_cols(&payload, &compile(r#"{"crashKinds":[]}"#));
+        assert_eq!(set, ResultSet::identity(2));
+    }
+
+    #[test]
+    fn crash_filter_no_crash_rows_empty() {
+        let payload = crash_cols(3, &[], &[1; 3]);
+        let set = scan_cols(&payload, &compile(r#"{"crashKinds":[0]}"#));
+        assert_eq!(set.len(), 0);
+    }
+
+    #[test]
+    fn crash_filter_matches_across_chunks() {
+        let payload = crash_cols(4, &[(0, 0), (3, 2)], &[1; 4]);
+        let filter = compile(r#"{"crashKinds":[0,2]}"#);
+        let tf = TestFile::new("crash-chunk", b"");
+        let chunked = scan_with_chunk(&payload, tf.file(), "dummy", &filter, 1).unwrap();
+        let whole = scan_cols(&payload, &filter);
+        assert_eq!(chunked, whole);
+        assert_eq!(rows(&chunked), vec![0, 3]);
+    }
+
+    #[test]
+    fn crash_filter_gbk_normalized_rows() {
+        let payload = crash_cols(2, &[(1, 0)], &[1; 2]);
+        let filter = compile(r#"{"crashKinds":[0]}"#);
+        let tf = TestFile::new("crash-gbk", b"");
+        let set = super::scan(
+            &payload,
+            tf.file(),
+            "dummy",
+            &filter,
+            None,
+            Encoding::Gbk,
+        )
+        .unwrap();
+        assert_eq!(rows(&set), vec![1]);
     }
 
     #[test]
