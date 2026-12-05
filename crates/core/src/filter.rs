@@ -19,10 +19,13 @@ use crate::error::{
 };
 use crate::identity::read_exact_at;
 use crate::marks::Marks;
+use crate::parse;
 use crate::result::ResultSet;
 use crate::sidecar::Payload;
 
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024;
+/// 行首时间戳判定的回读上限：覆盖所有已识别形态（含年份与 9 位小数秒）。
+const TIME_HEADER_MAX: usize = 64;
 
 /// 单次查询内部的并行上限；与旧 C# 对拍口径一致。
 const MAX_SCAN_THREADS: usize = 16;
@@ -55,6 +58,17 @@ pub struct FilterExpr {
     pub marked_only: Option<bool>,
     #[serde(default)]
     pub crash_kinds: Option<Vec<i32>>,
+    #[serde(default)]
+    pub time_range: Option<TimeRangeExpr>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TimeRangeExpr {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -118,6 +132,22 @@ pub struct CompiledFilter {
     msg: Option<CompiledMsg>,
     marked_only: bool,
     crash_kinds: Option<[bool; 4]>,
+    time_range: Option<CompiledTimeRange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompiledTimeRange {
+    from: Option<u32>,
+    to: Option<u32>,
+}
+
+/// 月、日、时、分、秒按字段权重打包为可比较整数；小数秒与年份不参与。
+fn time_key((month, day, hour, minute, second): (u8, u8, u8, u8, u8)) -> u32 {
+    ((month as u32) << 22)
+        | ((day as u32) << 17)
+        | ((hour as u32) << 12)
+        | ((minute as u32) << 6)
+        | second as u32
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +201,38 @@ impl FilterExpr {
         Ok(expr)
     }
 
+    /// 端点解析与比较：两端皆缺、格式非法或起点晚于终点均按参数错误拒绝。
+    fn compiled_time_range(&self) -> CoreResult<Option<CompiledTimeRange>> {
+        let Some(range) = &self.time_range else {
+            return Ok(None);
+        };
+        if range.from.is_none() && range.to.is_none() {
+            return Err(CoreError::invalid_arg("timeRange"));
+        }
+        let from = match range.from.as_deref() {
+            None => None,
+            Some(text) => Some(time_key(
+                parse::parse_time_endpoint(text.as_bytes())
+                    .ok_or_else(|| CoreError::invalid_arg("timeRange.from"))?,
+            )),
+        };
+        let to = match range.to.as_deref() {
+            None => None,
+            Some(text) => Some(time_key(
+                parse::parse_time_endpoint(text.as_bytes())
+                    .ok_or_else(|| CoreError::invalid_arg("timeRange.to"))?,
+            )),
+        };
+        if let (Some(from), Some(to)) = (from, to) {
+            if from > to {
+                return Err(CoreError::invalid_arg("timeRange"));
+            }
+        }
+        Ok(Some(CompiledTimeRange { from, to }))
+    }
+
     fn validate(&self) -> CoreResult<()> {
+        self.compiled_time_range()?;
         if let Some(levels) = &self.levels {
             if levels.iter().any(|&level| !(1..=7).contains(&level)) {
                 return Err(CoreError::invalid_arg("levels"));
@@ -252,6 +313,7 @@ impl FilterExpr {
             && self.msg.as_ref().map_or(true, |msg| msg.values.is_empty())
             && self.marked_only != Some(true)
             && self.crash_kinds.as_ref().map_or(true, Vec::is_empty)
+            && self.time_range.is_none()
     }
 
     pub fn compile(&self) -> CoreResult<CompiledFilter> {
@@ -331,6 +393,7 @@ impl FilterExpr {
             }
             Some(table)
         });
+        let time_range = self.compiled_time_range()?;
         Ok(CompiledFilter {
             levels,
             minutes,
@@ -340,6 +403,7 @@ impl FilterExpr {
             msg,
             marked_only: self.marked_only == Some(true),
             crash_kinds,
+            time_range,
         })
     }
 }
@@ -354,6 +418,7 @@ impl CompiledFilter {
             && self.msg.is_none()
             && !self.marked_only
             && self.crash_kinds.is_none()
+            && self.time_range.is_none()
     }
 }
 
@@ -912,9 +977,14 @@ fn scan_live_range(
             ) {
                 continue;
             }
+            let offset = seg.offs.get(i).copied().unwrap_or(0).max(0) as u64;
+            let len = seg.lens.get(i).copied().unwrap_or(0).max(0) as usize;
+            if let Some(range) = &filter.time_range {
+                if !time_range_hit(range, &mut reader, context.display, context.doc_end, offset, len)? {
+                    continue;
+                }
+            }
             if let Some(msg) = &filter.msg {
-                let offset = seg.offs.get(i).copied().unwrap_or(0).max(0) as u64;
-                let len = seg.lens.get(i).copied().unwrap_or(0).max(0) as usize;
                 let moff = seg.moff.get(i).copied().unwrap_or(0).max(0) as usize;
                 let hit = msg_hit(
                     msg,
@@ -1082,12 +1152,14 @@ struct Prescreen<'a> {
     crash: Option<&'a HashSet<u32>>,
 }
 
-/// 并行门控：仅正文条件存在且非恒真时并行；测试可通过 `threads` 绕过阈值。
+/// 并行门控：正文条件存在且非恒真，或启用了时间区间（需回读行首）时并行；
+/// 测试可通过 `threads` 绕过阈值。
 fn desired_threads(filter: &CompiledFilter, rows: usize, threads: Option<usize>) -> usize {
     let has_text = filter
         .msg
         .as_ref()
-        .is_some_and(|msg| !msg.always_true);
+        .is_some_and(|msg| !msg.always_true)
+        || filter.time_range.is_some();
     if !has_text || rows == 0 {
         return 1;
     }
@@ -1166,9 +1238,14 @@ fn scan_file_range(
         ) {
             continue;
         }
+        let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
+        let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
+        if let Some(range) = &filter.time_range {
+            if !time_range_hit(range, &mut reader, context.display, context.doc_end, offset, len)? {
+                continue;
+            }
+        }
         if let Some(msg) = &filter.msg {
-            let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
-            let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
             let moff = payload.moff.get(row).copied().unwrap_or(0).max(0) as usize;
             let hit = msg_hit(
                 msg,
@@ -1221,6 +1298,30 @@ fn scan_file_parallel(
             .collect::<Vec<_>>()
     });
     merge_parts(parts)
+}
+
+/// 时间区间判定：回读行首、取月日时分秒比较；无时间戳不命中，回读失败按读取错误。
+fn time_range_hit(
+    range: &CompiledTimeRange,
+    reader: &mut ChunkReader<'_>,
+    display: &str,
+    doc_end: u64,
+    offset: u64,
+    len: usize,
+) -> CoreResult<bool> {
+    if len == 0 {
+        return Ok(false);
+    }
+    let header_len = len.min(TIME_HEADER_MAX);
+    let header = reader
+        .read(offset, header_len, doc_end)
+        .map_err(|e| io_error(display.to_string(), &e))?;
+    let Some(fields) = parse::time_fields(header) else {
+        return Ok(false);
+    };
+    let value = time_key(fields);
+    Ok(range.from.map_or(true, |from| value >= from)
+        && range.to.map_or(true, |to| value <= to))
 }
 
 /// 正文命中判定：两条扫描路径共用同一回读与匹配口径。
@@ -3164,6 +3265,222 @@ mod tests {
                 serial,
                 "{json}"
             );
+        }
+    }
+
+    fn time_scan(name: &str) -> (TestFile, Payload) {
+        let data = lines_data(&[
+            "11-14 11:59:59.000  100  200 I Tag: before",
+            "11-14 12:10:00.000  100  200 I Tag: lower",
+            "11-14 12:30:00.000  200  200 I Tag: middle",
+            "11-14 12:40:00.000  100  200 I Tag: upper",
+            "11-14 12:40:01.000  100  200 I Tag: after",
+            "    continuation",
+        ]);
+        fixture(name, &data)
+    }
+
+    #[test]
+    fn time_range_filter_parse_bounds() {
+        let filter = compile(r#"{"timeRange":{"from":"10-12 12:10:00","to":"10-12 12:40:00"}}"#);
+        let range = filter.time_range.expect("timeRange");
+        assert_eq!(range.from, Some(super::time_key((10, 12, 12, 10, 0))));
+        assert_eq!(range.to, Some(super::time_key((10, 12, 12, 40, 0))));
+        let single = compile(r#"{"timeRange":{"from":"10-12 12:10:00"}}"#);
+        assert_eq!(single.time_range.unwrap().to, None);
+        assert!(compile(r#"{"timeRange":null}"#).is_identity());
+    }
+
+    #[test]
+    fn time_range_filter_unknown_field_rejected() {
+        assert_invalid(
+            r#"{"timeRange":{"from":"10-12 12:10:00","bogus":1}}"#,
+            "filter",
+        );
+    }
+
+    #[test]
+    fn time_range_filter_exclude_rejected() {
+        assert_invalid(
+            r#"{"timeRange":{"from":"10-12 12:10:00","exclude":true}}"#,
+            "filter",
+        );
+    }
+
+    #[test]
+    fn time_range_filter_malformed_rejected() {
+        for bad in [
+            "1-12 12:10:00",
+            "2025-10-12 12:10:00",
+            "10-12 12:10:00.5",
+            " 10-12 12:10:00",
+            "10-12 12:10:00 ",
+            "13-12 12:10:00",
+            "10-32 12:10:00",
+            "10-12 24:10:00",
+            "10-12 12:60:00",
+            "10-12 12:10:61",
+            "",
+        ] {
+            let json = format!(r#"{{"timeRange":{{"from":"{bad}"}}}}"#);
+            assert_invalid(&json, "timeRange.from");
+        }
+    }
+
+    #[test]
+    fn time_range_filter_from_after_to_rejected() {
+        assert_invalid(
+            r#"{"timeRange":{"from":"10-12 15:00:00","to":"10-12 14:00:00"}}"#,
+            "timeRange",
+        );
+    }
+
+    #[test]
+    fn time_range_filter_cross_year_rejected() {
+        assert_invalid(
+            r#"{"timeRange":{"from":"12-31 23:00:00","to":"01-01 01:00:00"}}"#,
+            "timeRange",
+        );
+    }
+
+    #[test]
+    fn time_range_filter_no_bounds_rejected() {
+        assert_invalid(r#"{"timeRange":{}}"#, "timeRange");
+        assert_invalid(r#"{"timeRange":{"from":null,"to":null}}"#, "timeRange");
+    }
+
+    #[test]
+    fn time_range_filter_inclusive_bounds() {
+        let (tf, payload) = time_scan("time-inclusive");
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:10:00","to":"11-14 12:40:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-inclusive", &filter).unwrap()),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_lower_only() {
+        let (tf, payload) = time_scan("time-lower");
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:30:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-lower", &filter).unwrap()),
+            vec![2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_upper_only() {
+        let (tf, payload) = time_scan("time-upper");
+        let filter = compile(r#"{"timeRange":{"to":"11-14 12:10:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-upper", &filter).unwrap()),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_same_second_bound() {
+        let (tf, payload) = time_scan("time-same");
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:30:00","to":"11-14 12:30:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-same", &filter).unwrap()),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_subsecond_ignored() {
+        let data = lines_data(&[
+            "11-14 12:30:00.999  100  200 I Tag: subsecond",
+            "11-14 12:30:01.000  100  200 I Tag: next",
+        ]);
+        let (tf, payload) = fixture("time-subsecond", &data);
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:30:00","to":"11-14 12:30:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-subsecond", &filter).unwrap()),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_missing_timestamp_skipped() {
+        let (tf, payload) = time_scan("time-missing");
+        let filter = compile(r#"{"timeRange":{"from":"01-01 00:00:00","to":"12-31 23:59:59"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-missing", &filter).unwrap()),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_dlt_year_ignored() {
+        let data = lines_data(&[
+            "2025/10/12 15:03:04.567  1  2 I Tag: dlt",
+            "2024/10/12 15:03:04.567  1  2 I Tag: dlt-other-year",
+        ]);
+        let (tf, payload) = fixture("time-dlt", &data);
+        let filter = compile(r#"{"timeRange":{"from":"10-12 15:00:00","to":"10-12 16:00:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-dlt", &filter).unwrap()),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_year_ignored() {
+        let data = lines_data(&[
+            "2025-10-12 15:00:00.000  1  2 I Tag: one",
+            "2026-10-12 15:00:00.000  1  2 I Tag: two",
+        ]);
+        let (tf, payload) = fixture("time-year", &data);
+        let filter = compile(r#"{"timeRange":{"from":"10-12 15:00:00","to":"10-12 15:00:00"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-year", &filter).unwrap()),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_and_metadata_condition() {
+        let (tf, payload) = time_scan("time-metadata");
+        let filter = compile(
+            r#"{"pids":{"values":[100]},"timeRange":{"from":"11-14 12:00:00","to":"11-14 13:00:00"}}"#,
+        );
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "time-metadata", &filter).unwrap()),
+            vec![1, 3, 4]
+        );
+    }
+
+    #[test]
+    fn time_range_filter_truncated_source_error() {
+        let data = lines_data(&["11-14 12:00:00.000  100  200 I Tag: needle"]);
+        let (tf, payload) = fixture("time-truncated", &data);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(tf.path())
+                .unwrap();
+            file.set_len(1).unwrap();
+        }
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:00:00"}}"#);
+        let err = scan(&payload, tf.file(), "time-truncated.log", &filter)
+            .err()
+            .expect("expected IO error");
+        assert_eq!(err.code, IO_ERROR);
+    }
+
+    #[test]
+    fn time_range_filter_parallel_scan() {
+        let (tf, payload) = time_scan("time-parallel");
+        let filter = compile(r#"{"timeRange":{"from":"11-14 12:00:00","to":"11-14 13:00:00"}}"#);
+        let serial = rows(&scan(&payload, tf.file(), "time-parallel", &filter).unwrap());
+        assert_eq!(serial, vec![1, 2, 3, 4]);
+        for threads in [1usize, 2, 3, 4] {
+            let hits = super::scan_with_threads(&payload, tf.file(), "time-parallel", &filter, threads, 32)
+                .unwrap();
+            assert_eq!(rows(&hits), serial, "threads={threads}");
         }
     }
 
