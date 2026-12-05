@@ -72,6 +72,7 @@ dependencies = [
 name = "logcore_core"
 version = "0.1.9-pre1"
 dependencies = [
+ "aho-corasick",
  "arc-swap",
  "encoding_rs",
  "regex",
