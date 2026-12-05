@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Platform.Storage;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
@@ -82,6 +83,11 @@ public partial class MainWindow : Window
             RoutingStrategies.Bubble, handledEventsToo: true);
         Scroller.AddHandler(Gestures.DoubleTappedEvent, OnLogDoubleTapped,
             RoutingStrategies.Bubble, handledEventsToo: true);
+        // 文件拖放打开（design D1）：窗口级接受，handledEventsToo 保证子控件吞掉事件也能触发
+        DragDrop.SetAllowDrop(this, true);
+        AddHandler(DragDrop.DragEnterEvent, OnFileDragEnterOver, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(DragDrop.DragOverEvent, OnFileDragEnterOver, RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(DragDrop.DropEvent, OnFileDrop, RoutingStrategies.Bubble, handledEventsToo: true);
         SizeChanged += (_, _) => UpdateViewport();
         FilterRow.SizeChanged += (_, _) => LayoutFilterRow();
         KeyDown += OnKeyDown;
@@ -1068,6 +1074,39 @@ public partial class MainWindow : Window
     }
 
     async void OnOpenClick(object? sender, RoutedEventArgs e) => await _vm.OpenFileAsync(this);
+
+    /// <summary>拖入悬停（design D2）：只按「含有文件数据」给 Copy 光标，不预判可否打开；
+    /// 采集 / 导出态下光标仍为 Copy，松手由门控拒绝（已定取舍）。</summary>
+    void OnFileDragEnterOver(object? sender, DragEventArgs e)
+    {
+        if (e.DataTransfer.Contains(DataFormat.File))
+        {
+            e.DragEffects = DragDropEffects.Copy;
+        }
+    }
+
+    /// <summary>松手落放（design D3/D4）：取文件条目的本地路径候选交给 FileDropResolver，
+    /// 无可用路径静默返回；有路径先按 OpenEnabled 门控，再走与菜单打开相同的 LoadFileAsync。</summary>
+    void OnFileDrop(object? sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        var items = e.DataTransfer.TryGetFiles();
+        if (items is null)
+        {
+            return;   // 非文件数据：不装载、不提示（spec 拖入内容的接受范围）
+        }
+        var path = FileDropResolver.Resolve(items.Select(item => item.TryGetLocalPath()));
+        if (path is null)
+        {
+            return;   // 只有目录 / 无本地路径条目：静默忽略
+        }
+        if (!_vm.OpenEnabled)
+        {
+            _vm.ShowOpenDisabledWhileCapturing();   // design D4/D5：沿用既有打开不可用提示
+            return;
+        }
+        _ = _vm.LoadFileAsync(path);
+    }
 
     async void OnExportMarkedClick(object? sender, RoutedEventArgs e) => await _vm.ExportMarkedAsync(this);
 
