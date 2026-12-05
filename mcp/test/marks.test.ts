@@ -353,7 +353,8 @@ describe('marks write e2e', () => {
       assert.equal(afterStat.size, beforeStat.size, '标记写入不改动日志文件大小');
       assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, '标记写入不改动日志文件修改时间');
 
-      assertFailure(await callTool(server, 5, 'marks', { action: 'mark', row: 0 }), 'TOOL_FAILED');
+      const invalidRow = assertFailure(await callTool(server, 5, 'marks', { action: 'mark', row: 0 }), 'TOOL_FAILED');
+      assert.match(invalidRow.message, /row/i, '行号非法的错误描述须指明出错的行号字段');
       const outOfRange = assertFailure(
         await callTool(server, 6, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT + 1 }),
         'TOOL_FAILED',
