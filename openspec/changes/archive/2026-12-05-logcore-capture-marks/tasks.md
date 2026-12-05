@@ -22,9 +22,9 @@
 
 ## 4. next 宿主门控（design D6 / D7）
 
-- [ ] 4.1 标记入口放开：`MarksEnabled` 去掉采集进行中排除；`ToggleMark` 与 `MainWindow` 的 M 键处理去掉采集态早退；`AttachCaptureView` 用 `session.Source` 建立标记控制器（源为空时保持无标记）；`MarkedOnlyEnabled` 显式改为 `MarksEnabled && !CaptureActive && !ExportActive`，`CanExportMarked` 仍在采集期禁用；同步把既有 `CaptureAvailabilityTests.CaptureDisablesMarksAndSaveAs` 改为断言采集期 `MarksEnabled` 可用（另存为仍禁用）；采集期按 `M` 与双击行号列可标记；验证：宿主用例 `Capture_Mark_Toggle_Available`、`Capture_MarkedOnly_StillDisabled`
-- [ ] 4.2 采集页标记视觉与导航：采集页按实时标记位渲染标记视觉；采集全量视图 `F2` / `Shift+F2` 可用，采集过滤视图仍禁用导航并提示；验证：宿主用例 `Capture_Mark_Visual_FromBits`、`Capture_Mark_Navigation_FullView_Only`
-- [ ] 4.3 提升后保留：采集停止提升后标记视觉、计数与导航保持；验证：宿主用例 `Capture_Marks_Retained_After_Promote`
+- [x] 4.1 标记入口放开：`MarksEnabled` 去掉采集进行中排除；`ToggleMark` 与 `MainWindow` 的 M 键处理去掉采集态早退；`AttachCaptureView` 用 `session.Source` 建立标记控制器（源为空时保持无标记）；`MarkedOnlyEnabled` 显式改为 `MarksEnabled && !CaptureActive && !ExportActive`，`CanExportMarked` 仍在采集期禁用；同步把既有 `CaptureAvailabilityTests.CaptureDisablesMarksAndSaveAs` 改为断言采集期 `MarksEnabled` 可用（另存为仍禁用）；采集期按 `M` 与双击行号列可标记；验证：宿主用例 `Capture_Mark_Toggle_Available`、`Capture_MarkedOnly_StillDisabled`
+- [x] 4.2 采集页标记视觉与导航：采集页按实时标记位渲染标记视觉；采集全量视图 `F2` / `Shift+F2` 可用，采集过滤视图仍禁用导航并提示；验证：宿主用例 `Capture_Mark_Visual_FromBits`、`Capture_Mark_Navigation_FullView_Only`
+- [x] 4.3 提升后保留：采集停止提升后标记视觉、计数与导航保持；验证：宿主用例 `Capture_Marks_Retained_After_Promote`
 
 ## 5. 规范与文档
 
