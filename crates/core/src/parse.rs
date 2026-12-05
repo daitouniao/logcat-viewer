@@ -584,6 +584,112 @@ fn timestamp_span(line: &[u8]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// 行首时间戳的月、日、时、分、秒。只认 [`time_range`] 已识别出的行首区间，
+/// 年份与小数秒不参与；行首不可识别时返回 None。
+pub fn time_fields(line: &[u8]) -> Option<(u8, u8, u8, u8, u8)> {
+    let (start, len) = time_range(line);
+    if len == 0 {
+        return None;
+    }
+    let span = line.get(start as usize..(start as usize).checked_add(len as usize)?)?;
+    parse_timestamp_fields(span)
+}
+
+/// 时间区间端点 `MM-DD HH:MM:SS` 的字段解析：各字段恰两位、范围与解析层一致；
+/// 年、小数秒、空串与首尾空白均不接受。
+pub fn parse_time_endpoint(bytes: &[u8]) -> Option<(u8, u8, u8, u8, u8)> {
+    if bytes.len() != 14 {
+        return None;
+    }
+    let (month, p) = two_digits(bytes, 0)?;
+    if bytes.get(p)? != &b'-' {
+        return None;
+    }
+    let (day, p) = two_digits(bytes, p + 1)?;
+    if bytes.get(p)? != &b' ' {
+        return None;
+    }
+    let (hour, p) = two_digits(bytes, p + 1)?;
+    if bytes.get(p)? != &b':' {
+        return None;
+    }
+    let (minute, p) = two_digits(bytes, p + 1)?;
+    if bytes.get(p)? != &b':' {
+        return None;
+    }
+    let (second, p) = two_digits(bytes, p + 1)?;
+    if p != 14 {
+        return None;
+    }
+    valid_time_fields(month, day, hour, minute, second)
+}
+
+/// 从行首时间戳区间取字段：支持 `[yyyy-]MM-DD HH:MM:SS` 与 `yyyy/MM/dd HH:MM:SS`。
+fn parse_timestamp_fields(span: &[u8]) -> Option<(u8, u8, u8, u8, u8)> {
+    if span.len() >= 7 && span.get(4) == Some(&b'/') {
+        let (month, p) = two_digits(span, 5)?;
+        if span.get(p)? != &b'/' {
+            return None;
+        }
+        let (day, p) = two_digits(span, p + 1)?;
+        if span.get(p)? != &b' ' {
+            return None;
+        }
+        let (hour, p) = two_digits(span, p + 1)?;
+        if span.get(p)? != &b':' {
+            return None;
+        }
+        let (minute, p) = two_digits(span, p + 1)?;
+        if span.get(p)? != &b':' {
+            return None;
+        }
+        let (second, _) = two_digits(span, p + 1)?;
+        return valid_time_fields(month, day, hour, minute, second);
+    }
+    let mut i = 0;
+    if span.len() >= 5 && span[..4].iter().all(u8::is_ascii_digit) && span[4] == b'-' {
+        i = 5;
+    }
+    let (month, p) = two_digits(span, i)?;
+    if span.get(p)? != &b'-' {
+        return None;
+    }
+    let (day, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b' ' {
+        return None;
+    }
+    let (hour, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b':' {
+        return None;
+    }
+    let (minute, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b':' {
+        return None;
+    }
+    let (second, _) = two_digits(span, p + 1)?;
+    valid_time_fields(month, day, hour, minute, second)
+}
+
+fn valid_time_fields(
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<(u8, u8, u8, u8, u8)> {
+    if timestamp_fields_valid(
+        month as i32,
+        day as i32,
+        hour as i32,
+        minute as i32,
+        second as i32,
+    ) {
+        Some((month as u8, day as u8, hour as u8, minute as u8, second as u8))
+    } else {
+        None
+    }
+}
+
 /// DLT 导出形态的行首时间戳区间：可选数字索引 + `yyyy/MM/dd HH:MM:SS[.,]frac`。
 /// 区间从日期起点起（索引不计入时间列）；不构成完整日期时间形态时返回 None。
 fn slash_date_span(line: &[u8], mut i: usize) -> Option<(usize, usize)> {
@@ -1088,6 +1194,60 @@ mod tests {
                 (0, 0),
                 "畸形时间戳不给区间：{}",
                 String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn time_range_derivation_values() {
+        assert_eq!(
+            time_fields(b"10-12 12:30:45.999  1  2 I T: x"),
+            Some((10, 12, 12, 30, 45))
+        );
+        assert_eq!(
+            time_fields(b"2025-10-12 15:03:04.567  1  2 I T: x"),
+            Some((10, 12, 15, 3, 4))
+        );
+        assert_eq!(
+            time_fields(b"2025/10/12 15:03:04.567  1  2 I T: x"),
+            Some((10, 12, 15, 3, 4))
+        );
+        assert_eq!(
+            time_fields(b"[ 11-14 12:00:01  101: 202 I/A ] x"),
+            Some((11, 14, 12, 0, 1))
+        );
+        assert_eq!(time_fields(b"    continuation line"), None);
+        assert_eq!(time_fields(b"13-14 12:00:01.123  1  2 I T: x"), None);
+    }
+
+    #[test]
+    fn time_range_endpoint_parsing() {
+        assert_eq!(
+            parse_time_endpoint(b"10-12 12:30:45"),
+            Some((10, 12, 12, 30, 45))
+        );
+        assert_eq!(
+            parse_time_endpoint(b"12-31 23:59:60"),
+            Some((12, 31, 23, 59, 60))
+        );
+        for bad in [
+            &b"1-12 12:30:45"[..],
+            b"10-12 12:30:45.5",
+            b" 10-12 12:30:45",
+            b"10-12 12:30:45 ",
+            b"2025-10-12 12:30:45",
+            b"13-12 12:30:45",
+            b"10-32 12:30:45",
+            b"10-12 24:30:45",
+            b"10-12 12:60:45",
+            b"10-12 12:30:61",
+            b"",
+        ] {
+            assert_eq!(
+                parse_time_endpoint(bad),
+                None,
+                "非法端点应被拒：{}",
+                String::from_utf8_lossy(bad)
             );
         }
     }

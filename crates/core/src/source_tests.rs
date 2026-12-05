@@ -3764,6 +3764,28 @@ fn live_filter_rejects_crash_condition() {
 }
 
 #[test]
+fn time_range_filter_live_query_rejected() {
+    let dir = temp_dir("live-time-range");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("t", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"timeRange":{"from":"10-12 15:00:00"}}"#)
+        .err()
+        .expect("采集查询携带时间区间应被拒");
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|value| value.as_str()),
+        Some("timeRange")
+    );
+    let ok = crate::query::open(&h, "{}").expect("拒绝不占用登记位");
+    drop(ok);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_filter_empty_crash_absent() {
     let dir = temp_dir("live-crash-kind-empty");
     let h = device_plan(&dir);
