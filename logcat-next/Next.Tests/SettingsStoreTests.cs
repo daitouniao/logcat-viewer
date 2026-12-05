@@ -210,17 +210,23 @@ public class SettingsStoreTests
 
     // ── 列宽键（spec next/app-storage 列宽设置的容错读取）──
 
+    /// <summary>旧版全局列宽键是只读迁移源：Load 可读，Save 后旧键不再出现在文件中。</summary>
     [Fact]
-    public void RoundTripsColumnWidths()
+    public void LoadReadsLegacyColumnWidthsButSaveDropsKey()
     {
         var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path,
+            """{ "SchemaVersion": 1, "Lang": "en", "ColumnWidths": [70, 130, 70, 70, 30, 200] }""");
         var store = new JsonNextSettingsStore(path);
-        double[] widths = [70, 130, 70, 70, 30, 200];
 
-        store.Save(new NextSettings { Lang = "en", ColumnWidths = widths });
-        var loaded = store.Load();
+        var loaded = store.Load()!;
+        Assert.Equal(new double[] { 70, 130, 70, 70, 30, 200 }, loaded.ColumnWidths!);
 
-        Assert.Equal(widths, loaded!.ColumnWidths!);
+        store.Save(loaded);
+
+        var text = File.ReadAllText(path);
+        Assert.DoesNotContain("\"ColumnWidths\":", text);
+        Assert.Contains("\"Lang\"", text);
     }
 
     [Fact]
@@ -234,14 +240,17 @@ public class SettingsStoreTests
             Lang = "zh-CN",
             Theme = "dark",
             RecentFiles = [@"C:\logs\a.log"],
-            ColumnWidths = [62, 128, 68, 68, 30, 200],
+            ColumnWidthsByFormat = new Dictionary<string, double[]>(StringComparer.Ordinal)
+            {
+                ["Logcat"] = [62, 128, 68, 68, 30, 200],
+            },
         });
         var loaded = store.Load();
 
         Assert.Equal("zh-CN", loaded!.Lang);
         Assert.Equal("dark", loaded.Theme);
         Assert.Equal<IEnumerable<string>>([@"C:\logs\a.log"], loaded.RecentFiles!);
-        Assert.Equal(new double[] { 62, 128, 68, 68, 30, 200 }, loaded.ColumnWidths!);
+        Assert.Equal(new double[] { 62, 128, 68, 68, 30, 200 }, loaded.ColumnWidthsByFormat!["Logcat"]);
     }
 
     [Fact]
@@ -252,7 +261,8 @@ public class SettingsStoreTests
 
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal(ColumnLayout.LogcatDefault().Widths,
+            service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
         Assert.Equal("en", service.Lang);
         Assert.Null(service.Value.ColumnWidths);
     }
@@ -265,7 +275,8 @@ public class SettingsStoreTests
 
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal(ColumnLayout.LogcatDefault().Widths,
+            service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
         Assert.Equal("en", service.Lang);
     }
 
@@ -278,7 +289,8 @@ public class SettingsStoreTests
 
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal(ColumnLayout.LogcatDefault().Widths,
+            service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
         Assert.Equal("en", service.Lang);
     }
 
@@ -291,11 +303,13 @@ public class SettingsStoreTests
 
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        Assert.Equal(ColumnLayout.DefaultWidths, service.Layout.Widths);
+        Assert.Equal(ColumnLayout.LogcatDefault().Widths,
+            service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
         Assert.Equal("en", service.Lang);
         Assert.Equal("dark", service.Theme);
     }
 
+    /// <summary>低于最小值但为正值的旧版记录迁移后截到该列最小值（spec app-storage 容错读取）。</summary>
     [Fact]
     public void SettingsClampsBelowMinWidths()
     {
@@ -304,8 +318,11 @@ public class SettingsStoreTests
             """{ "SchemaVersion": 1, "ColumnWidths": [1, 1, 1, 1, 1, 1] }""");
 
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
+        var layout = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
 
-        Assert.Equal(ColumnLayout.MinWidths, service.Layout.Widths);
+        Assert.Equal(53, layout.Widths[0]);
+        Assert.Equal(80, layout.Widths[1]);
+        Assert.Equal(60, layout.Widths[5]);
     }
 
     [Fact]
@@ -314,14 +331,15 @@ public class SettingsStoreTests
         var path = Path.Combine(TempDirectory(), "next-settings.json");
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        service.SetColumnWidths([80, 140, 70, 70, 30, 220]);
+        service.SetColumnWidths("Logcat", [80, 140, 70, 70, 30, 220]);
 
         var reloaded = new NextSettingsService(new JsonNextSettingsStore(path));
-        Assert.Equal(new double[] { 80, 140, 70, 70, 30, 220 }, reloaded.Layout.Widths);
+        Assert.Equal(new double[] { 80, 140, 70, 70, 30, 220 },
+            reloaded.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
     }
 
     [Fact]
-    public void FirstAdjustmentWritesColumnWidths()
+    public void FirstAdjustmentWritesByFormatRecord()
     {
         var path = Path.Combine(TempDirectory(), "next-settings.json");
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
@@ -329,7 +347,9 @@ public class SettingsStoreTests
         service.SetTheme("dark");
         Assert.DoesNotContain("ColumnWidths", File.ReadAllText(path));
 
-        service.SetColumnWidths([70, 130, 70, 70, 30, 200]);
-        Assert.Contains("ColumnWidths", File.ReadAllText(path));
+        service.SetColumnWidths("Logcat", [70, 130, 70, 70, 30, 200]);
+        Assert.Contains("ColumnWidthsByFormat", File.ReadAllText(path));
+        // 旧版全局列宽键不再回写（只读迁移源，本 change D2）
+        Assert.DoesNotContain("\"ColumnWidths\":", File.ReadAllText(path));
     }
 }

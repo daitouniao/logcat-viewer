@@ -5,8 +5,8 @@ using Next.Interop;
 
 namespace Next.App.Services;
 
-/// <summary>装载结果：完成后的句柄与行数；失败 / 取消时由装载流程自行释放句柄。</summary>
-public sealed record LogLoadOutcome(LogcoreSource Source, ulong Rows);
+/// <summary>装载结果：完成后的句柄、行数与描述（列集、警告、格式轴）；失败 / 取消时由装载流程自行释放句柄。</summary>
+public sealed record LogLoadOutcome(LogcoreSource Source, ulong Rows, LogcoreDescriptor Descriptor);
 
 /// <summary>
 /// 文件装载流程（design D4）：plan → commit → 轮询事件至 done。
@@ -43,7 +43,10 @@ public static class LogFileLoader
                     {
                         var rows = source.RowCount();
                         onLoaded?.Invoke(path);
-                        return new LogLoadOutcome(source, rows);
+                        // 描述符在 done 后即含终值（列集恒定、警告随解码累加），读一次带出；
+                        // 读取失败按空描述降级（缺省列集走 logcat），不拖垮装载结果
+                        var descriptor = TryReadDescriptor(source);
+                        return new LogLoadOutcome(source, rows, descriptor);
                     }
                 }
                 ReportProgress(source, progress, throttle);   // 每轮轮询后再读一次快照
@@ -81,6 +84,18 @@ public static class LogFileLoader
         if (throttle.TryNext(snapshot, out _))
         {
             progress.Report(snapshot);
+        }
+    }
+
+    static LogcoreDescriptor TryReadDescriptor(LogcoreSource source)
+    {
+        try
+        {
+            return source.GetDescriptor();
+        }
+        catch (LogcoreException)
+        {
+            return new LogcoreDescriptor();
         }
     }
 

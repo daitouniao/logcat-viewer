@@ -117,5 +117,11 @@
   "Status.SaveAsFailed": "Save failed: {0}",
   "Status.SaveAsDisabledWhileCapturing": "Save as is unavailable while capturing",
   "Status.MarkDisabledWhileCapturing": "Marking is unavailable while capturing",
-  "Status.OpenDisabledWhileCapturing": "Open is unavailable while capturing; stop capture first"
+  "Status.OpenDisabledWhileCapturing": "Open is unavailable while capturing; stop capture first",
+  "Stage.Decoding": "Decoding",
+  "Warn.DltRecordSkipped": "Skipped {0:N0} undecodable damaged record(s)",
+  "Warn.DltTruncated": "{0:N0} record(s) truncated",
+  "Error.Load.DltDecodeFailed": "DLT decode failed: damaged or unsupported record (offset {0})",
+  "Open.FileTypeLog": "Log files (*.log *.txt *.dlt)",
+  "Open.FileTypeAll": "All files (*.*)"
 }

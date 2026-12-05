@@ -11,6 +11,7 @@ internal sealed record LoadProgressView(string StageKey, int? Percent)
     public const string StageOpening = "Stage.Opening";
     public const string StageSpooling = "Stage.Spooling";
     public const string StageIndexing = "Stage.Indexing";
+    public const string StageDecoding = "Stage.Decoding";
     public const string StageCapturing = "Stage.Capturing";
     public const string StageDraining = "Stage.Draining";
     public const string StageUnknown = "Stage.Unknown";
@@ -22,6 +23,7 @@ internal sealed record LoadProgressView(string StageKey, int? Percent)
             "Opening" => StageOpening,
             "Spooling" => StageSpooling,
             "Indexing" => StageIndexing,
+            "Decoding" => StageDecoding,
             "Capturing" => StageCapturing,
             "Draining" => StageDraining,
             _ => StageUnknown,

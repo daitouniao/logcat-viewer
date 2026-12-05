@@ -33,8 +33,8 @@ public class LogCanvas : Control
     /// <summary>行号数字与 # 列表头的文本起点：常规内边距 + 角标槽位。</summary>
     public const double NumberTextInset = TextPadding + BadgeSlotWidth;
 
-    /// <summary>未注入布局时的兜底：全部默认列宽（起点仍是同一份布局）。</summary>
-    static readonly ColumnLayout DefaultLayout = new();
+    /// <summary>未注入布局时的兜底：logcat 默认列集（起点仍是同一份布局）。</summary>
+    static readonly ColumnLayout DefaultLayout = ColumnLayout.LogcatDefault();
 
     public static readonly StyledProperty<IViewRowSource?> ProviderProperty =
         AvaloniaProperty.Register<LogCanvas, IViewRowSource?>(nameof(Provider));
@@ -212,6 +212,13 @@ public class LogCanvas : Control
         var selection = Selection;
         var markView = MarkView;
         var layout = Layout ?? DefaultLayout;
+        // 列集驱动绘制（本 change D1）：按列 id 映射行字段，未声明的维度不画
+        var timeIndex = layout.IndexOf(ColumnLayout.RowColumnId) == 0 ? layout.IndexOf("time") : -1;
+        var pidIndex = layout.IndexOf("pid");
+        var tidIndex = layout.IndexOf("tid");
+        var levelIndex = layout.IndexOf("level");
+        var tagIndex = layout.IndexOf("tag");
+        var messageIndex = layout.ColumnCount - 1;
         var firstRow = Math.Max(0, (long)(OffsetY / RowHeight));
         var visible = (int)(ViewportHeight / RowHeight) + 2;
         var total = (long)provider.TotalRows;
@@ -260,13 +267,28 @@ public class LogCanvas : Control
             }
             var ordText = CrashPaint.NumberLabel(marked, row.Ord);
             DrawCell(context, layout, 0, y, ordText, marked ? markTextBrush : muted, NumberTextInset);
-            DrawCell(context, layout, 1, y, row.Time, primary);
-            DrawCell(context, layout, 2, y, row.Pid.ToString(), muted);
-            DrawCell(context, layout, 3, y, row.Tid.ToString(), muted);
-            var levelBrush = TryBrush("Level." + LevelName(row.Level)) ?? muted;
-            DrawCell(context, layout, 4, y, LevelLetter(row.Level), levelBrush);
-            DrawCell(context, layout, 5, y, row.Tag ?? "", primary);
-            DrawCell(context, layout, 6, y, row.Message, primary);
+            if (timeIndex >= 0)
+            {
+                DrawCell(context, layout, timeIndex, y, row.Time, primary);
+            }
+            if (pidIndex >= 0)
+            {
+                DrawCell(context, layout, pidIndex, y, row.Pid.ToString(), muted);
+            }
+            if (tidIndex >= 0)
+            {
+                DrawCell(context, layout, tidIndex, y, row.Tid.ToString(), muted);
+            }
+            if (levelIndex >= 0)
+            {
+                var levelBrush = TryBrush("Level." + LevelName(row.Level)) ?? muted;
+                DrawCell(context, layout, levelIndex, y, LevelLetter(row.Level), levelBrush);
+            }
+            if (tagIndex >= 0)
+            {
+                DrawCell(context, layout, tagIndex, y, row.Tag ?? "", primary);
+            }
+            DrawCell(context, layout, messageIndex, y, row.Message, primary);
         }
     }
 
@@ -294,7 +316,7 @@ public class LogCanvas : Control
     Rect CellRect(ColumnLayout layout, int column, double y)
     {
         var start = layout.Start(column);
-        var end = column + 1 < ColumnLayout.ColumnCount
+        var end = column + 1 < layout.ColumnCount
             ? layout.Start(column + 1)
             : Math.Max(Bounds.Width, start);
         return new Rect(start, y, Math.Max(0, end - start), RowHeight);
