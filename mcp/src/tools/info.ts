@@ -37,7 +37,7 @@ export const infoToolDescription =
   'to. It reads no log data.';
 
 /** 自述工具的输入模式：无需入参。 */
-export const infoInputSchema = z.object({});
+export const infoInputSchema = z.object({}).strict();
 
 /** 构造自述工具的产出对象。 */
 export function buildInfoOutput(input: {

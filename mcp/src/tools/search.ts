@@ -21,27 +21,34 @@ export type SearchOutput = z.infer<typeof searchOutputSchema>;
  */
 export const logFilterSchema = z.record(z.string(), z.unknown());
 
-export const searchInputSchema = z.object({
-  /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
-  doc: z.string().optional(),
-  /**
-   * 结果形态：count 返回命中总数，resolve 返回定位行号；缺省 count
-   * （与工具描述一致，handler 的默认逻辑承接省略场景）。
-   */
-  mode: z.union([z.literal('count'), z.literal('resolve')]).optional(),
-  /**
-   * 匹配条件：完整镜像引擎过滤 JSON（按列分键，如
-   * `{"msg":{"values":["ANR"],"mode":"substring","case":false}}`），
-   * 本服务端原样透传，不做形状改写。空条件会被拒绝。
-   */
-  query: logFilterSchema,
-  /**
-   * 定位锚点行号（1 基整数，仅 resolve 模式使用）：返回结果集中距该行最近的
-   * 结果行（距离平局取行号较小者；锚点小于首结果或缺省时取首个，大于末结果
-   * 时取末个）。整数锚点不因取值（含负数与越界）被拒绝；非整数拒绝。
-   */
-  anchor: z.number().int().optional(),
-});
+export const searchInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /**
+     * 结果形态：count 返回命中总数，resolve 返回定位行号；缺省 count
+     * （与工具描述一致，handler 的默认逻辑承接省略场景）。
+     */
+    mode: z
+      .union([z.literal('count'), z.literal('resolve')])
+      .optional()
+      .describe('结果形态：count 返回命中总数，resolve 返回定位行号；缺省 count'),
+    /**
+     * 匹配条件：完整镜像引擎过滤 JSON（按列分键，如
+     * `{"msg":{"values":["ANR"],"mode":"substring","case":false}}`），
+     * 本服务端原样透传，不做形状改写。空条件会被拒绝。
+     */
+    query: logFilterSchema.describe(
+      '匹配条件：按列分键的对象，形状与引擎过滤 JSON 一致（如 {"msg":{"values":["ANR"],"mode":"substring"}}），原样透传引擎；至少需含一个有效条件，空条件被拒绝',
+    ),
+    /**
+     * 定位锚点行号（1 基整数，仅 resolve 模式使用）：返回结果集中距该行最近的
+     * 结果行（距离平局取行号较小者；锚点小于首结果或缺省时取首个，大于末结果
+     * 时取末个）。整数锚点不因取值（含负数与越界）被拒绝；非整数拒绝。
+     */
+    anchor: z.number().int().optional().describe('定位锚点行号（1 基整数，仅 resolve 模式使用）'),
+  })
+  .strict();
 
 export const searchToolTitle = 'Query and locate matching log rows';
 

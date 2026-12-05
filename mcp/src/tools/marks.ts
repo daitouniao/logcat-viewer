@@ -20,16 +20,24 @@ export const marksOutputSchema = z.object({
 
 export type MarksOutput = z.infer<typeof marksOutputSchema>;
 
-export const marksInputSchema = z.object({
-  /** 文档标识；缺省作用于当前驻留文档。 */
-  doc: z.string().optional(),
-  /** 动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor。 */
-  action: z.enum(['mark', 'unmark', 'clear', 'next', 'prev']),
-  /** 目标行号（1 基，与文档总行数口径一致）；mark / unmark 必填。 */
-  row: z.number().int().optional(),
-  /** 导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 可选。 */
-  anchor: z.number().int().optional(),
-});
+export const marksInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor。 */
+    action: z
+      .enum(['mark', 'unmark', 'clear', 'next', 'prev'])
+      .describe('动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor'),
+    /** 目标行号（1 基，与文档总行数口径一致）；mark / unmark 必填。 */
+    row: z.number().int().optional().describe('目标行号（1 基整数，与文档总行数口径一致）；mark / unmark 动作必填'),
+    /** 导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 可选。 */
+    anchor: z
+      .number()
+      .int()
+      .optional()
+      .describe('导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 动作可选'),
+  })
+  .strict();
 
 export const marksToolTitle = 'Mark log rows and navigate marks';
 
