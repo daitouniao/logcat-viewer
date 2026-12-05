@@ -1799,11 +1799,11 @@ fn crash_sample_rows_and_dictionaries() {
     let payload = crate::sidecar::decode(&fs::read(&entry).unwrap(), None).unwrap();
     assert_eq!(payload.row_count(), 9);
 
-    // 崩溃事件按行序：Java / Native / ANR / Tombstone / 独立 signal 行
+    // 崩溃事件按行序：Java / Native / ANR / Tombstone（块内 signal 行不再单独成条）
     let rows: Vec<i32> = payload.crashes.iter().map(|c| c.row).collect();
-    assert_eq!(rows, vec![1, 4, 5, 6, 8]);
+    assert_eq!(rows, vec![1, 4, 5, 6]);
     let kinds: Vec<u8> = payload.crashes.iter().map(|c| c.kind).collect();
-    assert_eq!(kinds, vec![0, 1, 2, 3, 1]);
+    assert_eq!(kinds, vec![0, 1, 2, 3]);
     let meta: Vec<(i32, i32, i32, i32)> = payload
         .crashes
         .iter()
@@ -1815,7 +1815,6 @@ fn crash_sample_rows_and_dictionaries() {
             (0, 0, 100, 200),
             (1, -1, 300, 400),
             (-1, 1, 500, 600),
-            (2, -1, -1, -1),
             (2, -1, -1, -1),
         ]
     );
@@ -3446,6 +3445,31 @@ fn capture_crash_summary_finalized_on_stop() {
     let kinds = page_crash_kinds(&h.page(0, 3).unwrap());
     assert!(kinds[0].is_some(), "排空结束定稿末尾崩溃摘要");
     assert!(kinds[1..].iter().all(Option::is_none));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_tombstone_block_single_summary() {
+    let dir = temp_dir("capture-tombstone");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        b"11-14 12:00:01.000  100  200 F DEBUG: *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***".to_vec(),
+        b"11-14 12:00:01.001  100  200 F DEBUG: Build fingerprint: 'x'".to_vec(),
+        b"11-14 12:00:01.002  100  200 F DEBUG: signal 6 (SIGABRT), code -6".to_vec(),
+        b"11-14 12:00:01.003  100  200 F DEBUG: tail".to_vec(),
+    ])
+    .unwrap();
+    wait_rows(&h, 4);
+    h.stop().unwrap();
+    let kinds = page_crash_kinds(&h.page(0, 4).unwrap());
+    assert_eq!(kinds[0], Some(crate::crash::KIND_TOMBSTONE));
+    assert!(
+        kinds[1..].iter().all(Option::is_none),
+        "块内 signal 行不得携带摘要"
+    );
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);

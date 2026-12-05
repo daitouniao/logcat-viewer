@@ -1,11 +1,14 @@
-//! 崩溃打标：字节快筛 + 崩溃头前瞻提取（判据与 C# `CrashExtractor` 对齐）。
+//! 崩溃打标：字节快筛 + 崩溃头前瞻提取（core 侧独立判据；旧 WinForms 壳的
+//! `CrashExtractor` 另立修复，不再与本模块对齐）。
 //!
 //! 判据（重误报防护）：
-//! - Java：含 `FATAL EXCEPTION:`，且其后 3 行内存在 `Process: <pkg>, PID:` 行；
+//! - Java：头行含 `FATAL EXCEPTION:`，且其后 3 行内存在 `Process: <pkg>, PID:` 行；
 //!   异常类型取 Process 行之后第一个非空行的首 token，须以已知命名空间开头。
-//! - Native / Tombstone：`signal N (SIGXXX)`，SIG 名须在白名单内；窗口内先见
-//!   `*** *** ***` 头则归 Tombstone。
-//! - ANR：行首 `ANR in ` 且其后首 token 是包名形态。
+//! - Native：头行含 `signal N (SIGXXX)`，SIG 名须在白名单内且按 ASCII 大小写不敏感匹配。
+//! - Tombstone：头行以 `*** *** ***` 开头，且头行或其后的 3 行内存在 signal 行；
+//!   该 signal 行不单独产生 Native 摘要。
+//! - ANR：头行以 `ANR in ` 开头且其后首 token 是包名形态。
+//! - 类别只由头行自身标记决定；前瞻窗口只用于补全字段，不改变类别或归属行。
 
 pub const KIND_JAVA: u8 = 0;
 pub const KIND_NATIVE: u8 = 1;
@@ -32,6 +35,21 @@ pub fn contains_keyword(line: &[u8]) -> bool {
     FAST_KEYWORDS
         .iter()
         .any(|kw| line.windows(kw.len()).any(|w| w == *kw))
+        || find_signal_keyword(line).is_some()
+}
+
+/// 在字节串中按 ASCII 大小写不敏感查找 `signal`，返回起始字节偏移。
+fn find_signal_keyword(hay: &[u8]) -> Option<usize> {
+    if hay.len() < 6 {
+        return None;
+    }
+    for i in 0..=hay.len() - 6 {
+        let b = hay[i];
+        if (b == b's' || b == b'S') && hay[i..i + 6].eq_ignore_ascii_case(b"signal") {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// 对「崩溃头 msg + 后续若干行 msg」逐行判定；不是崩溃返回 None。
@@ -53,8 +71,11 @@ fn first_token(s: &str) -> &str {
 }
 
 fn try_java(lines: &[&str]) -> Option<CrashMatch> {
-    let head = lines.iter().position(|l| l.contains("FATAL EXCEPTION:"))?;
-    for j in head + 1..=head + 3 {
+    let head = *lines.first()?;
+    if !head.contains("FATAL EXCEPTION:") {
+        return None;
+    }
+    for j in 1..=3 {
         let Some(raw) = lines.get(j) else { break };
         let t = trim_ws(raw);
         if !t.starts_with("Process: ") || !t.contains(", PID") {
@@ -104,33 +125,37 @@ fn find_exc(lines: &[&str], from: usize) -> Option<String> {
     None
 }
 
-fn try_native(lines: &[&str]) -> Option<CrashMatch> {
-    let mut tombstone = false;
-    for raw in lines {
-        let t = trim_ws(raw);
-        if !tombstone && t.starts_with("*** *** ***") {
-            tombstone = true;
-        }
-        if let Some(sig) = find_signal(t) {
-            return Some(CrashMatch {
-                kind: if tombstone {
-                    KIND_TOMBSTONE
-                } else {
-                    KIND_NATIVE
-                },
-                exc: Some(sig),
-                pkg: None,
-            });
-        }
-    }
-    None
+pub(crate) fn is_tombstone_head(line: &str) -> bool {
+    trim_ws(line).starts_with("*** *** ***")
 }
 
-/// 单行内找 `signal N (SIGXXX)`，SIG 名须在白名单内。
-fn find_signal(line: &str) -> Option<String> {
+fn try_native(lines: &[&str]) -> Option<CrashMatch> {
+    let head = trim_ws(*lines.first()?);
+    if is_tombstone_head(head) {
+        for raw in lines.iter().take(4) {
+            if let Some(sig) = find_signal(trim_ws(raw)) {
+                return Some(CrashMatch {
+                    kind: KIND_TOMBSTONE,
+                    exc: Some(sig),
+                    pkg: None,
+                });
+            }
+        }
+        return None;
+    }
+    find_signal(head).map(|sig| CrashMatch {
+        kind: KIND_NATIVE,
+        exc: Some(sig),
+        pkg: None,
+    })
+}
+
+/// 单行内找 `signal N (SIGXXX)`，关键字与 SIG 名按 ASCII 大小写不敏感；
+/// 命中后返回白名单中的规范大写名。
+pub(crate) fn find_signal(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
     let mut pos = 0;
-    while let Some(found) = line[pos..].find("signal") {
+    while let Some(found) = find_signal_keyword(&bytes[pos..]) {
         let at = pos + found;
         let mut p = at + 6;
         while p < bytes.len() && (bytes[p] == b' ' || bytes[p] == b'\t') {
@@ -157,8 +182,8 @@ fn find_signal(line: &str) -> Option<String> {
             continue;
         };
         let name = &line[p..p + close];
-        if SIGNALS.contains(&name) {
-            return Some(name.to_string());
+        if let Some(sig) = SIGNALS.iter().find(|s| s.eq_ignore_ascii_case(name)) {
+            return Some((*sig).to_string());
         }
         pos = at + 6;
     }
@@ -166,21 +191,17 @@ fn find_signal(line: &str) -> Option<String> {
 }
 
 fn try_anr(lines: &[&str]) -> Option<CrashMatch> {
-    for raw in lines {
-        let t = trim_ws(raw);
-        let Some(rest) = t.strip_prefix("ANR in ") else {
-            continue;
-        };
-        let token = first_token(rest).trim();
-        if is_package_name(token) {
-            return Some(CrashMatch {
-                kind: KIND_ANR,
-                exc: None,
-                pkg: Some(token.to_string()),
-            });
-        }
+    let head = trim_ws(*lines.first()?);
+    let rest = head.strip_prefix("ANR in ")?;
+    let token = first_token(rest).trim();
+    if !is_package_name(token) {
+        return None;
     }
-    None
+    Some(CrashMatch {
+        kind: KIND_ANR,
+        exc: None,
+        pkg: Some(token.to_string()),
+    })
 }
 
 /// 包名形态：字母开头、点分多段、每段字母数字下划线。
@@ -241,16 +262,74 @@ mod tests {
     }
 
     #[test]
+    fn crash_screen_case_insensitive_signal() {
+        for line in [
+            "signal 11 (SIGSEGV)",
+            "Signal 11 (SIGSEGV)",
+            "SIGNAL 11 (SIGSEGV)",
+            "sIgNaL 11 (SIGSEGV)",
+        ] {
+            assert!(contains_keyword(line.as_bytes()), "快筛应命中：{line}");
+        }
+        assert!(!contains_keyword(b"ordinary business text"));
+    }
+
+    #[test]
     fn crash_extractor_native() {
-        let m = try_extract(&["signal 11 (SIGSEGV), code 1"]).expect("native");
+        for (line, want) in [
+            ("signal 11 (SIGSEGV), code 1", "SIGSEGV"),
+            ("SIGNAL 11 (SIGSEGV), code 1", "SIGSEGV"),
+            ("Signal 6 (SIGABRT), code -6", "SIGABRT"),
+            ("signal 4 (sigill), code 2", "SIGILL"),
+            ("sIgNaL 11 (sIgSeGv), code 1", "SIGSEGV"),
+        ] {
+            let m = try_extract(&[line]).unwrap_or_else(|| panic!("native: {line}"));
+            assert_eq!(m.kind, KIND_NATIVE, "line: {line}");
+            assert_eq!(m.exc.as_deref(), Some(want), "line: {line}");
+            assert_eq!(m.pkg, None);
+        }
+
+        // 反例：白名单外信号名
+        assert_eq!(try_extract(&["SIGNAL 11 (SIGFOO)"]), None);
+        // 反例：普通文本里的 signal 无信号形态
+        assert_eq!(try_extract(&["please signal me later"]), None);
+    }
+
+    #[test]
+    fn crash_extractor_head_only_trigger() {
+        // 头行没有 FATAL 标记，即使窗口内出现 FATAL + Process 也不得判 Java
+        let lines = [
+            "idle line",
+            "FATAL EXCEPTION: main",
+            "Process: com.example.app, PID: 1",
+        ];
+        assert_eq!(try_extract(&lines), None);
+
+        // 头行没有 ANR 标记，即使窗口内出现 ANR 也不得判 ANR
+        assert_eq!(
+            try_extract(&["SIGSEGV happened", "ANR in com.example.app"]),
+            None
+        );
+    }
+
+    #[test]
+    fn crash_extractor_window_marker_does_not_reclassify() {
+        // 大写 SIGNAL 头行 + 窗口内 ANR：类别必须由头行决定，保持 Native
+        let lines = [
+            "SIGNAL 11 (SIGSEGV), code 1",
+            "ANR in com.example.app (com.example.app/.Main)",
+        ];
+        let m = try_extract(&lines).expect("native");
         assert_eq!(m.kind, KIND_NATIVE);
         assert_eq!(m.exc.as_deref(), Some("SIGSEGV"));
         assert_eq!(m.pkg, None);
+    }
 
-        // 反例：白名单外信号名
-        assert_eq!(try_extract(&["signal 11 (SIGFOO)"]), None);
-        // 反例：普通文本里的 signal 无信号形态
-        assert_eq!(try_extract(&["please signal me later"]), None);
+    #[test]
+    fn crash_extractor_tombstone_requires_head() {
+        // signal 行在窗口内但头行不是 Tombstone 头：不得由信号行反推 Tombstone
+        let lines = ["Build fingerprint: 'x'", "signal 6 (SIGABRT)"];
+        assert_eq!(try_extract(&lines), None);
     }
 
     #[test]

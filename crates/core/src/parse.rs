@@ -975,6 +975,20 @@ mod tests {
     }
 
     #[test]
+    fn crash_attribution_tombstone_single_entry() {
+        let data = b"11-14 12:00:01.000  1  2 F DEBUG: *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\n\
+11-14 12:00:01.001  1  2 F DEBUG: Build fingerprint: 'x'\n\
+11-14 12:00:01.002  1  2 F DEBUG: signal 6 (SIGABRT), code -6\n\
+11-14 12:00:01.003  1  2 F DEBUG: tail\n";
+        let payload = parse_bytes(data);
+        assert_eq!(payload.row_count(), 4);
+        assert_eq!(payload.crashes.len(), 1, "Tombstone 块只产生一条崩溃事件");
+        assert_eq!(payload.crashes[0].row, 0);
+        assert_eq!(payload.crashes[0].kind, crate::crash::KIND_TOMBSTONE);
+        assert_eq!(payload.exc_types, vec!["SIGABRT".to_string()]);
+    }
+
+    #[test]
     fn crash_extract_independent_of_timestamp() {
         // 崩溃头行时间戳月越界 → 整行元数据未知，但崩溃打标仍成立（绑定该行、pid/tid 记 -1）
         let data = b"13-14 12:00:02.000  100  200 E AndroidRuntime: FATAL EXCEPTION: main\n\

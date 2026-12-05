@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use crate::encoding::Encoding;
 use crate::identity::{fnv1a, Identity};
 
-pub const FORMAT_VERSION: i32 = 1;
+pub const FORMAT_VERSION: i32 = 2;
 pub const SEGMENT_COUNT: usize = 8;
 pub const WIDTHS: [u8; 8] = [8, 4, 4, 1, 4, 4, 1, 4];
 pub const MAGIC: [u8; 4] = *b"LCSC";
@@ -820,8 +820,11 @@ pub mod tests {
     fn sidecar_bytes_match_golden_dump() {
         let golden = fs::read(golden_path("sidecar_sample.bin")).unwrap();
         let bytes = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION);
-        assert_eq!(bytes, golden, "sidecar 字节与 C# 实现不一致");
-        let decoded = decode(&golden, Some(&sample_identity())).unwrap();
+        // 版本字段是唯一有意差异：崩溃归属语义变更后 core 递增到 2，旧缓存按未命中重建。
+        assert_eq!(&golden[4..8], &1i32.to_le_bytes(), "golden 为 C# 版本 1 布局");
+        assert_eq!(&bytes[0..4], &golden[0..4], "magic 一致");
+        assert_eq!(&bytes[8..], &golden[8..], "除版本字段外与 C# 实现逐字节一致");
+        let decoded = decode(&bytes, Some(&sample_identity())).unwrap();
         assert_eq!(decoded, sample_payload());
     }
 
@@ -983,6 +986,20 @@ pub mod tests {
         assert!(decode(&bytes, Some(&sample_identity())).is_err());
         let bytes = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION - 1);
         assert!(decode(&bytes, Some(&sample_identity())).is_err());
+    }
+
+    #[test]
+    fn old_format_version_entry_rejected() {
+        assert_eq!(FORMAT_VERSION, 2, "崩溃归属语义变更后版本应为 2");
+        let bytes = encode(&sample_identity(), &sample_payload(), 1);
+        assert!(
+            decode(&bytes, Some(&sample_identity())).is_err(),
+            "版本 1 条目必须按未命中处理"
+        );
+        assert!(
+            probe_header(&bytes, bytes.len() as u64, &sample_identity()).is_none(),
+            "版本 1 头部探测必须不识别"
+        );
     }
 
     #[test]

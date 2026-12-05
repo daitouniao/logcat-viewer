@@ -2,7 +2,8 @@
 //!
 //! 运行时把样本写到调用方给定目录（测试用临时目录），仓库不入库大文件。
 //! 大样本每 1000 行插入一个 4 行崩溃块，四种轮换：
-//! Java / Native / ANR / Tombstone（Tombstone 块产出 2 个事件：头行 + 独立 signal 行）。
+//! Java / Native / ANR / Tombstone（每个块各产出 1 个事件；Tombstone 块内的
+//! signal 行只作为块头证据，不再单独成条）。
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -16,7 +17,7 @@ pub struct Generated {
     pub threadtime: PathBuf,
     pub long: PathBuf,
     pub brief: PathBuf,
-    /// 大样本按规则产出的崩溃事件数（每块 Java/Native/ANR 各 1、Tombstone 2）。
+    /// 大样本按规则产出的崩溃事件数（每块各类均 1 个）。
     pub big_expected_crashes: usize,
 }
 
@@ -153,7 +154,7 @@ fn crash_block(kind: usize, rng: &mut Lcg, n: u64) -> ([String; 4], usize) {
                 "signal 6 (SIGABRT), code -6".to_string(),
                 pad1,
             ],
-            2,
+            1,
         ),
     }
 }

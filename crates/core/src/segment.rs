@@ -109,11 +109,23 @@ impl Store {
         let raw_len = raw.len();
         let text = self.encoding.normalize(raw);
         let line: &[u8] = &text;
-        self.feed_pending(line);
         if line.is_empty() || is_banner(line) {
+            self.feed_pending(line);
             return false;
         }
         let meta = parse_line(line);
+        // Tombstone 块内 signal 行不单独登记为崩溃头。判定必须在 feed_pending 之前：
+        // 第 3 行前瞻会在喂入时触发定稿并从待定集合移除。
+        let consumed_by_tombstone = self.pending.iter().any(|p| {
+            p.lines.len() < LOOKAHEAD + 1
+                && p.lines
+                    .first()
+                    .is_some_and(|l| crash::is_tombstone_head(l))
+        }) && {
+            let msg = msg_text(line, meta.msg_offset);
+            crash::find_signal(&msg).is_some() && !crash::is_tombstone_head(&msg)
+        };
+        self.feed_pending(line);
         let moff = meta.msg_offset.min(line.len()) as i32;
         self.current.offs.push(offset as i64);
         self.current.lens.push(raw_len as i32);
@@ -137,7 +149,7 @@ impl Store {
         };
         self.current.tag_ids.push(tag_id);
         self.rows += 1;
-        if crash::contains_keyword(line) {
+        if crash::contains_keyword(line) && !consumed_by_tombstone {
             self.pending.push(PendingCrash {
                 row: (self.rows - 1) as i32,
                 pid: meta.pid,
@@ -742,5 +754,65 @@ mod tests {
         assert_eq!(payload.crashes[0].kind, crash::KIND_JAVA);
         assert_eq!(payload.exc_types[0], "java.lang.RuntimeException");
         assert_eq!(payload.pkgs[0], "com.example.app");
+    }
+
+    fn push_all(lines: &[&[u8]]) -> Payload {
+        let mut store = Store::new();
+        let mut off = 0u64;
+        for line in lines {
+            assert!(store.push_line(line, off));
+            off += line.len() as u64 + 1;
+        }
+        store.into_payload()
+    }
+
+    #[test]
+    fn tombstone_block_yields_single_crash() {
+        let payload = push_all(&[
+            b"11-14 12:00:01.100  1  2 F DEBUG: *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***",
+            b"11-14 12:00:01.101  1  2 F DEBUG: Build fingerprint: 'x'",
+            b"11-14 12:00:01.102  1  2 F DEBUG: signal 6 (SIGABRT), code -6",
+            b"11-14 12:00:01.103  1  2 F DEBUG: tail",
+        ]);
+        assert_eq!(payload.crashes.len(), 1, "Tombstone 块只产出一条摘要");
+        assert_eq!(payload.crashes[0].row, 0);
+        assert_eq!(payload.crashes[0].kind, crash::KIND_TOMBSTONE);
+        assert_eq!(
+            payload.exc_types[payload.crashes[0].exc_id as usize],
+            "SIGABRT"
+        );
+    }
+
+    #[test]
+    fn tombstone_signal_at_last_lookahead_suppressed() {
+        let payload = push_all(&[
+            b"11-14 12:00:01.100  1  2 F DEBUG: *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***",
+            b"11-14 12:00:01.101  1  2 F DEBUG: Build fingerprint: 'x'",
+            b"11-14 12:00:01.102  1  2 F DEBUG: Revision: '0'",
+            b"11-14 12:00:01.103  1  2 F DEBUG: SIGNAL 6 (SIGABRT), code -6",
+            b"11-14 12:00:01.104  1  2 F DEBUG: tail",
+        ]);
+        assert_eq!(payload.crashes.len(), 1, "第 3 行前瞻的 signal 也不得单独成条");
+        assert_eq!(payload.crashes[0].row, 0);
+        assert_eq!(payload.crashes[0].kind, crash::KIND_TOMBSTONE);
+    }
+
+    #[test]
+    fn signal_beyond_tombstone_window_stays_native() {
+        let payload = push_all(&[
+            b"11-14 12:00:01.100  1  2 F DEBUG: *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***",
+            b"11-14 12:00:01.101  1  2 F DEBUG: a",
+            b"11-14 12:00:01.102  1  2 F DEBUG: b",
+            b"11-14 12:00:01.103  1  2 F DEBUG: c",
+            b"11-14 12:00:01.104  1  2 F DEBUG: signal 11 (SIGSEGV), code 1",
+            b"11-14 12:00:01.105  1  2 F DEBUG: tail",
+        ]);
+        assert_eq!(payload.crashes.len(), 1, "窗口外 signal 按独立 Native 处理");
+        assert_eq!(payload.crashes[0].row, 4);
+        assert_eq!(payload.crashes[0].kind, crash::KIND_NATIVE);
+        assert_eq!(
+            payload.exc_types[payload.crashes[0].exc_id as usize],
+            "SIGSEGV"
+        );
     }
 }
