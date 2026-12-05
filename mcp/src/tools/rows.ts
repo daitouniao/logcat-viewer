@@ -79,19 +79,25 @@ export const rowsInputSchema = z.object({
 export const rowsToolTitle = 'Read log rows with paging';
 
 export const rowsToolDescription =
-  'Read rows from the open document with paging. Forward paging: "start" (1-based line ' +
+  'Read rows from the open document with paging. The optional "doc" names the document to ' +
+  'read — it defaults to the currently open document, and an identifier that matches no ' +
+  'open document fails with TOOL_DOC_NOT_FOUND. Forward paging: "start" (1-based line ' +
   'number; negative counts from the end, e.g. -50 reads the last 50 rows; 0 is invalid). ' +
   'Backward paging: "end" (exclusive 1-based line number; mutually exclusive with "start") ' +
   'returns the page of rows immediately before that line, in ascending order — useful for ' +
   'stepping backwards through a filtered hit set. With "filter" (same column-keyed shape as ' +
-  '"search", including regex mode and "markedOnly"): pages over matching rows only, plus ' +
+  '"search", including regex mode and "markedOnly"; the column value ranges are the same as ' +
+  'in "search" — levels 1–7, minutes 0–59, crash kinds 0–3 — and out-of-range values are ' +
+  'rejected as invalid arguments): pages over matching rows only, plus ' +
   '"hitCount" (total matches) — combine with "search" to count first, then page through ' +
   'hits by line number in either direction. "markedOnly": true matches rows marked in the ' +
   'document; marks are the current mark set — marks restored from the companion mark file ' +
   'at open plus marks written via the "marks" tool in this session. A document with no ' +
   'marks yields 0 hits; check "markedCount" via "list" first. An empty ' +
   '"filter" (no valid condition) is rejected with an error rather than falling back to ' +
-  'paging all rows. Each row carries its line number, level, pid/tid, tag, the raw line ' +
+  'paging all rows — a "levels" filter covering every valid level (1–7) counts as no valid ' +
+  'condition, since it selects every row. Each row carries its line number, level, pid/tid, ' +
+  'tag, the raw line ' +
   'text and "marked" (whether the row carries a mark). Crash rows additionally carry ' +
   '"crash" (the crash kind by name: "java", "native", "anr", "tombstone", or "unknown" ' +
   'for a kind the engine does not cover) together with "crashKind" (the engine\'s numeric ' +

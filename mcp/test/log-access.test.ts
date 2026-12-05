@@ -660,7 +660,7 @@ describe('log access e2e', () => {
     }
   });
 
-  it('按崩溃类别过滤只命中崩溃头行（crashKinds e2e）', dllGate, async () => {
+  it('按崩溃类别过滤只命中崩溃头行；全量级别条件按空条件拒绝（crashKinds e2e）', dllGate, async () => {
     const crashPath = path.join(fixtureDir, 'crash-kinds.log');
     writeFileSync(
       crashPath,
@@ -681,14 +681,16 @@ describe('log access e2e', () => {
         await callTool(server, 3, 'search', { doc: docId, mode: 'count', query: { crashKinds: [0] } }),
       );
       assert.equal(crashed.count, 1, '只有 Java 崩溃头行命中');
-      const all = assertSuccess(
+      // 全量级别条件等价于空条件：按 spec「空条件 SHALL 拒绝、SHALL NOT 退化为
+      // 全量行数统计」以参数错误拒绝，不再返回全部行数。
+      assertFailure(
         await callTool(server, 4, 'search', {
           doc: docId,
           mode: 'count',
           query: { levels: [1, 2, 3, 4, 5, 6, 7] },
         }),
+        'TOOL_FAILED',
       );
-      assert.equal(all.count, 4, '全量级别条件仍返回全部行');
     } finally {
       server.kill();
       rmSync(crashPath, { force: true });
