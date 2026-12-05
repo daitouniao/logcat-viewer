@@ -37,6 +37,8 @@ export const contextToolTitle = 'Read surrounding rows of an anchor line';
 
 export const contextToolDescription =
   'Read the surrounding lines of a specific row (context window) from the open document. ' +
+  'The optional "doc" names the document to read — it defaults to the currently open ' +
+  'document, and an identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
   '"anchor" is the required 1-based line number at the center of the window (must not exceed ' +
   'the total row count). "before"/"after" set how many rows to include on each side of the ' +
   'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +

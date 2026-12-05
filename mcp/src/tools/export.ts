@@ -40,12 +40,16 @@ export const exportInputSchema = z.object({
 export const exportToolTitle = 'Export log rows to a file';
 
 export const exportToolDescription =
-  'Export log rows from the open document to a plain-text file. Each row is written as its ' +
+  'Export log rows from the open document to a plain-text file. The optional "doc" names ' +
+  'the document to export — it defaults to the currently open document, and an identifier ' +
+  'that matches no open document fails with TOOL_DOC_NOT_FOUND. Each row is written as its ' +
   'raw record text followed by a newline, in ascending document order — byte-identical to ' +
   'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
   'tags/pids/tids/levels/minutes, markedOnly, and crashKinds — a numeric array of crash ' +
-  'kinds 0–3: Java, Native, ANR, Tombstone). If "filter" is omitted or empty the WHOLE ' +
+  'kinds 0–3: Java, Native, ANR, Tombstone; the valid values are levels 1–7, minutes 0–59 ' +
+  'and crash kinds 0–3, and out-of-range values are rejected as invalid arguments). If ' +
+  '"filter" is omitted or empty the WHOLE ' +
   'document is exported — unlike "search"/"rows", an empty condition is intentional here, ' +
   'not rejected. An empty result set (0 matching rows, e.g. "markedOnly": true when the ' +
   'document has no marks) creates the target file with 0 bytes and still completes ' +

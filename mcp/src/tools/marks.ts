@@ -38,7 +38,9 @@ export const marksToolDescription =
   'number), clear all marks ("action": "clear"), or navigate between marked rows ' +
   '("action": "next"/"prev" — the smallest mark greater than "anchor" or the largest ' +
   'mark smaller than it; navigation is strictly exclusive, the anchor itself is never ' +
-  'returned). Navigation always operates on the CURRENT mark set (marks restored at ' +
+  'returned). The optional "doc" names the document whose mark set is addressed — it ' +
+  'defaults to the currently open document, and an identifier that matches no open ' +
+  'document fails with TOOL_DOC_NOT_FOUND. Navigation always operates on the CURRENT mark set (marks restored at ' +
   'open plus any marks written in this session); without "anchor", "next" returns the ' +
   'first mark and "prev" returns the last one. Writes only affect the mark set — the ' +
   'log file itself is never modified; each result carries "markedCount" (total marks ' +

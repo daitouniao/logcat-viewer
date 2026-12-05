@@ -46,7 +46,9 @@ export const searchInputSchema = z.object({
 export const searchToolTitle = 'Query and locate matching log rows';
 
 export const searchToolDescription =
-  'Query log rows matching a filter in the open document. The "query" object is passed ' +
+  'Query log rows matching a filter in the open document. The optional "doc" names the ' +
+  'document to query — it defaults to the currently open document, and an identifier that ' +
+  'matches no open document fails with TOOL_DOC_NOT_FOUND. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
   '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
@@ -57,13 +59,17 @@ export const searchToolDescription =
   'condition instead; "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
   '"exclude":bool}; "levels"/"minutes"/"crashKinds" — plain numeric arrays, e.g. ' +
-  '{"levels":[3]} or {"crashKinds":[0]}; "crashKinds" accepts 0 (Java), 1 (Native), ' +
+  '{"levels":[3]} or {"crashKinds":[0]}; the valid values are levels 1–7, minutes 0–59 ' +
+  'and crash kinds 0–3, and out-of-range values are rejected as invalid arguments; ' +
+  '"crashKinds" accepts 0 (Java), 1 (Native), ' +
   '2 (ANR), 3 (Tombstone) and matches only rows carrying one of those crash categories ' +
   '(an empty array is treated as absent); "markedOnly" — boolean; true matches rows ' +
   'marked in the document (marks restored at ' +
   'open plus marks written via the "marks" tool in this session). The query must contain ' +
   'at least one valid condition: an empty query or one whose every column is empty is ' +
-  'rejected with an error (total row count is available via "list"). Invalid regexes are ' +
+  'rejected with an error (total row count is available via "list"); a "levels" condition ' +
+  'covering every valid level (1–7) is likewise treated as no condition, because it ' +
+  'selects every row. Invalid regexes are ' +
   'rejected by the engine and surfaced as errors. Modes: "count" (default shape) returns ' +
   'the total hit count — no row text; "resolve" returns "row" (1-based line number of ' +
   'the hit nearest to "anchor" — ties resolve to the smaller line number; below the ' +
@@ -75,8 +81,16 @@ export const searchToolDescription =
 
 /**
  * 有效条件判定（design D1：与引擎判空谓词逐键一致，`crates/core/src/filter.rs`
- * 归一化空判定为事实源）。有效 = 任一数组列（levels/minutes/crashKinds）元素非空 ∨
+ * 的 `FilterExpr::normalized_is_empty` 为事实源）。
+ *
+ * 有效 = 任一数组列（levels/minutes/crashKinds）元素非空 ∨
  * 任一对象列（pids/tids/tags/msg）values 非空 ∨ markedOnly === true。
+ *
+ * 级别列另有一条引擎特判（design D2 / D6）：条件恰好覆盖全部合法级别
+ * （1..=7）时引擎视为该列不生效，故服务端同样判为该列无效——否则服务端
+ * 放行而引擎按恒等执行，计数结果等于文档总行数，与 `mcp/log-access`
+ * 「空条件 SHALL 拒绝、SHALL NOT 退化为全量行数统计」相抵。
+ * 特判只限级别列：分钟列与崩溃类别列的全选在引擎侧按有效处理。
  */
 export function hasValidCondition(query: Record<string, unknown>): boolean {
   const entries = Object.entries(query);
@@ -84,10 +98,26 @@ export function hasValidCondition(query: Record<string, unknown>): boolean {
   return entries.some(([key, column]) => {
     if (key === 'markedOnly') return column === true;
     if (column === null || typeof column !== 'object') return false;
-    if (Array.isArray(column)) return column.length > 0;
+    if (Array.isArray(column)) {
+      if (key === 'levels' && levelsCoverAllValid(column)) return false;
+      return column.length > 0;
+    }
     const values = (column as { values?: unknown }).values;
     return Array.isArray(values) && values.length > 0;
   });
+}
+
+/** 级别列的合法取值集合（引擎口径 1..=7）。 */
+const VALID_LEVELS = [1, 2, 3, 4, 5, 6, 7];
+
+/**
+ * 级别条件是否覆盖了全部合法级别（引擎判为「该列不生效」的特判）。
+ *
+ * 与引擎逐键一致：引擎只统计落在 1..=7 的取值，越界取值另由引擎校验拒绝。
+ */
+function levelsCoverAllValid(levels: unknown[]): boolean {
+  const present = new Set(levels.filter((value): value is number => typeof value === 'number'));
+  return VALID_LEVELS.every((level) => present.has(level));
 }
 
 /** 空条件判定：不含任何有效匹配条件（design D1 白名单的反向口径）。 */
