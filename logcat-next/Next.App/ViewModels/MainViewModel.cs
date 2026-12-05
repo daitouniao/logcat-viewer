@@ -53,8 +53,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     bool _autoApplyWhileSuspended;
 
     readonly Func<Task> _waitForMaintenance;
+    bool _statsLastFilterActive;
 
     readonly Func<string, IQueryPageSource> _openQueryForExport;
+    readonly Func<string, IQueryPageSource>? _openQueryForStats;
     bool _exportActive;
     (long Written, long Total)? _exportProgress;
     CancellationTokenSource? _exportCts;
@@ -105,6 +107,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _adb = adb ?? new AdbService(new AdvancedAdbGateway());
         _openCaptureSession = openCaptureSession;
         _openQueryForExport = openQuery ?? OpenQueryFromSource;
+        _openQueryForStats = openQuery;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -123,7 +126,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ulong TotalRows
     {
         get => _totalRows;
-        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(TextFilterEnabled)); Raise(nameof(MarksEnabled)); Raise(nameof(MarkedOnlyEnabled)); Raise(nameof(CanSaveAs)); }
+        private set { _totalRows = value; Raise(); Raise(nameof(HasRows)); Raise(nameof(FilterEnabled)); Raise(nameof(TextFilterEnabled)); Raise(nameof(MarksEnabled)); Raise(nameof(MarkedOnlyEnabled)); Raise(nameof(CanSaveAs)); Raise(nameof(StatsEnabled)); }
     }
 
     /// <summary>当前视图总行数（滚动范围与命中测试依据）。</summary>
@@ -396,6 +399,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool IsFilterActive => _filter.IsActive;
 
+    /// <summary>统计与崩溃入口可用性（spec statistics-panel 入口）：仅文件视图可用——
+    /// 已装载内容、非采集三态、装载收敛；导出中只读不阻断，保持可用。</summary>
+    public bool StatsEnabled => HasRows && !CaptureActive && !IsLoading;
+
+    /// <summary>统计口径版本：口径可能变化（过滤生效 / 清除、装载完成）时递增，弹窗据此刷新。</summary>
+    public long StatsScopeVersion { get; private set; }
+
+    /// <summary>当前统计口径载荷：过滤生效为已生效条件载荷，未过滤为 null（全量文档）。</summary>
+    public string? StatsScopePayload => _filter.ScopePayload;
+
     /// <summary>过滤输入原文（生效后不回写；清除时清空）。</summary>
     public string FilterText
     {
@@ -604,6 +617,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     SetStatus("Status.Empty");
                 }
                 _loadedStatusRows = rows;
+                // 新文档口径就绪（换文件 / 首次装载）：弹窗打开时按新文件全量刷新（design D9）
+                _statsLastFilterActive = _filter.IsActive;
+                RaiseStatsScopeVersion();
             });
         }
         catch (OperationCanceledException)
@@ -1348,6 +1364,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(CanStartCapture));
         Raise(nameof(CanStopCapture));
         Raise(nameof(CanClearLog));
+        Raise(nameof(StatsEnabled));
         Raise(nameof(CanSaveAs));
         Raise(nameof(OpenEnabled));
         Raise(nameof(MarksEnabled));
@@ -1556,6 +1573,46 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>过滤视图中标记导航不可用：提示原因。</summary>
     public void ShowMarkNavDisabledInFilter() => SetStatus("Mark.NavDisabledInFilter");
 
+    /// <summary>统计弹窗提示：目标行不在当前结果集（spec statistics-panel 定位）。</summary>
+    public void ShowStatsTargetNotInScope() => SetStatus("Stats.TargetNotInScope");
+
+    /// <summary>
+    /// 崩溃条目定位的目标视图行（spec statistics-panel 条目定位）：全量视图行号即文档行号；
+    /// 过滤视图经查询把文档行解析为最近命中行；无法定位（无文档 / 越界 / 空结果集）返回 null。
+    /// </summary>
+    internal long? ResolveCrashTarget(long docRow)
+    {
+        if (!HasRows || Provider is null)
+        {
+            return null;
+        }
+        if (Provider is FilterPageProvider filtered)
+        {
+            return filtered.ResolveDocRow(docRow);
+        }
+        return docRow >= 0 && (ulong)docRow < ViewRowCount ? docRow : null;
+    }
+
+    /// <summary>
+    /// 创建统计弹窗视图模型（窗口惰性调用一次）：复用注入的查询开启路径（生产路径返回
+    /// LogcoreQuery，同时实现 IQueryStatsSource），口径取当前生效条件载荷，失败落状态栏。
+    /// </summary>
+    internal StatsPanelViewModel CreateStatsPanelViewModel()
+    {
+        var openStats = new Func<string, IQueryStatsSource>(json =>
+        {
+            var query = (_openQueryForStats ?? OpenQueryFromSource)(json);
+            return query is IQueryStatsSource stats
+                ? stats
+                : throw new InvalidOperationException("统计功能需要支持聚合的查询句柄");
+        });
+        return new StatsPanelViewModel(
+            _loc,
+            new StatsQueryService(openStats),
+            () => StatsScopePayload,
+            (key, args) => SetStatus(key, args));
+    }
+
     /// <summary>命中视图首行未缓存时，套用锚点的回退值。</summary>
     public long LastAppliedAnchorDocRow => _filter.AppliedAnchorDocRow;
 
@@ -1594,11 +1651,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Provider = fullView;
         SetMarks(marks is null ? null : new MarkController(marks));
         SetStatus("Status.Loaded", rows);
+        // 与真实装载完成同口径：新文档口径就绪，弹窗打开时按新文件全量刷新
+        _statsLastFilterActive = _filter.IsActive;
+        RaiseStatsScopeVersion();
     }
 
     /// <summary>
     /// 装载开始（也是测试 seam）：清空视图与标记源，避免旧文件的标记泄漏到新文件。
     /// </summary>
+    /// <summary>统计口径版本递增并通知（弹窗在打开状态时据此刷新）。</summary>
+    void RaiseStatsScopeVersion()
+    {
+        StatsScopeVersion++;
+        Raise(nameof(StatsScopeVersion));
+    }
+
     internal void ResetForLoad()
     {
         CancelAutoApply();
@@ -1715,6 +1782,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(FilterEnabled));
         Raise(nameof(TextFilterEnabled));
         Raise(nameof(MarkedOnlyEnabled));
+        Raise(nameof(StatsEnabled));
     }
 
     /// <summary>清除过滤后消息区回到装载完成信息（spec 清除过滤与恢复位置）。</summary>
@@ -1754,6 +1822,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     void OnFilterChanged()
     {
+        // 统计口径跟随已生效条件（design D3）：仅在生效 / 清除翻转时通知弹窗刷新，
+        // 输入原文变化不触发（未生效的输入不是口径）。
+        var filterActiveNow = _filter.IsActive;
+        if (_statsLastFilterActive != filterActiveNow)
+        {
+            _statsLastFilterActive = filterActiveNow;
+            RaiseStatsScopeVersion();
+        }
         Provider = _filter.View ?? _fullView;
         ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
         Raise(nameof(FilterText));

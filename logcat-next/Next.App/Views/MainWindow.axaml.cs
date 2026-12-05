@@ -45,6 +45,8 @@ public partial class MainWindow : Window
     bool _dragChanged;
     readonly FollowScroll _follow = new();
     bool _captureWasActive;
+    StatsPanelWindow? _statsWindow;
+    StatsPanelViewModel? _statsPanelVm;
 
     /// <summary>固定列 id → 表头控件（列集驱动显隐与定位；未声明列的表头隐藏）。</summary>
     readonly Dictionary<string, TextBlock> _headerLabels;
@@ -116,6 +118,7 @@ public partial class MainWindow : Window
         Closed += (_, _) => _vm.CancelAutoApply();
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
+        _vm.PropertyChanged += OnStatsWiringChanged;
         AppStorage.Settings.RecentFilesChanged += OnRecentFilesChanged;
         RebuildRecentMenu();
         Opened += async (_, _) => await _vm.RefreshDevicesAsync();
@@ -566,6 +569,56 @@ public partial class MainWindow : Window
         {
             live.SetViewport((long)Math.Max(0, Scroller.Offset.Y / RowHeight));
         }
+    }
+
+    /// <summary>
+    /// 统计弹窗联动（design D3/D9）：文档不可用（关闭 / 采集启动 / 装载开始）自动关窗；
+    /// 口径版本变化（过滤生效 / 清除、换文件装载完成）触发弹窗刷新。
+    /// </summary>
+    void OnStatsWiringChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(MainViewModel.StatsEnabled))
+        {
+            if (!_vm.StatsEnabled)
+            {
+                _statsWindow?.Close();
+            }
+        }
+        else if (e.PropertyName == nameof(MainViewModel.StatsScopeVersion))
+        {
+            _statsPanelVm?.OnScopeChanged();
+        }
+    }
+
+    /// <summary>统计与崩溃入口：单实例弹窗（已开则前置），非模态与主窗口并存（design D1）。</summary>
+    void OnStatsClick(object? sender, RoutedEventArgs e)
+    {
+        if (_statsWindow is { } existing && existing.IsVisible)
+        {
+            existing.Activate();
+            return;
+        }
+        if (_statsPanelVm is null)
+        {
+            _statsPanelVm = _vm.CreateStatsPanelViewModel();
+            _statsPanelVm.CrashActivated += OnStatsCrashActivated;
+        }
+        _statsWindow = new StatsPanelWindow(LocalizationService.Instance, _statsPanelVm);
+        _statsWindow.Closed += (_, _) => _statsWindow = null;
+        _statsWindow.Show(this);
+    }
+
+    /// <summary>崩溃条目定位（design D6）：全量视图直达，过滤视图经查询解析最近命中行。</summary>
+    void OnStatsCrashActivated(long docRow)
+    {
+        if (_vm.ResolveCrashTarget(docRow) is not { } target)
+        {
+            _vm.ShowStatsTargetNotInScope();
+            return;
+        }
+        _gesture.Select(target);
+        OnScrollRequested(target);
+        Scroller.Focus();
     }
 
     void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)

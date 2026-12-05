@@ -28,6 +28,21 @@ internal static class MarkTestSupport
         ["Export.OpenQueryFailed"] = "导出失败：开启标记查询失败（{0}）",
         ["Export.NothingToExport"] = "没有可导出的标记行",
         ["Status.ExportCancel"] = "取消导出",
+        ["Stats.Missing"] = "未知",
+        ["Stats.ScopeFull"] = "全量文档",
+        ["Stats.ScopeFiltered"] = "当前过滤结果",
+        ["Stats.DistTotal"] = "共 {0} 个不同取值",
+        ["Stats.DistTruncated"] = "已截断：共 {0} 个不同取值，仅展示计数最高的前 {1} 项",
+        ["Stats.CrashTotal"] = "共 {0} 起崩溃",
+        ["Stats.CrashTruncated"] = "已截断：共 {0} 起崩溃，仅展示按文档行号升序的前 {1} 起",
+        ["Stats.KindUnknownCode"] = "{0}（编码 {1}）",
+        ["Stats.TargetNotInScope"] = "该行不在当前结果集中",
+        ["Stats.FetchFailed"] = "统计读取失败：{0}",
+        ["Crash.Kind.Java"] = "Java 崩溃",
+        ["Crash.Kind.Native"] = "原生崩溃",
+        ["Crash.Kind.Anr"] = "ANR",
+        ["Crash.Kind.Tombstone"] = "Tombstone",
+        ["Crash.Kind.Unknown"] = "未知崩溃",
     };
 
     static readonly Dictionary<string, string> En = new()
@@ -51,6 +66,21 @@ internal static class MarkTestSupport
         ["Export.OpenQueryFailed"] = "Export failed: could not open marked query ({0})",
         ["Export.NothingToExport"] = "No marked rows to export",
         ["Status.ExportCancel"] = "Cancel export",
+        ["Stats.Missing"] = "Unknown",
+        ["Stats.ScopeFull"] = "entire document",
+        ["Stats.ScopeFiltered"] = "current filter results",
+        ["Stats.DistTotal"] = "{0} distinct values",
+        ["Stats.DistTruncated"] = "Truncated: {0} distinct values, showing top {1} by count",
+        ["Stats.CrashTotal"] = "{0} crashes",
+        ["Stats.CrashTruncated"] = "Truncated: {0} crashes in total, showing first {1} by document row",
+        ["Stats.KindUnknownCode"] = "{0} (code {1})",
+        ["Stats.TargetNotInScope"] = "Row is not in the current result set",
+        ["Stats.FetchFailed"] = "Failed to read statistics: {0}",
+        ["Crash.Kind.Java"] = "Java crash",
+        ["Crash.Kind.Native"] = "Native crash",
+        ["Crash.Kind.Anr"] = "ANR",
+        ["Crash.Kind.Tombstone"] = "Tombstone",
+        ["Crash.Kind.Unknown"] = "Unknown crash",
     };
 
     public static LocalizationService Loc()

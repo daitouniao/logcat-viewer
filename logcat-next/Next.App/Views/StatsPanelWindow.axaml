@@ -1,0 +1,133 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="clr-namespace:Next.App.Localization;assembly=Next.App"
+        xmlns:vm="clr-namespace:Next.App.ViewModels;assembly=Next.App"
+        x:Class="Next.App.Views.StatsPanelWindow"
+        Title="{Binding WindowTitle}"
+        Width="760" Height="640" MinWidth="560" MinHeight="420"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontSize="12">
+
+  <DockPanel>
+
+    <!-- 口径标注（spec 统计口径跟随当前视图）：全量文档 / 当前过滤结果 -->
+    <Border DockPanel.Dock="Top" Background="{DynamicResource Surface.Panel}"
+            BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1" Padding="12,8">
+      <Grid ColumnDefinitions="Auto,*,Auto">
+        <TextBlock Text="{Binding ScopeCaption}" VerticalAlignment="Center"
+                   Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock Grid.Column="1" Text="{Binding ScopeText}" VerticalAlignment="Center"
+                   Margin="8,0,0,0" />
+        <TextBlock Grid.Column="2" Text="{Binding ReadingText}" VerticalAlignment="Center"
+                   IsVisible="{Binding IsFetching}" Margin="16,0,0,0"
+                   Foreground="{DynamicResource Text.Muted}" />
+      </Grid>
+    </Border>
+
+    <ScrollViewer>
+      <StackPanel Margin="12,10">
+
+        <!-- 分布统计区块 -->
+        <TextBlock Text="{Binding DistributionTitle}" FontWeight="SemiBold" Margin="0,0,0,6" />
+        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+          <RadioButton Content="{loc:Loc Key=Stats.Dim.Level}" IsChecked="{Binding DimensionLevel}"
+                       GroupName="StatsDim" Margin="0,0,8,0" Padding="10,3" />
+          <RadioButton Content="{loc:Loc Key=Stats.Dim.Tag}" IsChecked="{Binding DimensionTag}"
+                       GroupName="StatsDim" Margin="0,0,8,0" Padding="10,3" />
+          <RadioButton Content="{loc:Loc Key=Stats.Dim.Pid}" IsChecked="{Binding DimensionPid}"
+                       GroupName="StatsDim" Margin="0,0,8,0" Padding="10,3" />
+          <RadioButton Content="{loc:Loc Key=Stats.Dim.Minute}" IsChecked="{Binding DimensionMinute}"
+                       GroupName="StatsDim" Padding="10,3" />
+        </StackPanel>
+
+        <Border Background="{DynamicResource Surface.Panel}"
+                BorderBrush="{DynamicResource Surface.Border}" BorderThickness="1"
+                CornerRadius="4" Padding="8" MinHeight="120">
+          <StackPanel>
+            <TextBlock Text="{Binding FetchFailedText}" IsVisible="{Binding FetchFailed}"
+                       Foreground="{DynamicResource Text.Muted}" Margin="4,8" />
+            <TextBlock Text="{loc:Loc Key=Stats.Empty}"
+                       IsVisible="{Binding !HasDistribution}" Margin="4,8"
+                       Foreground="{DynamicResource Text.Muted}" />
+            <ItemsControl ItemsSource="{Binding DistributionItems}" IsVisible="{Binding HasDistribution}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate DataType="vm:StatsRowViewModel">
+                  <Grid ColumnDefinitions="*,Auto" Margin="4,2">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock Text="{Binding Label}" IsVisible="{Binding !IsMissing}"
+                                 TextTrimming="CharacterEllipsis" />
+                      <TextBlock Text="{Binding Label}" IsVisible="{Binding IsMissing}"
+                                 Foreground="{DynamicResource Text.Muted}"
+                                 TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{Binding Count}" HorizontalAlignment="Right" />
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <TextBlock Text="{Binding DistTotalText}" Margin="4,6,0,0"
+                       Foreground="{DynamicResource Text.Muted}" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+        <!-- 崩溃事件区块 -->
+        <TextBlock Text="{Binding CrashTitle}" FontWeight="SemiBold" Margin="0,14,0,6" />
+        <Border Background="{DynamicResource Surface.Panel}"
+                BorderBrush="{DynamicResource Surface.Border}" BorderThickness="1"
+                CornerRadius="4" Padding="8" MinHeight="120">
+          <StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+              <TextBlock Text="{loc:Loc Key=Stats.Filter.Caption}" VerticalAlignment="Center"
+                         Foreground="{DynamicResource Text.Muted}" Margin="4,0,8,0" />
+              <ItemsControl ItemsSource="{Binding KindOptions}">
+                <ItemsControl.ItemsPanel>
+                  <ItemsPanelTemplate>
+                    <StackPanel Orientation="Horizontal" />
+                  </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:StatsKindOption">
+                    <CheckBox Content="{Binding Label}" Tag="{Binding Kind}"
+                              IsChecked="{Binding IsSelected, Mode=OneWay}"
+                              Checked="OnKindCheckChanged" Unchecked="OnKindCheckChanged"
+                              Margin="0,0,10,0" />
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+
+            <TextBlock Text="{Binding FetchFailedText}" IsVisible="{Binding FetchFailed}"
+                       Foreground="{DynamicResource Text.Muted}" Margin="4,8" />
+            <TextBlock Text="{loc:Loc Key=Stats.Empty}" IsVisible="{Binding !HasCrashes}" Margin="4,8"
+                       Foreground="{DynamicResource Text.Muted}" />
+            <ListBox x:Name="CrashList" ItemsSource="{Binding CrashItems}"
+                     IsVisible="{Binding HasCrashes}" MaxHeight="260"
+                     SelectionChanged="OnCrashSelected">
+              <ListBox.ItemTemplate>
+                <DataTemplate DataType="vm:StatsCrashViewModel">
+                  <Grid ColumnDefinitions="Auto,110,*,150,70,70" Margin="2,1">
+                    <TextBlock Text="{Binding Row}" FontWeight="SemiBold" Margin="0,0,10,0" />
+                    <TextBlock Grid.Column="1" Text="{Binding Kind}" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="2" Text="{Binding ExceptionType}"
+                               TextTrimming="CharacterEllipsis" Margin="0,0,10,0" />
+                    <TextBlock Grid.Column="3" Text="{Binding PackageName}"
+                               TextTrimming="CharacterEllipsis" Margin="0,0,10,0" />
+                    <TextBlock Grid.Column="4" Text="{Binding Pid}" Margin="0,0,10,0" />
+                    <TextBlock Grid.Column="5" Text="{Binding Tid}" />
+                  </Grid>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock Text="{Binding CrashTotalText}" Margin="4,6,0,0"
+                       Foreground="{DynamicResource Text.Muted}" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+      </StackPanel>
+    </ScrollViewer>
+
+  </DockPanel>
+
+</Window>
