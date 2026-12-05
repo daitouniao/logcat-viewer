@@ -1385,7 +1385,7 @@ impl SourceHandle {
         if count == 0 {
             return Ok(0);
         }
-        let row_count = self.loaded_row_count()?;
+        let row_count = self.mark_row_count()?;
         let Ok(start) = usize::try_from(start) else {
             return Ok(0);
         };
@@ -1400,13 +1400,35 @@ impl SourceHandle {
     }
 
     /// 标记路径只短暂取 `inner` 读行数与写线程句柄，释放后才进 `marks` 锁（D9 锁顺序）。
+    /// 采集三态的行数取已发布实时值，且不装标记写入器；文件源取整份载荷。
     fn marks_context(&self) -> CoreResult<(usize, Option<Arc<MarksWriter>>)> {
+        if matches!(
+            self.state(),
+            State::Running | State::Stopping | State::Stopped
+        ) {
+            return Ok((self.capture_row_count(), None));
+        }
         let g = self.inner.lock().unwrap();
         let payload = g
             .payload
             .as_ref()
             .ok_or_else(|| CoreError::new(INVALID_STATE))?;
         Ok((payload.row_count(), g.marks_writer.clone()))
+    }
+
+    /// 标记读面的行数：采集三态取已发布实时值，其余取整份载荷。
+    fn mark_row_count(&self) -> CoreResult<usize> {
+        if matches!(
+            self.state(),
+            State::Running | State::Stopping | State::Stopped
+        ) {
+            return Ok(self.capture_row_count());
+        }
+        self.loaded_row_count()
+    }
+
+    fn capture_row_count(&self) -> usize {
+        usize::try_from(self.shared.rows.load(Ordering::SeqCst)).unwrap_or(usize::MAX)
     }
 
     fn loaded_row_count(&self) -> CoreResult<usize> {

@@ -89,13 +89,13 @@ pub fn check(state: State, op: Op) -> CoreResult<()> {
         // 查询按源类型在开启入口细分：Loaded 走文件源路径，采集三态走实时路径。
         | (OpenQuery, Loaded | Running | Stopping | Stopped) => return Ok(()),
         (RowCount, _) | (Page, _) | (OpenQuery, _) => INVALID_STATE,
-        (Mark, Loaded)
-        | (Unmark, Loaded)
-        | (ClearMarks, Loaded)
-        | (NextMark, Loaded)
-        | (PrevMark, Loaded)
-        | (MarkCount, Loaded)
-        | (MarkBits, Loaded) => return Ok(()),
+        (Mark, Loaded | Running | Stopping | Stopped)
+        | (Unmark, Loaded | Running | Stopping | Stopped)
+        | (ClearMarks, Loaded | Running | Stopping | Stopped)
+        | (NextMark, Loaded | Running | Stopping | Stopped)
+        | (PrevMark, Loaded | Running | Stopping | Stopped)
+        | (MarkCount, Loaded | Running | Stopping | Stopped)
+        | (MarkBits, Loaded | Running | Stopping | Stopped) => return Ok(()),
         (Mark, _)
         | (Unmark, _)
         | (ClearMarks, _)
@@ -158,11 +158,29 @@ mod tests {
         for state in [State::Running, State::Stopping, State::Stopped] {
             assert_eq!(allowed(state, Op::RowCount), None, "{state:?} 上读行数放行");
             assert_eq!(allowed(state, Op::Page), None, "{state:?} 上取页放行");
-            assert_eq!(
-                allowed(state, Op::Mark),
-                Some(INVALID_STATE),
-                "{state:?} 上标记仍拒"
-            );
+        }
+    }
+
+    #[test]
+    fn state_capture_states_allow_mark_ops() {
+        let ops = [
+            Op::Mark,
+            Op::Unmark,
+            Op::ClearMarks,
+            Op::NextMark,
+            Op::PrevMark,
+            Op::MarkCount,
+            Op::MarkBits,
+        ];
+        for state in [State::Running, State::Stopping, State::Stopped] {
+            for op in ops {
+                assert_eq!(
+                    allowed(state, op),
+                    None,
+                    "{state:?} 上 {} 放行",
+                    op.name()
+                );
+            }
         }
     }
 
@@ -249,7 +267,7 @@ mod tests {
         for op in ops {
             for state in STATES {
                 let expected = match state {
-                    State::Loaded => None,
+                    State::Loaded | State::Running | State::Stopping | State::Stopped => None,
                     State::Closed => Some(CLOSED),
                     State::Poisoned => Some(HANDLE_INVALID),
                     _ => Some(INVALID_STATE),
@@ -323,31 +341,31 @@ mod tests {
             ),
             (
                 Op::Mark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::Unmark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::ClearMarks,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::NextMark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::PrevMark,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::MarkCount,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
             (
                 Op::MarkBits,
-                [Some(5), Some(5), None, Some(5), Some(5), Some(5), Some(5), Some(4), Some(20)],
+                [Some(5), Some(5), None, None, None, None, Some(5), Some(4), Some(20)],
             ),
         ];
         for (op, row) in table {
