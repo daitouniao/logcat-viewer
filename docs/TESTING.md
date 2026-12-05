@@ -778,9 +778,20 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **789/789**（串行，2026-12-05；`--workspace` 口径：core 743 + cabi 46，
+「串行口径 N 条」。本机实测：Rust UT **799/799**（串行，2026-12-05；`--workspace` 口径：core 753 + cabi 46，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-05
 随主仓 en-US 全量复跑通过）。
+
+> 2026-12-05 **logcore-crash-attribution**：Rust UT 789 → **799**（+10，全在 core：快筛大小写
+> `crash_screen_case_insensitive_signal`、头行触发 `crash_extractor_head_only_trigger`、窗口标记不改类
+> `crash_extractor_window_marker_does_not_reclassify`、Tombstone 头要求 `crash_extractor_tombstone_requires_head`、
+> Tombstone 单条 `tombstone_block_yields_single_crash`、第 3 行前瞻抑制
+> `tombstone_signal_at_last_lookahead_suppressed`、窗口外 Native `signal_beyond_tombstone_window_stays_native`、
+> 侧车旧版本拒绝 `old_format_version_entry_rejected`、采集 Tombstone 单条 `capture_tombstone_block_single_summary`、
+> 解析层 Tombstone 单条 `crash_attribution_tombstone_single_entry`；另扩展 `crash_extractor_native` 大小写断言
+> 不增用例，`crash_sample` 期望由 5 条改 4 条、生成样本 Tombstone 预期 2→1、golden dump 除版本字段外
+> 逐字节一致）。串行实测 **799/799**；C# 侧零改动 **932/932**（en-US）；Next.Tests **410/410**；
+> MCP **184/184**（引擎 e2e 启用，指向本 worktree 的 debug dll）。
 
 > 2026-12-04 **dlt-typeinfo-encoding-fix**：Rust UT 770 → **773**（+3，全在 core：真实样本首条 144 字节
 > 内嵌回归 `decode_real_sample_strg_record`、STRG 尾部 NUL 剥除 `decode_strg_trailing_nul_stripped`、
