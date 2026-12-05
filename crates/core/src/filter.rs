@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{RegexBuilder, RegexSet, RegexSetBuilder};
 use regex_syntax::hir::{Hir, HirKind};
 use serde::Deserialize;
@@ -13,8 +14,8 @@ use serde_json::Value;
 
 use crate::encoding::Encoding;
 use crate::error::{
-    io_error, CoreError, CoreResult, REGEX_ERROR_INDEX_KEY, REGEX_INVALID, SUBSTR_ERROR_INDEX_KEY,
-    SUBSTR_INVALID,
+    io_error, CoreError, CoreResult, PANIC, REGEX_ERROR_INDEX_KEY, REGEX_INVALID,
+    SUBSTR_ERROR_INDEX_KEY, SUBSTR_INVALID,
 };
 use crate::identity::read_exact_at;
 use crate::marks::Marks;
@@ -22,6 +23,11 @@ use crate::result::ResultSet;
 use crate::sidecar::Payload;
 
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024;
+
+/// 单次查询内部的并行上限；与旧 C# 对拍口径一致。
+const MAX_SCAN_THREADS: usize = 16;
+/// 低于该行数时不做并行调度，避免小文档为线程开销买单。
+const PARALLEL_MIN_ROWS: usize = 4096;
 
 const REGEX_MAX_VALUES: usize = 16;
 const REGEX_MAX_CHARS: usize = 2000;
@@ -132,6 +138,23 @@ struct CompiledMsg {
     always_true: bool,
     set: Option<RegexSet>,
     routes: Vec<Route>,
+    matcher: MsgMatcher,
+}
+
+/// 正文子串匹配实现：自动机（正常路径）或旧滑窗（构建失败回退 / 测试强制）。
+#[derive(Clone, Debug)]
+enum MsgMatcher {
+    Automaton(Automaton),
+    Legacy,
+}
+
+#[derive(Clone, Debug)]
+struct Automaton {
+    ac: AhoCorasick,
+    /// 自动机 pattern id → 该模式覆盖的 needle 下标位图（重复词共享一个模式）。
+    pattern_masks: Vec<u32>,
+    /// 参与 `And` 判定的全部非空 needle 位图。
+    all_mask: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +418,9 @@ impl CompiledMsg {
             BoolOp::Or => has_empty,
             BoolOp::And => all_empty,
         };
+        let matcher = build_automaton(&needles, case)
+            .map(MsgMatcher::Automaton)
+            .unwrap_or(MsgMatcher::Legacy);
         Ok(Self {
             needles,
             op,
@@ -403,6 +429,7 @@ impl CompiledMsg {
             always_true,
             set: None,
             routes: Vec::new(),
+            matcher,
         })
     }
 
@@ -458,16 +485,39 @@ impl CompiledMsg {
             always_true,
             set,
             routes,
+            matcher: MsgMatcher::Legacy,
         })
     }
 
+    #[cfg(test)]
     fn matches(&self, body: &[u8]) -> bool {
+        let mut scratch = MatchScratch::new();
+        self.matches_with(body, &mut scratch)
+    }
+
+    fn matches_with(&self, body: &[u8], scratch: &mut MatchScratch) -> bool {
         if self.always_true {
             return true;
         }
         if !self.routes.is_empty() {
             return self.matches_regex(body);
         }
+        let automaton = match &self.matcher {
+            MsgMatcher::Automaton(automaton) => automaton,
+            MsgMatcher::Legacy => return self.matches_legacy(body),
+        };
+        let hay = if self.case || body.is_ascii() {
+            body
+        } else {
+            scratch.fold(body)
+        };
+        match self.op {
+            BoolOp::Or => automaton.ac.is_match(hay),
+            BoolOp::And => automaton.matches_all(hay),
+        }
+    }
+
+    fn matches_legacy(&self, body: &[u8]) -> bool {
         match self.op {
             BoolOp::And => self
                 .needles
@@ -494,6 +544,80 @@ impl CompiledMsg {
             BoolOp::Or => self.routes.iter().any(hit),
         }
     }
+}
+
+impl Automaton {
+    /// `And` 判定：重叠迭代收集命中的 needle 位图，全部命中即停。
+    fn matches_all(&self, hay: &[u8]) -> bool {
+        if self.all_mask.count_ones() <= 1 {
+            return self.ac.is_match(hay);
+        }
+        let mut seen = 0u32;
+        for found in self.ac.find_overlapping_iter(hay) {
+            seen |= self.pattern_masks[found.pattern().as_usize()];
+            if seen == self.all_mask {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 正文匹配的可复用缓冲：非 ASCII 行按既有口径（lossy + Unicode 小写）只折叠一次。
+struct MatchScratch {
+    folded: String,
+}
+
+impl MatchScratch {
+    fn new() -> Self {
+        Self {
+            folded: String::new(),
+        }
+    }
+
+    fn fold(&mut self, body: &[u8]) -> &[u8] {
+        self.folded.clear();
+        self.folded
+            .push_str(&String::from_utf8_lossy(body).to_lowercase());
+        self.folded.as_bytes()
+    }
+}
+
+/// 构建子串自动机：空词不进入；重复或折叠后等价的关键词共享模式并按位图计数。
+fn build_automaton(needles: &[Vec<u8>], case: bool) -> Option<Automaton> {
+    let mut patterns: Vec<&[u8]> = Vec::new();
+    let mut pattern_masks: Vec<u32> = Vec::new();
+    let mut all_mask = 0u32;
+    for (index, needle) in needles.iter().enumerate() {
+        if needle.is_empty() {
+            continue;
+        }
+        let bit = 1u32 << index;
+        all_mask |= bit;
+        match patterns
+            .iter()
+            .position(|pattern| *pattern == needle.as_slice())
+        {
+            Some(slot) => pattern_masks[slot] |= bit,
+            None => {
+                patterns.push(needle.as_slice());
+                pattern_masks.push(bit);
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return None;
+    }
+    let ac = AhoCorasickBuilder::new()
+        .match_kind(MatchKind::Standard)
+        .ascii_case_insensitive(!case)
+        .build(patterns)
+        .ok()?;
+    Some(Automaton {
+        ac,
+        pattern_masks,
+        all_mask,
+    })
 }
 
 fn is_empty_literal(route: &Route, needles: &[Vec<u8>]) -> bool {
@@ -649,6 +773,14 @@ fn precheck(
     true
 }
 
+struct LiveScanContext<'a> {
+    snapshot: &'a crate::segment::LiveSnapshot,
+    file: &'a File,
+    display: &'a str,
+    encoding: Encoding,
+    doc_end: u64,
+}
+
 /// 采集快照判定：逐段按列值预筛，正文按段内偏移从采集文件回读。
 pub fn scan_live(
     snapshot: &crate::segment::LiveSnapshot,
@@ -669,6 +801,18 @@ pub fn scan_live_from(
     filter: &CompiledFilter,
     encoding: Encoding,
 ) -> CoreResult<Vec<u32>> {
+    scan_live_from_with_threads(snapshot, from_row, file, display, filter, encoding, None)
+}
+
+fn scan_live_from_with_threads(
+    snapshot: &crate::segment::LiveSnapshot,
+    from_row: u64,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    encoding: Encoding,
+    threads: Option<usize>,
+) -> CoreResult<Vec<u32>> {
     let tag_hits = filter
         .tags
         .as_ref()
@@ -683,15 +827,72 @@ pub fn scan_live_from(
         }))
         .max()
         .unwrap_or(0);
-    let mut stats = ReadStats::default();
-    let mut reader = ChunkReader::new(file, DEFAULT_CHUNK_BYTES, &mut stats);
+    let total_rows = snapshot
+        .segments
+        .iter()
+        .map(|seg| seg.start_row as u64 + seg.row_count() as u64)
+        .max()
+        .unwrap_or(0);
+    let start = from_row.min(total_rows);
+    let context = LiveScanContext {
+        snapshot,
+        file,
+        display,
+        encoding,
+        doc_end,
+    };
+    let prescreen = Prescreen {
+        tag_hits: tag_hits.as_ref(),
+        marked: None,
+        crash: None,
+    };
+    let thread_count = desired_threads(filter, (total_rows - start) as usize, threads);
+    if thread_count <= 1 {
+        let mut stats = ReadStats::default();
+        scan_live_range(
+            &context,
+            &prescreen,
+            filter,
+            DEFAULT_CHUNK_BYTES,
+            start,
+            total_rows,
+            &mut stats,
+        )
+    } else {
+        scan_live_parallel(
+            &context,
+            prescreen,
+            filter,
+            DEFAULT_CHUNK_BYTES,
+            start,
+            total_rows,
+            thread_count,
+        )
+    }
+}
+
+fn scan_live_range(
+    context: &LiveScanContext,
+    prescreen: &Prescreen,
+    filter: &CompiledFilter,
+    chunk: usize,
+    start: u64,
+    end: u64,
+    stats: &mut ReadStats,
+) -> CoreResult<Vec<u32>> {
+    let mut reader = ChunkReader::new(context.file, chunk.max(1), stats);
+    let mut scratch = MatchScratch::new();
     let mut rows = Vec::new();
-    for seg in &snapshot.segments {
-        for i in 0..seg.row_count() {
-            let row = (seg.start_row + i) as u32;
-            if (row as u64) < from_row {
-                continue;
-            }
+    for seg in &context.snapshot.segments {
+        let seg_start = seg.start_row as u64;
+        let seg_end = seg_start + seg.row_count() as u64;
+        let lo = start.max(seg_start);
+        let hi = end.min(seg_end);
+        if lo >= hi {
+            continue;
+        }
+        for i in (lo - seg_start) as usize..(hi - seg_start) as usize {
+            let row = (seg_start + i as u64) as u32;
             let level = seg.lvls.get(i).copied().unwrap_or(0);
             let minute = seg.minutes.get(i).copied().unwrap_or(255);
             let pid = seg.pids.get(i).copied().unwrap_or(-1);
@@ -705,36 +906,27 @@ pub fn scan_live_from(
                 pid,
                 tid,
                 tag_id,
-                tag_hits.as_ref(),
-                None,
-                None,
+                prescreen.tag_hits,
+                prescreen.marked,
+                prescreen.crash,
             ) {
                 continue;
             }
             if let Some(msg) = &filter.msg {
-                let hit = if msg.always_true {
-                    true
-                } else {
-                    let offset = seg.offs.get(i).copied().unwrap_or(0).max(0) as u64;
-                    let len = seg.lens.get(i).copied().unwrap_or(0).max(0) as usize;
-                    let moff = seg.moff.get(i).copied().unwrap_or(0).max(0) as usize;
-                    if len == 0 {
-                        msg.matches(&[])
-                    } else if encoding == Encoding::Utf8 {
-                        let moff = moff.min(len);
-                        let body = reader
-                            .read(offset.saturating_add(moff as u64), len - moff, doc_end)
-                            .map_err(|e| io_error(display.to_string(), &e))?;
-                        msg.matches(body)
-                    } else {
-                        let raw = reader
-                            .read(offset, len, doc_end)
-                            .map_err(|e| io_error(display.to_string(), &e))?;
-                        let text = encoding.normalize(raw);
-                        let moff = moff.min(text.len());
-                        msg.matches(&text[moff..])
-                    }
-                };
+                let offset = seg.offs.get(i).copied().unwrap_or(0).max(0) as u64;
+                let len = seg.lens.get(i).copied().unwrap_or(0).max(0) as usize;
+                let moff = seg.moff.get(i).copied().unwrap_or(0).max(0) as usize;
+                let hit = msg_hit(
+                    msg,
+                    &mut reader,
+                    &mut scratch,
+                    context.display,
+                    context.encoding,
+                    context.doc_end,
+                    offset,
+                    len,
+                    moff,
+                )?;
                 if hit == msg.exclude {
                     continue;
                 }
@@ -743,6 +935,40 @@ pub fn scan_live_from(
         }
     }
     Ok(rows)
+}
+
+fn scan_live_parallel(
+    context: &LiveScanContext,
+    prescreen: Prescreen,
+    filter: &CompiledFilter,
+    chunk: usize,
+    start: u64,
+    end: u64,
+    threads: usize,
+) -> CoreResult<Vec<u32>> {
+    let ranges = block_ranges(start, end, threads);
+    let parts = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for &(block_start, block_end) in &ranges {
+            handles.push(scope.spawn(move || {
+                let mut stats = ReadStats::default();
+                scan_live_range(
+                    context,
+                    &prescreen,
+                    filter,
+                    chunk,
+                    block_start,
+                    block_end,
+                    &mut stats,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| Err(CoreError::new(PANIC))))
+            .collect::<Vec<_>>()
+    });
+    merge_parts(parts)
 }
 
 pub fn scan(
@@ -776,6 +1002,22 @@ fn scan_inner(
     chunk: usize,
     stats: &mut ReadStats,
 ) -> CoreResult<ResultSet> {
+    scan_inner_with_threads(
+        payload, file, display, filter, marks, encoding, chunk, stats, None,
+    )
+}
+
+fn scan_inner_with_threads(
+    payload: &Payload,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    marks: Option<&Marks>,
+    encoding: Encoding,
+    chunk: usize,
+    stats: &mut ReadStats,
+    threads: Option<usize>,
+) -> CoreResult<ResultSet> {
     let row_count = payload.row_count();
     debug_assert!(row_count <= u32::MAX as usize, "文档行数超出 u32");
     let doc_count = row_count as u32;
@@ -804,11 +1046,107 @@ fn scan_inner(
         .tags
         .as_ref()
         .map(|tag| tag.hit_ids(&payload.tags));
-    let doc_end = doc_end(payload);
-    let mut reader = ChunkReader::new(file, chunk.max(1), stats);
-    let mut rows = Vec::new();
+    let context = FileScanContext {
+        payload,
+        file,
+        display,
+        encoding,
+        doc_end: doc_end(payload),
+    };
+    let prescreen = Prescreen {
+        tag_hits: tag_hits.as_ref(),
+        marked: marked_snapshot.as_ref(),
+        crash: crash_hits.as_ref(),
+    };
+    let thread_count = desired_threads(filter, row_count, threads);
+    let rows = if thread_count <= 1 {
+        scan_file_range(&context, &prescreen, filter, chunk, 0, row_count, stats)?
+    } else {
+        scan_file_parallel(&context, prescreen, filter, chunk, row_count, thread_count)?
+    };
+    Ok(ResultSet::from_rows(rows, doc_count))
+}
 
-    for row in 0..row_count {
+struct FileScanContext<'a> {
+    payload: &'a Payload,
+    file: &'a File,
+    display: &'a str,
+    encoding: Encoding,
+    doc_end: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Prescreen<'a> {
+    tag_hits: Option<&'a HashSet<i32>>,
+    marked: Option<&'a HashSet<u32>>,
+    crash: Option<&'a HashSet<u32>>,
+}
+
+/// 并行门控：仅正文条件存在且非恒真时并行；测试可通过 `threads` 绕过阈值。
+fn desired_threads(filter: &CompiledFilter, rows: usize, threads: Option<usize>) -> usize {
+    let has_text = filter
+        .msg
+        .as_ref()
+        .is_some_and(|msg| !msg.always_true);
+    if !has_text || rows == 0 {
+        return 1;
+    }
+    if let Some(threads) = threads {
+        return threads.max(1).min(rows);
+    }
+    if rows < PARALLEL_MIN_ROWS {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(MAX_SCAN_THREADS)
+        .min(rows)
+        .max(1)
+}
+
+/// 把 `[start, end)` 按行均分成最多 `threads` 段。
+fn block_ranges(start: u64, end: u64, threads: usize) -> Vec<(u64, u64)> {
+    let total = end.saturating_sub(start);
+    if total == 0 {
+        return Vec::new();
+    }
+    let threads = threads.max(1).min(total as usize);
+    let base = total / threads as u64;
+    let remainder = (total % threads as u64) as usize;
+    let mut ranges = Vec::with_capacity(threads);
+    let mut cursor = start;
+    for index in 0..threads {
+        let len = base + if index < remainder { 1 } else { 0 };
+        ranges.push((cursor, cursor + len));
+        cursor += len;
+    }
+    ranges
+}
+
+/// 按块索引顺序拼接；遇第一个错误整体返回，不暴露部分结果。
+fn merge_parts(parts: Vec<CoreResult<Vec<u32>>>) -> CoreResult<Vec<u32>> {
+    let mut rows = Vec::new();
+    for part in parts {
+        rows.extend(part?);
+    }
+    Ok(rows)
+}
+
+fn scan_file_range(
+    context: &FileScanContext,
+    prescreen: &Prescreen,
+    filter: &CompiledFilter,
+    chunk: usize,
+    start: usize,
+    end: usize,
+    stats: &mut ReadStats,
+) -> CoreResult<Vec<u32>> {
+    let payload = context.payload;
+    let mut reader = ChunkReader::new(context.file, chunk.max(1), stats);
+    let mut scratch = MatchScratch::new();
+    let mut rows = Vec::new();
+    for row in start..end {
         let level = payload.lvls.get(row).copied().unwrap_or(0);
         let minute = payload.minutes.get(row).copied().unwrap_or(255);
         let pid = payload.pids.get(row).copied().unwrap_or(-1);
@@ -822,51 +1160,104 @@ fn scan_inner(
             pid,
             tid,
             tag_id,
-            tag_hits.as_ref(),
-            marked_snapshot.as_ref(),
-            crash_hits.as_ref(),
+            prescreen.tag_hits,
+            prescreen.marked,
+            prescreen.crash,
         ) {
             continue;
         }
         if let Some(msg) = &filter.msg {
-            let hit = if msg.always_true {
-                true
-            } else {
-                if encoding == Encoding::Utf8 {
-                    // `Utf8` 保持既有「从正文起点只读切片」路径与 lossy 口径。
-                    let (start, len) = body_range(payload, row);
-                    if len == 0 {
-                        msg.matches(&[])
-                    } else {
-                        let body = reader
-                            .read(start, len, doc_end)
-                            .map_err(|e| io_error(display.to_string(), &e))?;
-                        msg.matches(body)
-                    }
-                } else {
-                    // `Gbk` 的 moff 在归一文本坐标系：整行解码后再裁正文。
-                    let (start, len) = row_span(payload, row);
-                    if len == 0 {
-                        msg.matches(&[])
-                    } else {
-                        let raw = reader
-                            .read(start, len, doc_end)
-                            .map_err(|e| io_error(display.to_string(), &e))?;
-                        let text = encoding.normalize(raw);
-                        let moff = (payload.moff.get(row).copied().unwrap_or(0).max(0) as usize)
-                            .min(text.len());
-                        msg.matches(&text[moff..])
-                    }
-                }
-            };
+            let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
+            let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
+            let moff = payload.moff.get(row).copied().unwrap_or(0).max(0) as usize;
+            let hit = msg_hit(
+                msg,
+                &mut reader,
+                &mut scratch,
+                context.display,
+                context.encoding,
+                context.doc_end,
+                offset,
+                len,
+                moff,
+            )?;
             if hit == msg.exclude {
                 continue;
             }
         }
         rows.push(row as u32);
     }
+    Ok(rows)
+}
 
-    Ok(ResultSet::from_rows(rows, doc_count))
+fn scan_file_parallel(
+    context: &FileScanContext,
+    prescreen: Prescreen,
+    filter: &CompiledFilter,
+    chunk: usize,
+    row_count: usize,
+    threads: usize,
+) -> CoreResult<Vec<u32>> {
+    let ranges = block_ranges(0, row_count as u64, threads);
+    let parts = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranges.len());
+        for &(start, end) in &ranges {
+            handles.push(scope.spawn(move || {
+                let mut stats = ReadStats::default();
+                scan_file_range(
+                    context,
+                    &prescreen,
+                    filter,
+                    chunk,
+                    start as usize,
+                    end as usize,
+                    &mut stats,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|_| Err(CoreError::new(PANIC))))
+            .collect::<Vec<_>>()
+    });
+    merge_parts(parts)
+}
+
+/// 正文命中判定：两条扫描路径共用同一回读与匹配口径。
+#[allow(clippy::too_many_arguments)]
+fn msg_hit(
+    msg: &CompiledMsg,
+    reader: &mut ChunkReader<'_>,
+    scratch: &mut MatchScratch,
+    display: &str,
+    encoding: Encoding,
+    doc_end: u64,
+    offset: u64,
+    len: usize,
+    moff: usize,
+) -> CoreResult<bool> {
+    if msg.always_true {
+        return Ok(true);
+    }
+    if len == 0 {
+        return Ok(msg.matches_with(&[], scratch));
+    }
+    if encoding == Encoding::Utf8 {
+        // `Utf8` 保持既有「从正文起点只读切片」路径与 lossy 口径。
+        let moff = moff.min(len);
+        let body = reader
+            .read(offset.saturating_add(moff as u64), len - moff, doc_end)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        Ok(msg.matches_with(body, scratch))
+    } else {
+        // `Gbk` 的 moff 在归一文本坐标系：整行解码后再裁正文。
+        let raw = reader
+            .read(offset, len, doc_end)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        let text = encoding.normalize(raw);
+        let moff = moff.min(text.len());
+        Ok(msg.matches_with(&text[moff..], scratch))
+    }
 }
 
 fn doc_end(payload: &Payload) -> u64 {
@@ -877,20 +1268,6 @@ fn doc_end(payload: &Payload) -> u64 {
         end = end.max(offset.saturating_add(len));
     }
     end
-}
-
-fn body_range(payload: &Payload, row: usize) -> (u64, usize) {
-    let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
-    let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
-    let moff = payload.moff.get(row).copied().unwrap_or(0).max(0) as usize;
-    let moff = moff.min(len);
-    (offset.saturating_add(moff as u64), len - moff)
-}
-
-fn row_span(payload: &Payload, row: usize) -> (u64, usize) {
-    let offset = payload.offs.get(row).copied().unwrap_or(0).max(0) as u64;
-    let len = payload.lens.get(row).copied().unwrap_or(0).max(0) as usize;
-    (offset, len)
 }
 
 #[derive(Default)]
@@ -988,6 +1365,41 @@ fn scan_with_chunk_stats(
         &mut stats,
     );
     (result, stats)
+}
+
+#[cfg(test)]
+fn scan_with_threads(
+    payload: &Payload,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    threads: usize,
+    chunk: usize,
+) -> CoreResult<ResultSet> {
+    let mut stats = ReadStats::default();
+    scan_inner_with_threads(
+        payload,
+        file,
+        display,
+        filter,
+        None,
+        Encoding::Utf8,
+        chunk,
+        &mut stats,
+        Some(threads),
+    )
+}
+
+#[cfg(test)]
+fn scan_live_with_threads(
+    snapshot: &crate::segment::LiveSnapshot,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    encoding: Encoding,
+    threads: Option<usize>,
+) -> CoreResult<Vec<u32>> {
+    scan_live_from_with_threads(snapshot, 0, file, display, filter, encoding, threads)
 }
 
 #[cfg(test)]
@@ -1906,6 +2318,87 @@ mod tests {
     }
 
     #[test]
+    fn filter_parallel_matches_serial() {
+        let lines: Vec<String> = (0..50)
+            .map(|i| {
+                let body = if i % 4 == 0 {
+                    format!("error {i}")
+                } else {
+                    format!("ok {i}")
+                };
+                format!("11-14 12:00:{:02}.000  100  200 I Tag: {body}", i % 60)
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let data = lines_data(&refs);
+        let (tf, payload) = fixture("parallel", &data);
+        for json in [
+            r#"{"msg":{"values":["error"]}}"#,
+            r#"{"msg":{"values":["error","ok"],"op":"and"}}"#,
+            r#"{"msg":{"values":["error","0"],"op":"and"}}"#,
+            r#"{"msg":{"values":["ERROR"],"case":false}}"#,
+        ] {
+            let filter = compile(json);
+            let serial = rows(&scan(&payload, tf.file(), "parallel", &filter).unwrap());
+            for threads in [1usize, 2, 3, 16] {
+                for chunk in [1usize, DEFAULT_CHUNK_BYTES] {
+                    let set = scan_with_threads(
+                        &payload,
+                        tf.file(),
+                        "parallel",
+                        &filter,
+                        threads,
+                        chunk,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        rows(&set),
+                        serial,
+                        "{json} threads={threads} chunk={chunk}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filter_parallel_error_is_deterministic() {
+        let lines: Vec<String> = (0..8)
+            .map(|i| format!("11-14 12:00:00.000  100  200 I Tag: needle {i}"))
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let data = lines_data(&refs);
+        let (tf, payload) = fixture("parallel-error", &data);
+        let cut = body_start(&payload, 7) + 1;
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(tf.path())
+                .unwrap();
+            file.set_len(cut).unwrap();
+        }
+        let filter = compile(r#"{"msg":{"values":["needle"]}}"#);
+        let mut baseline = None;
+        for _ in 0..5 {
+            let err = scan_with_threads(
+                &payload,
+                tf.file(),
+                "parallel-error.log",
+                &filter,
+                4,
+                1,
+            )
+            .err()
+            .expect("expected IO error");
+            assert_eq!(err.code, IO_ERROR);
+            match &baseline {
+                None => baseline = Some(err.params.clone()),
+                Some(first) => assert_eq!(first, &err.params),
+            }
+        }
+    }
+
+    #[test]
     fn filter_structured_only_skips_text_read() {
         let payload = cols(&[3; 3], &[100, 200, 100], &[1; 3], &[0; 3], &[-1; 3], &[]);
         let filter = compile(r#"{"pids":{"values":[100]}}"#);
@@ -2092,6 +2585,31 @@ mod tests {
         assert_eq!(rows(&set), vec![0]);
     }
 
+    #[test]
+    fn filter_msg_automaton_fallback_matches() {
+        let data = lines_data(&[
+            "11-14 12:00:00.000  100  200 I Tag: Alpha",
+            "11-14 12:00:01.000  100  200 I Tag: beta",
+            "11-14 12:00:02.000  100  200 I Tag: ÄÖÜ",
+            "11-14 12:00:03.000  100  200 I Tag: alpha",
+        ]);
+        let (tf, payload) = fixture("automaton-fallback", &data);
+        for json in [
+            r#"{"msg":{"values":["alpha"]}}"#,
+            r#"{"msg":{"values":["alpha"],"case":true}}"#,
+            r#"{"msg":{"values":["alpha","beta"],"op":"or"}}"#,
+            r#"{"msg":{"values":["alpha","beta"],"op":"and"}}"#,
+            r#"{"msg":{"values":["äöü"]}}"#,
+        ] {
+            let filter = compile(json);
+            let automaton = rows(&scan(&payload, tf.file(), "automaton", &filter).unwrap());
+            let mut legacy = filter.clone();
+            legacy.msg.as_mut().unwrap().matcher = MsgMatcher::Legacy;
+            let fallback = rows(&scan(&payload, tf.file(), "legacy", &legacy).unwrap());
+            assert_eq!(automaton, fallback, "{json}");
+        }
+    }
+
     // GBK 字面量行：「标签」= B1 EA C7 A9，「日志」= C8 D5 D6 BE，「中文」= D6 D0 CE C4。
     fn gbk_fixture(name: &str) -> (TestFile, Payload) {
         let lines: [&[u8]; 3] = [
@@ -2149,6 +2667,50 @@ mod tests {
         let filter = compile(r#"{"msg":{"values":["start","failed"],"op":"and"}}"#);
         assert_eq!(
             rows(&scan(&payload, tf.file(), "and", &filter).unwrap()),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn filter_msg_and_overlapping_needles() {
+        let data = lines_data(&[
+            "11-14 12:00:00.000  100  200 I Tag: aaa",
+            "11-14 12:00:01.000  100  200 I Tag: bbb",
+        ]);
+        let (tf, payload) = fixture("and-overlap", &data);
+        let filter = compile(r#"{"msg":{"values":["aa","a"],"op":"and"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "and-overlap", &filter).unwrap()),
+            vec![0]
+        );
+        // 长模式吞掉短模式的重叠位置时仍须两词都算命中。
+        let nested = compile(r#"{"msg":{"values":["abc","bcd"],"op":"and"}}"#);
+        let nested_data = lines_data(&[
+            "11-14 12:00:00.000  100  200 I Tag: abcd",
+            "11-14 12:00:01.000  100  200 I Tag: abc",
+        ]);
+        let (nested_tf, nested_payload) = fixture("and-nested", &nested_data);
+        assert_eq!(
+            rows(&scan(&nested_payload, nested_tf.file(), "and-nested", &nested).unwrap()),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn filter_msg_and_duplicate_needles() {
+        let data = lines_data(&[
+            "11-14 12:00:00.000  100  200 I Tag: A",
+            "11-14 12:00:01.000  100  200 I Tag: b",
+        ]);
+        let (tf, payload) = fixture("and-duplicate", &data);
+        let insensitive = compile(r#"{"msg":{"values":["A","a"],"op":"and"}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "and-duplicate", &insensitive).unwrap()),
+            vec![0]
+        );
+        let sensitive = compile(r#"{"msg":{"values":["A","A"],"op":"and","case":true}}"#);
+        assert_eq!(
+            rows(&scan(&payload, tf.file(), "and-duplicate", &sensitive).unwrap()),
             vec![0]
         );
     }
@@ -2560,6 +3122,49 @@ mod tests {
             &LIVE_LINES,
             r#"{"msg":{"mode":"regex","values":["ERR.R"],"case":false}}"#,
         );
+    }
+
+    #[test]
+    fn live_filter_parallel_matches_serial() {
+        let lines: Vec<String> = (0..40)
+            .map(|i| {
+                let body = if i % 5 == 0 {
+                    format!("error {i}")
+                } else {
+                    format!("ok {i}")
+                };
+                format!("11-14 12:00:{:02}.000  100  200 I Alpha: {body}", i % 60)
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let data = lines_data(&refs);
+        let (tf, payload) = fixture("live-parallel", &data);
+        let snapshot = live_snapshot(&data);
+        for json in [
+            r#"{"msg":{"values":["error"]}}"#,
+            r#"{"msg":{"values":["error","Alpha"],"op":"and"}}"#,
+        ] {
+            let filter = compile(json);
+            let serial =
+                super::scan_live(&snapshot, tf.file(), "live", &filter, Encoding::Utf8).unwrap();
+            for threads in [1usize, 2, 3, 16] {
+                let hits = super::scan_live_with_threads(
+                    &snapshot,
+                    tf.file(),
+                    "live",
+                    &filter,
+                    Encoding::Utf8,
+                    Some(threads),
+                )
+                .unwrap();
+                assert_eq!(hits, serial, "{json} threads={threads}");
+            }
+            assert_eq!(
+                rows(&scan(&payload, tf.file(), "live", &filter).unwrap()),
+                serial,
+                "{json}"
+            );
+        }
     }
 
     #[path = "../../filter_regex_tests.rs"]

@@ -780,9 +780,17 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **801/801**（串行，2026-12-05；`--workspace` 口径：core 755 + cabi 46，
+「串行口径 N 条」。本机实测：Rust UT **807/807**（串行，2026-12-05；`--workspace` 口径：core 761 + cabi 46，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-05
 随主仓 en-US 全量复跑通过）。
+
+> 2026-12-05 **filter-scan-perf**：Rust UT 801 → **807**（+6，全在 core 的 `filter::tests`：
+> 自动机 `And` 重叠命中 `filter_msg_and_overlapping_needles`、重复/折叠等价词计数
+> `filter_msg_and_duplicate_needles`、强制回退等价 `filter_msg_automaton_fallback_matches`、
+> 并行与串行结果一致 `filter_parallel_matches_serial`、并行错误确定性
+> `filter_parallel_error_is_deterministic`、采集快照并行一致 `live_filter_parallel_matches_serial`）。
+> 性能对拍（release）：37 MB core 中位 **39.6 ms**（目标 < 61）、1.1 GB core 中位 **830.6 ms**（目标 < 1375）；
+> 装载行数与命中数与 C# 对拍一致。行为契约不变（`skip_specs`）；C# / Next / MCP 零改动。串行实测 **807/807**。
 
 > 2026-12-05 **取消不落盘完整侧车（R16）**：Rust UT 799 → **801**（+2，core：
 > `cancel_at_load_completion_skips_sidecar_flush`——装载成功与发布 `Loaded` 之间取消，不得落盘侧车；
