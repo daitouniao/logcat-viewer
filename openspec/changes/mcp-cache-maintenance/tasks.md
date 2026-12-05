@@ -49,12 +49,15 @@
 - [x] 7.1 `docs/TESTING.md`：更新 MCP 用例数（184 → 201，按实测口径）与新增用例的说明；Node 下限口径与 `mcp/package.json` 的 `>=22.6.0` 对齐（原写「≥20」）
 - [x] 7.2 `mcp/README.md`：补「缓存与配置落位」小节（部署目录内 `cache/` 与 `config.json`、临时产物在系统临时目录、容量上限与可选项、`LOGCAT_MCP_CACHE_DIR` 覆盖、启动维护行为）
 - [x] 7.3 `openspec validate mcp-cache-maintenance --strict` 通过
-- [ ] 7.4 wt 合入目标分支：`git merge wt/mcp-cache-maintenance` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` 通过、合入提交在位
+- [x] 7.4 wt 合入目标分支：`git merge wt/mcp-cache-maintenance` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` **201/201 通过**，合入提交 `3b5c528` + 合并提交 `5a9f312` 在位
 
 ## Workflow follow-up
 
-- 部署：本 change 改动 `mcp/`，apply 完成后即从 wt 部署（不必等 wt 合入）——备份原 `dist/` 为 `dist.bak-YYYYMMDD`，同步 wt 构建产物到 `D:\06.install\LogcatUse\logcat-mcp\`，冒烟须显式断言：工具清单齐全、新增的缓存/配置解析与维护诊断在位、配置文件读取生效（沿 `mcp-tool-docs-sync` 的 D6 惯例，不只做进程能起的冒烟）。
+- 部署（本 change 改动 `mcp/`，已从 wt 部署，apply 完成后即部署、未等合入）：
+  - 备份：原 `dist/` 已备份为部署目录下的 `dist.bak-20261205-202051`（76 个文件）；既有 `dist.bak-20261203` 保留未动。
+  - 同步：wt 的 `mcp/dist` 产物已逐文件同步到部署目录 `D:\06.install\LogcatUse\logcat-mcp\dist\`（92 个文件）。
+  - 冒烟（显式断言，非仅「进程能起」）：工具清单齐全（7 个：`context` / `export` / `info` / `list` / `marks` / `rows` / `search`）；文档打开成功；维护清理了预置的损坏条目与 `.tmp-` 残留（`removedCorrupt=1 removedTempWrites=1 freedBytes=26`）；维护诊断写标准错误且不出现在标准输出；标准输出仍只有协议消息；配置文件读取生效（合法取值被采用、非法字段单独回落并各记一条诊断）。全部通过。
+  - 引擎 dll：本 change 未动 `crates/`，部署**未**同步 `vendor/logcore.dll`（沿用部署副本既有版本）。
 - 旧缓存目录：不再使用，不做迁移脚本；用户已手工删除。
-- 引擎 dll：本 change 未动 `crates/`，部署无需同步 `vendor/logcore.dll`。
 - 归档顺序：本 change 归档后，`openspec/specs/mcp/cache-maintenance/` 成为该能力的权威描述；`mcp-crash-stats` 与本 change 无覆盖冲突（前者加分析工具，后者管缓存与维护）。
-- core 侧未做项（另记）：「取消打开仍落盘完整侧车」的 core 侧泄漏（笔记 `2026-12-05-OPEN-ISSUES-OWNERSHIP.md` O5 次因）；本 change 的维护只清理已落盘的残留，不阻止新的产生。
+- core 侧未做项（另记）：core 侧「取消打开仍落盘完整侧车」的泄漏已在 `50d6fb7`（fix(logcore): 取消装载不再落盘完整侧车）修复，与本 change 互补——本 change 的维护负责清理已落盘的残留。
