@@ -14,11 +14,13 @@
 
 **成熟度：检索面稳定（~85%），分析面 0%，运维面不足。** 工具面 7 个（`info` / `list` / `search` / `rows` / `context` / `export` / `marks`），契约版本 0.2.0；177 条测试，含 50 条真实 dll 门控 e2e。已有边界设计较扎实：显式绝对路径、只读源文件、导出是唯一写盘原语且默认不覆盖、分页/上下文上限、正则线性时间、进度与取消通道、错误信封统一。
 
-**主要能力缺口**：`crashes` / `summarize` 未实现（在途 `mcp-crash-stats` 0/17）；未接 `logcore_startup_maintain`，缓存无上限（实测 267 文件 / 3360.5 MB）；错误映射丢 `field`、`osError` 类型判错、缺引擎码 21；`list` 的 `path` 不在 schema；`tools/list` 不通告 `outputSchema`/`annotations`；多文档、关闭文档、扫描进度/取消、worker 崩溃恢复均缺。
+**主要能力缺口**：`crashes` / `summarize` 未实现（在途 `mcp-crash-stats` 0/17）；错误映射丢 `field`、`osError` 类型判错、缺引擎码 21；`list` 的 `path` 不在 schema；`tools/list` 不通告 `outputSchema`/`annotations`；多文档、关闭文档、扫描进度/取消、worker 崩溃恢复均缺。
+
+> **2026-12-05 更新**：`mcp-cache-maintain` 已归档（规范 `mcp/cache-maintenance`）——M12 落地：MCP 接入 `logcore_startup_maintain`（可选符号方式，绑定表已引入「必需/可选」区分，M17 的机制部分随之完成），缓存与配置改落 MCP 自身部署目录（`logcat-mcp/cache` 与 `logcat-mcp/config.json`），临时产物仍在系统临时目录；启动维护在首次打开文档前执行一次，失败不阻断数据访问。旧的 `%LOCALAPPDATA%\logcat-mcp\cache`（实测曾达 4243.6 MB）不再使用，用户已手工删除，无迁移。§5 Q2 已由本次实现拍板为「乙（可选符号）」。
 
 与 MCP 相关的优先事项（跨线排序见 §4）：
-1. `logcore_startup_maintain` + 测试缓存目录隔离（M12，O5）——立即止住 GB 级缓存增长；
-2. 错误映射补齐 `field`/`osError`/码 21（M3 + 两处新发现）——纯展示层，成本极小；
+1. ~~`logcore_startup_maintain` + 测试缓存目录隔离（M12，O5）~~——**已落地**（见上，change `mcp-cache-maintenance`）；
+2. 错误映射补齐 `field`/`osError`/码 21（M3 + 两处新发现）——纯展示层，成本极小（`field` 一项已由 `mcp-error-field-mapping` 覆盖，`osError` 类型判错与码 21 仍待做）；
 3. `list` 补 `path` 与 descriptor 元信息（M1）；
 4. `tools/list` 通告 `outputSchema`/`annotations`（M18）；
 5. 落 `mcp-crash-stats`（M7）——但须先有 core 的 R1，否则「只看崩溃」退化为全量扫描。
@@ -102,7 +104,7 @@ CI（`.github/workflows/ci.yml`）MCP 作业按 Node 22/26 双版本跑；Node �
 
 | # | 方向 | 价值 | 证据 | 成本 | core 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| M12 | 接 `logcore_startup_maintain`（启动清理 + 容量上限）+ 缓存目录环境变量覆盖；测试全部隔离到临时缓存 | 止住 3360.5 MB 级增长；跑测不再污染真实缓存 | `mcp/src` 无 maintain；`binding.ts:71-126`；`crates/cabi/src/lib.rs:668`；`maintain.rs:25-26`；`server.ts:62-68` | 小-中 | 否（需先定绑定策略） |
+| M12 | 接 `logcore_startup_maintain`（启动清理 + 容量上限）+ 缓存目录环境变量覆盖；测试全部隔离到临时缓存 | 止住 3360.5 MB 级增长；跑测不再污染真实缓存 | **已落地**（change `mcp-cache-maintenance`，规范 `mcp/cache-maintenance`）：缓存与配置落部署目录，维护在首次打开前执行一次 | 已完成 | 否（绑定策略已定为可选符号） |
 | M13 | worker 崩溃恢复 + 请求超时 | worker 退出后数据面当前永久不可用；打开循环无超时 | `engine.ts:52-57,67-77`；`manager.ts:291-332` | 中 | 否 |
 | M14 | 会话级串行化/代次守卫 | 并发 `list` 与 `rows`/`export` 时旧 slot 可能被关闭 | `manager.ts:111-112,151-160`；无并发测试 | 中 | 否 |
 | M15 | 结构化 stderr 诊断日志（级别/开关：dll 路径、缓存、打开耗时、错误码、worker 生命周期） | 排障从「一行 starting」变成可定位 | `index.ts:19-20`；`shutdown.ts:24-29` | 小 | 否 |

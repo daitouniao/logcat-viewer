@@ -27,7 +27,7 @@
 | **O2** | 崩溃类别由「头行向后 3 行窗口」判定，窗口内他行类别外溢到头行 | ✅ | — | ✅ | **core 改动 + 规范澄清**（`logcore/paging` 崩溃摘要归属语义） |
 | **O3** | 首读缺崩溃字段 | ⚠️ 待定位 | ⚠️ 门禁已有 | — | **未复现**，列观察项；MCP 侧门禁已存在，无需改 |
 | **O4** | 越界标记错误未字段化（`engine code 6 InvalidArg` 丢 `field`） | — | ✅ | — | **纯 mcp 改动**：引擎已带 `field=row`，是 MCP 映射把它丢了 |
-| **O5** | 缓存无回收，3360 MB / 266 文件 | ⚠️ 次因 | ✅ 主因 | — | **主因在 mcp 未接入 core 已有的维护原语**；次因（取消仍落盘完整侧车）在 core |
+| **O5** | 缓存无回收，3360 MB / 266 文件 | ⚠️ 次因 | ✅ 主因 | — | **已解决（2026-12-05）**：主因在 mcp 未接入 core 已有的维护原语（由 `mcp-cache-maintenance` 落地：可选符号接入 + 首次打开前维护 + 缓存改落部署目录）；次因（取消仍落盘完整侧车）在 core（由 `50d6fb7` 修复） |
 | **O6** | 导出统一 LF | ⚠️ 若要改 | — | ⚠️ 若要改 | **既定行为（有测试守护）**；默认不改，改则 core + `logcore/export` 规范 |
 | **O7** | 单文档驻留，切文档后旧 docId 失效 | — | — | — | **无需改**（既定设计） |
 | **O8** | 崩溃类别枚举化（`u8` → 类型） | ✅ | ⚠️ 对照表 | ⚠️ | **core 为主**（R1），MCP 对照表随之同步 |
@@ -71,9 +71,11 @@
 - 归属：**mcp**。改 `mcp/src/logcore/codes.ts` default 分支，把 `params.field` 纳入文案（形如 `Invalid argument: row`）；同步 `mcp/src/logcore/codes.ts` 的单测与描述断言。
 - **core 无需改**（引擎信息已足）；**规范**：`mcp/log-access` 的错误文案一致性是否需明写，待定（可选，不强制）。
 
-### O5 缓存泄漏 —— 主因在 mcp（未接入已有原语），次因在 core
+### O5 缓存泄漏 —— 主因已在 mcp 侧解决（2026-12-05），次因已在 core 侧修复
 
 **这是本轮归属判定中最重要的一条反转：core 早已提供维护能力，缺的是 MCP 侧接入。**
+
+> **2026-12-05 更新**：MCP 侧主因已解决——change `mcp-cache-maintenance` 归档（规范 `mcp/cache-maintenance`）：MCP 以「可选符号」方式接入 `logcore_startup_maintain`，并在首次打开文档前执行一次启动维护；缓存与配置同时改落 MCP 自身部署目录（`logcat-mcp/cache`），旧的 `%LOCALAPPDATA%\logcat-mcp\cache`（实测曾达 4243.6 MB）不再使用、无迁移。core 侧次因（取消打开仍落盘完整侧车）已由 `50d6fb7`（fix(logcore): 取消装载不再落盘完整侧车）修复。下文为当时的判定原文，保留作决策依据。
 
 - core 已有原语：`crates/cabi/src/lib.rs:667` 导出 `logcore_startup_maintain(request{cacheDir, tempDir, entryLimitBytes?, dirLimitBytes?})`；实现 `crates/core/src/maintain.rs:102-186`：
   - 删除含 `.tmp-` 的临时写入残留（`maintain.rs:132-140`）；
