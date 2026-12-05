@@ -75,6 +75,8 @@
         <MenuItem Header="{loc:Loc Key=Capture.SaveAs}" Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportSelected}" Click="OnExportSelectedClick" IsEnabled="{Binding CanExportSelection}" />
+        <Separator />
+        <MenuItem Header="{loc:Loc Key=Menu.StatsCrash}" Click="OnStatsClick" IsEnabled="{Binding StatsEnabled}" />
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Language}">
         <MenuItem Header="{loc:Loc Key=Lang.Zh}" Tag="zh-CN" Click="OnLanguageClick" />

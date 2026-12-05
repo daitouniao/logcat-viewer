@@ -20,11 +20,21 @@ public interface IQueryPageSource
     LogcorePage GetPageBackward(long end, int count);
 }
 
+/// <summary>统计弹窗可用的查询读面：分布聚合与崩溃事件清单（JSON 文本协议）。</summary>
+public interface IQueryStatsSource
+{
+    /// <summary>分布聚合；失败抛异常，仅文件源查询可用。</summary>
+    string Aggregate(string requestJson);
+
+    /// <summary>崩溃事件清单；失败抛异常，仅文件源查询可用。</summary>
+    string Crashes(string requestJson);
+}
+
 /// <summary>
 /// 查询句柄（design D2）：开启时已固化结果集，之后只读；与源句柄解耦，
 /// 源关闭后仍读开启时的装载内容。实例内独立串行门，不与源句柄的取页门互相嵌套。
 /// </summary>
-public sealed class LogcoreQuery : IQueryPageSource, IDisposable
+public sealed class LogcoreQuery : IQueryPageSource, IQueryStatsSource, IDisposable
 {
     readonly Exports _native;
     readonly SemaphoreSlim _gate = new(1, 1);
@@ -100,6 +110,54 @@ public sealed class LogcoreQuery : IQueryPageSource, IDisposable
             {
                 _native.FreePage(buffer, length);
             }
+        }
+    }
+
+    /// <summary>
+    /// 分布聚合：请求与响应均为 JSON 文本（契约见 logcore/aggregation）。
+    /// 失败抛 <see cref="LogcoreException"/>；仅文件源查询可用。
+    /// </summary>
+    public string Aggregate(string requestJson)
+    {
+        var text = Marshal.StringToCoTaskMemUTF8(requestJson);
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                var code = _native.QueryAggregate(Handle, text, out var json);
+                LogcoreSource.ThrowIfError(_native, code);
+                return LogcoreJson.Take(_native, json);
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
+        }
+    }
+
+    /// <summary>
+    /// 崩溃事件清单：请求与响应均为 JSON 文本（契约见 logcore/aggregation）。
+    /// 失败抛 <see cref="LogcoreException"/>；仅文件源查询可用。
+    /// </summary>
+    public string Crashes(string requestJson)
+    {
+        var text = Marshal.StringToCoTaskMemUTF8(requestJson);
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                var code = _native.QueryCrashes(Handle, text, out var json);
+                LogcoreSource.ThrowIfError(_native, code);
+                return LogcoreJson.Take(_native, json);
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
         }
     }
 

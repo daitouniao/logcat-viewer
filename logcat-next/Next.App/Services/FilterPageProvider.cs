@@ -74,6 +74,9 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
         }
     }
 
+    /// <summary>文档行号 → 结果集视图行号（崩溃条目定位用）；委托底层查询的最近命中解析。</summary>
+    public long? ResolveDocRow(long docRow) => _query.Resolve(docRow);
+
     public LogcorePageRow? TryGetRow(long index)
     {
         if (index < 0 || (ulong)index >= _hitCount)

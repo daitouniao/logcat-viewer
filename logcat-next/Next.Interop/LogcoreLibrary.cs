@@ -31,6 +31,7 @@ public static class LogcoreLibrary
     public delegate int QueryRowCountFn(IntPtr query, out ulong rows);
     public delegate int QueryResolveFn(IntPtr query, long docRow, out long resolvedDocRow);
     public delegate int QueryPageFn(IntPtr query, long start, long count, out IntPtr buffer, out UIntPtr length);
+    public delegate int QueryJsonFn(IntPtr query, IntPtr request, out IntPtr json);
     public delegate int FreeQueryFn(IntPtr query);
     public delegate int QueryExportFn(IntPtr query, IntPtr path, int overwrite, out IntPtr job);
     public delegate int ExportPollEventsFn(IntPtr job, out IntPtr json);
@@ -178,6 +179,8 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.QueryResolveFn QueryResolve { get; }
     public LogcoreLibrary.QueryPageFn QueryPage { get; }
     public LogcoreLibrary.QueryPageFn QueryPageBackward { get; }
+    public LogcoreLibrary.QueryJsonFn QueryAggregate { get; }
+    public LogcoreLibrary.QueryJsonFn QueryCrashes { get; }
     public LogcoreLibrary.FreeQueryFn FreeQuery { get; }
     public LogcoreLibrary.QueryExportFn QueryExport { get; }
     public LogcoreLibrary.ExportPollEventsFn ExportPollEvents { get; }
@@ -219,6 +222,8 @@ public sealed class Exports : IDisposable
             QueryResolve = Bind<LogcoreLibrary.QueryResolveFn>("logcore_query_resolve");
             QueryPage = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page");
             QueryPageBackward = Bind<LogcoreLibrary.QueryPageFn>("logcore_query_page_backward");
+            QueryAggregate = Bind<LogcoreLibrary.QueryJsonFn>("logcore_query_aggregate");
+            QueryCrashes = Bind<LogcoreLibrary.QueryJsonFn>("logcore_query_crashes");
             FreeQuery = Bind<LogcoreLibrary.FreeQueryFn>("logcore_free_query");
             QueryExport = Bind<LogcoreLibrary.QueryExportFn>("logcore_query_export");
             ExportPollEvents = Bind<LogcoreLibrary.ExportPollEventsFn>("logcore_export_poll_events");

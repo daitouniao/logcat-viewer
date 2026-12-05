@@ -89,6 +89,13 @@ public sealed class FilterController
     /// <summary>套用本次过滤时的锚点文档行号（空命中时清除回到这里）。</summary>
     public long AppliedAnchorDocRow => _appliedAnchorDocRow;
 
+    /// <summary>
+    /// 当前生效口径的查询载荷（统计弹窗用）：过滤生效时为已生效条件的载荷，
+    /// 未过滤为 null（等价于全量文档）。与输入框原文解耦——统计跟随已生效口径。
+    /// </summary>
+    public string? ScopePayload =>
+        IsActive && _appliedConditions is { } conditions ? conditions.BuildPayload() : null;
+
     /// <summary>取走待执行的滚动目标（视图行号），取后清空。</summary>
     public long? ConsumeScrollRow()
     {

@@ -1,6 +1,6 @@
 # 单元测试与覆盖率实操指南
 
-> 最后更新：2026-12-05
+> 最后更新：2026-12-06
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 > **CI 语言环境陷阱**（本地全绿、推送就红）见 §3.4。
@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **next-stats-crash-panel**：Next.Tests 479 → **505**（+26：`StatsInteropTests` 3 条——四维聚合 roundtrip、崩溃类别越界拒绝、非法维度拒绝；`StatsQueryTests` 4 条——口径载荷传递与请求形状、全量口径空条件、成功 / 失败路径句柄释放、解析容错；`StatsPanelVmTests` 12 条——维度切换重取、级别字母映射、截断提示、缺失项独立呈现、空态与失败占位重试、latest-wins 丢弃过期结果、口径标注、崩溃清单列与总数、缺失字段留空、类别多选筛选、未知编码呈现原始编码、未知编码不可筛选；`StatsGateTests` 7 条——入口逐态门控、口径版本随过滤生效 / 清除递增、全量与过滤视图定位、无文档定位提示、文档挂载触发口径版本、统计文案键双语在位）。实测 Next.Tests **512/512**（zh 区域全绿；总数含此前归档 change 未及登记的增量，如 next-drag-drop-open 的 5 条）；互操作 roundtrip 前置 cargo build 的 debug dll。MCP 未改动；覆盖率未重采。
+>
 > 2026-12-05 **logcore-capture-marks**：Rust UT 807 → **817**（+10：`state` 1 条——采集三态七种标记操作逐态放行；`source_tests` 9 条——启动集合为空、已发布行数越界与未发布行拒绝、追加不改已标记行号、批量位读反映实时、采集查询页标记恒未标记、清空重开 / 失败丢弃、提升保留且不写 `.lcm`；同时把采集态「标记仍拒」的既有断言改为放行）。Next.Tests 474 → **479**（+5：`CaptureAvailabilityTests` 采集期标记可切换、仅看标记仍禁用、按实时标记位渲染、全量视图导航可用 / 过滤视图拒绝、提升后标记保留）。实测 Rust **817 passed**（2 ignored，已知跳过类别）、Next.Tests **479/479**、主仓 en-US **932/932** 全绿；MCP 未改动；覆盖率未重采。
 >
 > 2026-12-05 **next-ui-polish**：Next.Tests 457 → **474**（+17：`LogRowLevelColorTests` 3 条整行级别色决策与双主题 token；`CaptureSelectionPaintTests` 4 条页未就绪选中绘制决策；`RecentFilesMenuTests` 2 条显示上限 120 与规模上限不变；`SaveAsMenuPlacementTests` 3 条另存为 File 菜单绑定与工具栏零入口；`DevicePickerLayoutTests` 1 条设备列表宽度与右对齐；`CaptureFilterCountTests` 4 条采集切过滤计数复位、只增不减、Applied 不回写与文件视图边界）。实测 Next.Tests **474/474**、主仓 en-US **932/932** 全绿；覆盖率未重采。
