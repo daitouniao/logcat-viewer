@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 
 import { ToolError } from '../tool-error.js';
 import { ToolErrorCode } from '../contract.js';
+import type { MaintainStats } from './binding.js';
 
 interface PendingRequest {
   resolve(value: unknown): void;
@@ -183,6 +184,16 @@ export class LogcoreEngine {
   /** export_free：作业槽位收回；释放即取消并等待写盘停止；幂等。 */
   exportFree(jobSlot: number): Promise<void> {
     return this.call<void>('exportFree', { jobSlot });
+  }
+
+  /**
+   * 启动维护（可选能力，design D3）。
+   *
+   * 引擎未提供维护原语时返回 null（调用方按「跳过」处理）；调用失败抛带码
+   * ToolError（映射在 worker 内完成）。
+   */
+  startupMaintain(requestJson: string): Promise<MaintainStats | null> {
+    return this.call<MaintainStats | null>('startupMaintain', { requestJson });
   }
 
   /** 引擎是否可用（只探测一次，结果缓存）。 */

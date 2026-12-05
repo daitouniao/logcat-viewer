@@ -13,6 +13,9 @@ import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS } from '../tools/rows.js';
 import { CRASH_KIND_UNKNOWN, crashKindName } from '../logcore/crash-kind.js';
 import { invalidArgumentMessage } from '../logcore/codes.js';
+import { maintainDiagnostic, runStartupMaintain } from '../logcore/maintain.js';
+import type { MaintainLimits } from '../logcore/maintain-request.js';
+import { reportDiagnostic } from '../diagnostics.js';
 import type { LogcoreEngine } from '../logcore/engine.js';
 
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
@@ -126,11 +129,15 @@ export class DocumentManager {
   private nextDocNumber = 1;
   /** 打开互斥：并发打开/重建请求排队，杜绝双打开竞态（design D8）。 */
   private openQueue: Promise<unknown> = Promise.resolve();
+  /** 启动维护：同进程至多执行一次（design D4）。 */
+  private maintainPromise: Promise<void> | null = null;
 
   constructor(
     private readonly engine: LogcoreEngine,
     private readonly tempDir: string,
     private readonly cacheDir: string,
+    /** 缓存容量上限（配置文件覆盖；缺省用 core 默认）。 */
+    private readonly maintainLimits: MaintainLimits = {},
   ) {}
 
   /** 当前驻留文档元信息；无驻留返回 null。 */
@@ -253,6 +260,8 @@ export class DocumentManager {
   ): Promise<ResidentDoc> {
     this.throwIfCancelled(ctx);
     await this.ensureStorageDirs();
+    // 启动维护在打开动作之前完成（design D4）：避免维护与在用缓存条目重叠。
+    await this.ensureMaintained();
 
     const requestJson = buildRequestJson(path, this.tempDir, this.cacheDir);
     const plan = await this.engine
@@ -384,6 +393,31 @@ export class DocumentManager {
     // 缓存目录不可用必须降级而不是阻断打开（同 C# 先例）：失败只忽略。
     await mkdir(this.tempDir, { recursive: true }).catch(() => undefined);
     await mkdir(this.cacheDir, { recursive: true }).catch(() => undefined);
+  }
+
+  // ── 启动维护（design D4：首次数据访问前一次，失败不阻断） ──
+
+  /**
+   * 执行启动维护（至多一次）。
+   *
+   * 维护是纯后台卫生：引擎未提供该能力、请求被拒或出现未预期错误时，一律
+   * 记标准错误诊断后继续，绝不影响本次数据访问。
+   */
+  private async ensureMaintained(): Promise<void> {
+    if (this.maintainPromise === null) {
+      this.maintainPromise = this.runMaintain();
+    }
+    await this.maintainPromise;
+  }
+
+  /** 维护本体：执行一次维护并记录结果或失败原因（失败不外抛）。 */
+  private async runMaintain(): Promise<void> {
+    const outcome = await runStartupMaintain(this.engine, {
+      cacheDir: this.cacheDir,
+      tempDir: this.tempDir,
+      limits: this.maintainLimits,
+    });
+    reportDiagnostic(maintainDiagnostic(outcome));
   }
 
   // ── 查询面（供工具层调用） ──

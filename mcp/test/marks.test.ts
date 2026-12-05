@@ -96,7 +96,7 @@ before(() => {
   navCacheRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-nav-'));
   emptyRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-empty-'));
   // 导航夹具：预置恢复标记 [3,8,21,37]（与 log-access.test.ts 的 marks e2e 同源口径）。
-  writeMarksSidecar(navPath, path.join(navCacheRoot, 'logcat-mcp', 'cache'), navLineBytes, [3, 8, 21, 37]);
+  writeMarksSidecar(navPath, path.join(navCacheRoot, 'cache'), navLineBytes, [3, 8, 21, 37]);
 });
 
 after(() => {
@@ -334,7 +334,7 @@ describe('marks write e2e', () => {
   it('标记/取消/清空全链路：幂等、可见性、越界拒绝与文件不变', dllGate, async () => {
     const server = startServer({
       LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
-      LOCALAPPDATA: writeCacheRoot,
+      LOGCAT_MCP_CACHE_DIR: path.join(writeCacheRoot, 'cache'),
     });
     try {
       await initialize(server, 1);
@@ -389,7 +389,7 @@ describe('marks navigation e2e', () => {
   it('导航语义：缺省锚点、严格排他、负锚点与越界锚点', dllGate, async () => {
     const server = startServer({
       LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
-      LOCALAPPDATA: navCacheRoot,
+      LOGCAT_MCP_CACHE_DIR: path.join(navCacheRoot, 'cache'),
     });
     try {
       await initialize(server, 1);
@@ -443,7 +443,7 @@ describe('search resolve e2e', () => {
   it('定位语义：缺省锚点、最近结果行、平局取小、越界 clamp、空集', dllGate, async () => {
     const server = startServer({
       LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
-      LOCALAPPDATA: emptyRoot,
+      LOGCAT_MCP_CACHE_DIR: path.join(emptyRoot, 'cache'),
     });
     try {
       await initialize(server, 1);
@@ -498,7 +498,7 @@ describe('marks persistence e2e', () => {
   it('标记变更经引擎落盘侧车；重建后标记集以恢复结果为准', dllGate, async () => {
     const server = startServer({
       LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
-      LOCALAPPDATA: writeCacheRoot,
+      LOGCAT_MCP_CACHE_DIR: path.join(writeCacheRoot, 'cache'),
     });
     try {
       await initialize(server, 1);
@@ -507,7 +507,7 @@ describe('marks persistence e2e', () => {
       assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 8 }));
 
       // 落盘为异步尽力而为：轮询等待侧车出现两条目（design Risks 时序口径）。
-      const sidecar = sidecarPathFor(rebuildPath, path.join(writeCacheRoot, 'logcat-mcp', 'cache'));
+      const sidecar = sidecarPathFor(rebuildPath, path.join(writeCacheRoot, 'cache'));
       const deadline = Date.now() + 10000;
       let entryCount = 0;
       for (;;) {
