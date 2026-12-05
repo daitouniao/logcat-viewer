@@ -30,7 +30,11 @@ export type ListOutput = z.infer<typeof listOutputSchema>;
  * `TOOL_PATH_REQUIRED` 报错（spec 锁定的错误码），不能被 schema 校验拦下。
  * strict 拒绝未知键：挡住调用方拼错参数名后静默失效。
  */
-export const listInputSchema = z.object({ path: z.string().optional() }).strict();
+export const listInputSchema = z
+  .object({
+    path: z.string().optional().describe('要打开的日志文件绝对路径；省略则查询当前驻留文档'),
+  })
+  .strict();
 
 export const listToolTitle = 'Open or inspect the log document';
 

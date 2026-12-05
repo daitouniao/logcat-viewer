@@ -79,6 +79,9 @@ function createInfoTool(server: Server, serverVersion: string): ToolDefinition {
 /** 协议要求的工具输入模式形状：对象的 JSON Schema。 */
 type InputJsonSchema = { [key: string]: unknown; type: 'object' };
 
+/** 协议要求的工具出参模式形状：对象的 JSON Schema。 */
+type OutputJsonSchema = { [key: string]: unknown; type: 'object' };
+
 /**
  * 把工具输入模式转成协议要求的 JSON Schema。
  *
@@ -89,6 +92,24 @@ function toInputJsonSchema(schema: z.ZodType): InputJsonSchema {
   const json = z.toJSONSchema(schema) as { [key: string]: unknown; type?: string };
   if (json.type !== 'object') {
     throw new Error('Tool input schema must describe an object');
+  }
+  return { ...json, type: 'object' };
+}
+
+/**
+ * 把工具出参模式转成协议要求的 JSON Schema。
+ *
+ * 与入参模式的转换同构（同一 `z.toJSONSchema` 路径 + 「根必须为对象」断言），
+ * 复用工具定义里已持有的出参模式对象，不引入第二套模式来源——避免「列举时
+ * 给客户端看的形状」与「调用时校验用的形状」漂移。
+ *
+ * 转换失败属编程错误，直接抛出而非静默跳过该工具：工具条目缺出参模式会让
+ * 客户端拿到残缺的声明面，静默降级比整体失败更难排查。
+ */
+function toOutputJsonSchema(schema: z.ZodType): OutputJsonSchema {
+  const json = z.toJSONSchema(schema) as { [key: string]: unknown; type?: string };
+  if (json.type !== 'object') {
+    throw new Error('Tool output schema must describe an object');
   }
   return { ...json, type: 'object' };
 }
@@ -132,6 +153,7 @@ export function createServerWithTools(
       title: tool.title,
       description: tool.description,
       inputSchema: toInputJsonSchema(tool.inputSchema),
+      outputSchema: toOutputJsonSchema(tool.outputSchema),
     })),
   }));
 

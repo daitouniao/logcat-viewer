@@ -23,19 +23,28 @@ export const exportOutputSchema = z.object({
 
 export type ExportOutput = z.infer<typeof exportOutputSchema>;
 
-export const exportInputSchema = z.object({
-  /** 文档标识；缺省作用于当前驻留文档。 */
-  doc: z.string().optional(),
-  /** 导出目标文件：必填，绝对路径由引擎受理守卫校验（design D4：宿主不预校验）。 */
-  path: z.string().min(1),
-  /** 目标已存在时是否覆盖；缺省 false（已存在目标未声明覆盖会被拒绝）。 */
-  overwrite: z.boolean().optional(),
-  /**
-   * 匹配条件：与 "search" 的 query 同一形状与有效性口径。省略或空对象 =
-   * 导出全量文档（design D3：本工具不沿用 search 对空条件的拒绝口径）。
-   */
-  filter: logFilterSchema.optional(),
-});
+export const exportInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 导出目标文件：必填，绝对路径由引擎受理守卫校验（design D4：宿主不预校验）。 */
+    path: z
+      .string()
+      .min(1)
+      .describe('导出目标文件路径（必填，绝对路径；绝对路径与受理守卫由引擎校验）'),
+    /** 目标已存在时是否覆盖；缺省 false（已存在目标未声明覆盖会被拒绝）。 */
+    overwrite: z.boolean().optional().describe('目标已存在时是否覆盖；缺省 false（已存在目标未声明覆盖会被拒绝）'),
+    /**
+     * 匹配条件：与 "search" 的 query 同一形状与有效性口径。省略或空对象 =
+     * 导出全量文档（design D3：本工具不沿用 search 对空条件的拒绝口径）。
+     */
+    filter: logFilterSchema
+      .optional()
+      .describe(
+        '匹配条件：形状与 "search" 的 query 一致，原样透传引擎；省略或空对象表示导出全量文档（与 "search" 的空条件拒绝口径不同）',
+      ),
+  })
+  .strict();
 
 export const exportToolTitle = 'Export log rows to a file';
 

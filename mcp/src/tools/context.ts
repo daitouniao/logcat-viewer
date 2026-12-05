@@ -22,16 +22,34 @@ export const contextOutputSchema = z.object({
 
 export type ContextOutput = z.infer<typeof contextOutputSchema>;
 
-export const contextInputSchema = z.object({
-  /** 文档标识；缺省作用于当前驻留文档（与 rows / search 一致）。 */
-  doc: z.string().optional(),
-  /** 锚点行号（1 基，必填，必须不大于文档总行数）。 */
-  anchor: z.number().int().positive(),
-  /** 前窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
-  before: z.number().int().nonnegative().max(MAX_PAGE_ROWS).optional(),
-  /** 后窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
-  after: z.number().int().nonnegative().max(MAX_PAGE_ROWS).optional(),
-});
+export const contextInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档（与 rows / search 一致）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 锚点行号（1 基，必填，必须不大于文档总行数）。 */
+    anchor: z
+      .number()
+      .int()
+      .positive()
+      .describe('锚点行号（1 基，必填，必须不大于文档总行数），窗口以此行为中心'),
+    /** 前窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
+    before: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MAX_PAGE_ROWS)
+      .optional()
+      .describe('前窗行数（锚点之前）；缺省 50，上限 2000，取 0 为该侧不取行；负数非法'),
+    /** 后窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
+    after: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MAX_PAGE_ROWS)
+      .optional()
+      .describe('后窗行数（锚点之后）；缺省 50，上限 2000，取 0 为该侧不取行；负数非法'),
+  })
+  .strict();
 
 export const contextToolTitle = 'Read surrounding rows of an anchor line';
 

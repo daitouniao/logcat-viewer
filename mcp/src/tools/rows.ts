@@ -54,27 +54,50 @@ export const rowsOutputSchema = z.object({
 
 export type RowsOutput = z.infer<typeof rowsOutputSchema>;
 
-export const rowsInputSchema = z.object({
-  /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
-  doc: z.string().optional(),
-  /** 起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法。与 end 互斥。 */
-  start: z.number().int().optional(),
-  /**
-   * 排他终点行号（1 基）；与 start 互斥。返回行集中文档行号小于该终点行的行中
-   * 自终点向前计数的页，页内升序；终点行本身不返回。终点为 1 时返回空页；
-   * 终点越界（大于总行数）时返回行集末段。非整数、0 或负数非法。
-   */
-  end: z.number().int().optional(),
-  /** 页大小；缺省 500，上限 2000，超限拒绝。 */
-  count: z.number().int().positive().max(MAX_PAGE_ROWS).optional(),
-  /**
-   * 过滤条件（形状同 "search" 的 query，按列分键、原样透传）。缺省对全
-   * 文档行分页；携带时对命中行集分页——正向返回文档行号 ≥ start 的前 count
-   * 条命中行（行号锚点语义），反向返回文档行号 < end 的末尾命中行，
-   * "hitCount" 为命中总数。
-   */
-  filter: z.record(z.string(), z.unknown()).optional(),
-});
+export const rowsInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法。与 end 互斥。 */
+    start: z
+      .number()
+      .int()
+      .optional()
+      .describe('起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法；与 end 互斥'),
+    /**
+     * 排他终点行号（1 基）；与 start 互斥。返回行集中文档行号小于该终点行的行中
+     * 自终点向前计数的页，页内升序；终点行本身不返回。终点为 1 时返回空页；
+     * 终点越界（大于总行数）时返回行集末段。非整数、0 或负数非法。
+     */
+    end: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        '排他终点行号（1 基）；与 start 互斥；终点行本身不返回；终点为 1 返回空页；越界时返回行集末段；非整数、0 或负数非法',
+      ),
+    /** 页大小；缺省 500，上限 2000，超限拒绝。 */
+    count: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_PAGE_ROWS)
+      .optional()
+      .describe('页大小；缺省 500，上限 2000，超限按参数错误拒绝'),
+    /**
+     * 过滤条件（形状同 "search" 的 query，按列分键、原样透传）。缺省对全
+     * 文档行分页；携带时对命中行集分页——正向返回文档行号 ≥ start 的前 count
+     * 条命中行（行号锚点语义），反向返回文档行号 < end 的末尾命中行，
+     * "hitCount" 为命中总数。
+     */
+    filter: z
+      .record(z.string(), z.unknown())
+      .optional()
+      .describe(
+        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致，原样透传引擎；缺省对全文档行分页，携带时只对命中行集分页并给出 hitCount',
+      ),
+  })
+  .strict();
 
 export const rowsToolTitle = 'Read log rows with paging';
 
