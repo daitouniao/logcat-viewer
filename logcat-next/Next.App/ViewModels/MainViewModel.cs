@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
@@ -58,6 +59,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
     (long Written, long Total)? _exportProgress;
     CancellationTokenSource? _exportCts;
     bool _hasSelection;
+
+    /// <summary>当前文档源格式（描述符格式轴取值；未打开 / 采集 / 描述符缺省为 logcat）。</summary>
+    string _sourceFormat = NextSettingsService.LogcatFormat;
+
+    /// <summary>当前文档源格式（描述符格式轴取值；未打开 / 采集 / 描述符缺省为 logcat）。</summary>
+    public string SourceFormat => _sourceFormat;
+
+    /// <summary>当前源格式数据列 id 序列（描述符列集去正文列；描述符缺列集回退 logcat）。</summary>
+    IReadOnlyList<string> _dataColumnIds = ColumnLayout.LogcatDataColumns;
+
+    /// <summary>解码警告快照（装载收敛时从描述符带出；非空才提示）。</summary>
+    IReadOnlyList<LogcoreWarning> _decodeWarnings = [];
+
+    /// <summary>最近一次装载完成文案的行数（警告提示段与装载行数同源重建）。</summary>
+    ulong _loadedStatusRows;
+
+    /// <summary>
+    /// 源格式列集落定（装载收敛或回到采集视图）：参数为格式轴取值与数据列 id 序列
+    /// （正文列除外）。窗口据此换列布局、重建表头与过滤行。
+    /// </summary>
+    public event Action<string, IReadOnlyList<string>>? ColumnSetApplied;
 
     /// <summary>
     /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
@@ -149,13 +171,54 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var text = _statusKey is null ? "" : _loc[_statusKey];
             try
             {
-                return _statusArgs.Length == 0 ? text : string.Format(text, _statusArgs);
+                text = _statusArgs.Length == 0 ? text : string.Format(text, _statusArgs);
             }
             catch (FormatException)
             {
-                return text;
+                // 保留模板原文
+            }
+            // 装载完成且携带解码警告：按当前语言在装载文案后追加各已知码的计数提示；
+            // 存快照不存译文，语言切换时随本属性重建。未知码在装载收敛处记诊断日志并忽略。
+            if (_statusKey is "Status.Loaded" or "Status.Empty" && _decodeWarnings.Count > 0)
+            {
+                var warnings = DecodeWarningText();
+                if (warnings.Length > 0)
+                {
+                    text = string.Concat(text, " ", warnings);
+                }
+            }
+            return text;
+        }
+    }
+
+    /// <summary>解码警告段：已知码逐个本地化计数（spec 解码警告呈现）。</summary>
+    string DecodeWarningText()
+    {
+        var parts = new List<string>();
+        foreach (var warning in _decodeWarnings)
+        {
+            var key = warning.Code switch
+            {
+                "DLT_RECORD_SKIPPED" => "Warn.DltRecordSkipped",
+                "DLT_TRUNCATED" => "Warn.DltTruncated",
+                _ => null,
+            };
+            if (key is null)
+            {
+                StartupLog.Write("WARN", $"忽略未知解码警告码：{warning.Code}（{warning.Count}）");
+                continue;
+            }
+            try
+            {
+                parts.Add(string.Format(_loc[key], warning.Count));
+            }
+            catch (FormatException)
+            {
+                // 缺占位符的文案按原文呈现，不中断
+                parts.Add(_loc[key]);
             }
         }
+        return string.Join(" ", parts);
     }
 
     /// <summary>计数区（右端固定）：命中数 / 文档行数 / 本次耗时；未过滤时为空。</summary>
@@ -472,6 +535,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 AllowMultiple = false,
                 Title = _loc["Menu.Open"],
+                // 日志文件过滤项为引导增强；保留所有文件兜底，不改变可打开集合（本 change D6）
+                FileTypeFilter =
+                [
+                    new FilePickerFileType(_loc["Open.FileTypeLog"])
+                    {
+                        Patterns = ["*.log", "*.txt", "*.dlt"],
+                    },
+                    new FilePickerFileType(_loc["Open.FileTypeAll"]) { Patterns = ["*.*"] },
+                ],
             });
         if (files.Count == 0 || files[0].Path is not { } path)
         {
@@ -516,6 +588,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 _openedFilePath = path;
                 _captureFilePath = null;
+                ApplyColumnSet(outcome.Descriptor);
+                _decodeWarnings = outcome.Descriptor.Warnings;
                 TotalRows = rows;
                 if (rows > 0)
                 {
@@ -529,6 +603,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 {
                     SetStatus("Status.Empty");
                 }
+                _loadedStatusRows = rows;
             });
         }
         catch (OperationCanceledException)
@@ -543,13 +618,82 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             // 文件原因的装载失败：移除该最近条目（design D9）；取消与组件不可用不移除
             AppStorage.Settings.RemoveRecentFiles([path]);
-            await SetErrorAsync("Error.LoadFailed", e.CodeName, e.Message);
+            if (e.Code == LogcoreErrorCodes.DltDecodeFailed)
+            {
+                // 解码失败：错误说明指明解码失败与失败位置，不回退通用文案（本 change D7）
+                var offset = e.Params.TryGetValue("offset", out var value)
+                    && value.ValueKind == JsonValueKind.Number
+                    && value.TryGetInt64(out var position)
+                    ? position
+                    : -1;
+                await SetErrorAsync("Error.Load.DltDecodeFailed", offset);
+            }
+            else
+            {
+                await SetErrorAsync("Error.LoadFailed", e.CodeName, e.Message);
+            }
         }
         catch (Exception e)
         {
             AppStorage.Settings.RemoveRecentFiles([path]);
             await SetErrorAsync("Error.OpenFailed", e.Message);
         }
+    }
+
+    /// <summary>
+    /// 按描述符落定源格式与数据列集：呈现顺序沿用界面既有列序（已知列），未知列 id 按
+    /// 声明序追加其后；缺列集或形状不符回退 logcat（spec 列集随源格式）。
+    /// </summary>
+    void ApplyColumnSet(LogcoreDescriptor descriptor)
+    {
+        var format = string.IsNullOrWhiteSpace(descriptor.Format)
+            ? NextSettingsService.LogcatFormat
+            : descriptor.Format;
+        IReadOnlyList<string> dataColumns;
+        try
+        {
+            var declared = descriptor.Columns
+                .Select(c => c.Id)
+                .Where(id => id != ColumnLayout.MessageColumnId && id != ColumnLayout.RowColumnId)
+                .ToArray();
+            var declaredSet = declared.ToHashSet(StringComparer.Ordinal);
+            var ordered = ColumnLayout.KnownColumnOrder
+                .Where(declaredSet.Contains)
+                .ToList();
+            ordered.AddRange(declared.Where(id => !ColumnLayout.KnownColumnOrder.Contains(id)));
+            dataColumns = ordered;
+        }
+        catch (Exception)
+        {
+            dataColumns = [];
+        }
+        if (dataColumns.Count == 0)
+        {
+            format = NextSettingsService.LogcatFormat;
+            dataColumns = ColumnLayout.LogcatDataColumns;
+        }
+        _sourceFormat = format;
+        _dataColumnIds = dataColumns;
+        ColumnSetApplied?.Invoke(format, dataColumns);
+    }
+
+    /// <summary>测试 seam：当前源格式（列集落定断言）。</summary>
+    internal string SourceFormatForTest => _sourceFormat;
+
+    /// <summary>测试 seam：当前源格式数据列 id 序列（列集落定断言）。</summary>
+    internal IReadOnlyList<string> DataColumnIdsForTest => _dataColumnIds;
+
+    /// <summary>测试 seam：直接落定列集（真实装载流程走 core）。</summary>
+    internal void ApplyColumnSetForTest(LogcoreDescriptor descriptor) => ApplyColumnSet(descriptor);
+
+    /// <summary>测试 seam：回到装载前状态（采集回退列集断言走采集重置）。</summary>
+    internal void ResetForCaptureForTest() => ResetForCapture();
+
+    /// <summary>测试 seam：注入解码警告快照（状态栏提示断言）。</summary>
+    internal void SetDecodeWarningsForTest(params LogcoreWarning[] warnings)
+    {
+        _decodeWarnings = warnings;
+        Raise(nameof(StatusText));
     }
 
     // ── 设备采集（design D2/D4/D9） ──
@@ -1020,6 +1164,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _captureFilePath = null;
         _filter.LiveMode = false;
         ResetForLoad();
+        // 采集源恒为 logcat 格式：回到采集视图即恢复 logcat 列集与过滤维度（spec 列集随源格式）
+        _decodeWarnings = [];
+        ApplyColumnSet(new LogcoreDescriptor());
     }
 
     void AttachCaptureView(CaptureController controller)

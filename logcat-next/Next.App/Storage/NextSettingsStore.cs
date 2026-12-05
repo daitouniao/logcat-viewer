@@ -14,9 +14,15 @@ public sealed class NextSettings
     public List<string>? RecentFiles { get; set; }
 
     /// <summary>
-    /// 固定列宽度（DIP，6 个整数）；null 表示从未调整，保存时不写该键（design D4）。
+    /// 旧版单一全局列宽（DIP，整数）；只读迁移源：启动时迁移为 Logcat 格式记录的初值，
+    /// 保存时不再回写该键（design D4 + 本 change D2）。
     /// </summary>
     public double[]? ColumnWidths { get; set; }
+
+    /// <summary>
+    /// 按源格式各成一套的列宽记录（键 = 描述符格式轴取值）；缺失键按该格式默认宽度处理。
+    /// </summary>
+    public Dictionary<string, double[]>? ColumnWidthsByFormat { get; set; }
 }
 
 /// <summary>设置文件读取用 DTO：列宽保留原始 JSON，字段级校验交给服务层（design D4）。</summary>
@@ -27,6 +33,7 @@ sealed class SettingsFile
     public string? Theme { get; set; }
     public List<string>? RecentFiles { get; set; }
     public JsonElement? ColumnWidths { get; set; }
+    public JsonElement? ColumnWidthsByFormat { get; set; }
 }
 
 public interface INextSettingsStore
@@ -74,6 +81,7 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 Theme = file.Theme,
                 RecentFiles = RecentFilesList.Normalize(file.RecentFiles),
                 ColumnWidths = ReadColumnWidths(file.ColumnWidths),
+                ColumnWidthsByFormat = ReadColumnWidthsByFormat(file.ColumnWidthsByFormat),
             };
         }
         catch (Exception)
@@ -91,12 +99,14 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             ["Theme"] = settings.Theme,
             ["RecentFiles"] = RecentFilesList.Normalize(settings.RecentFiles),
         };
-        // 首次调整列宽前不写该键（design D4）
-        if (settings.ColumnWidths is { Length: > 0 } widths)
+        // 旧版全局列宽键不再回写（只读迁移源，本 change D2）；按源格式分套写入
+        if (settings.ColumnWidthsByFormat is { Count: > 0 } byFormat)
         {
-            toWrite["ColumnWidths"] = widths
-                .Select(w => (int)Math.Round(w, MidpointRounding.AwayFromZero))
-                .ToArray();
+            toWrite["ColumnWidthsByFormat"] = byFormat.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value
+                    .Select(w => (int)Math.Round(w, MidpointRounding.AwayFromZero))
+                    .ToArray());
         }
         var temp = _path + ".tmp";
         try
@@ -136,6 +146,29 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             widths[i++] = value;
         }
         return widths;
+    }
+
+    /// <summary>
+    /// 按源格式分套的列宽读：整体形状不符（非对象 / 键值非数组）整组作废；
+    /// 单套记录损坏只丢弃该套，其余格式保留（spec：某格式记录损坏不影响其他格式）。
+    /// </summary>
+    static Dictionary<string, double[]>? ReadColumnWidthsByFormat(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        foreach (var pair in obj.EnumerateObject())
+        {
+            var widths = ReadColumnWidths(pair.Value);
+            if (widths is not null)
+            {
+                result[pair.Name] = widths;
+            }
+        }
+        return result;
     }
 
     static void TryDelete(string path)

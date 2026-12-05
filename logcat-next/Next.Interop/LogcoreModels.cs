@@ -5,6 +5,12 @@ namespace Next.Interop;
 /// <summary>plan 结果：路由与预估大小；采集源大小未知为 null。</summary>
 public sealed record LogcorePlan(string Route, long? EstimatedSize);
 
+/// <summary>源格式声明的数据列（引擎契约：id 跨版本稳定，宿主按 id 取值）。</summary>
+public sealed record LogcoreColumnDef(string Id, string LabelKey, uint Width);
+
+/// <summary>解码警告计数（引擎契约：`{ code, count }`，非解码型源恒空）。</summary>
+public sealed record LogcoreWarning(string Code, ulong Count);
+
 /// <summary>源描述（线格式字段名与 core 一致）。新壳只消费其中展示所需字段。</summary>
 public sealed class LogcoreDescriptor
 {
@@ -16,6 +22,12 @@ public sealed class LogcoreDescriptor
     public string LoadMode { get; init; } = "";
     public string? DisplayPath { get; init; }
     public string SourcePath { get; init; } = "";
+
+    /// <summary>源格式列集（按声明顺序）；旧引擎缺该字段时为空列表。</summary>
+    public IReadOnlyList<LogcoreColumnDef> Columns { get; init; } = [];
+
+    /// <summary>解码警告计数；无警告或旧引擎缺该字段时为空列表。</summary>
+    public IReadOnlyList<LogcoreWarning> Warnings { get; init; } = [];
 
     public static LogcoreDescriptor Parse(JsonElement root) => new()
     {
@@ -29,7 +41,61 @@ public sealed class LogcoreDescriptor
             ? null
             : root.GetProperty("displayPath").GetString(),
         SourcePath = root.GetProperty("sourcePath").GetString()!,
+        Columns = ParseColumns(root.TryGetProperty("columns", out var c) ? c : default),
+        Warnings = ParseWarnings(root.TryGetProperty("warnings", out var w) ? w : default),
     };
+
+    /// <summary>列集按原始 JSON 读：缺字段、形状不符或含非对象元素时整组为空（不拖垮装载）。</summary>
+    static IReadOnlyList<LogcoreColumnDef> ParseColumns(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+        var columns = new List<LogcoreColumnDef>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("id", out var id)
+                || id.ValueKind != JsonValueKind.String)
+            {
+                return [];
+            }
+            columns.Add(new LogcoreColumnDef(
+                id.GetString()!,
+                item.TryGetProperty("labelKey", out var label) && label.ValueKind == JsonValueKind.String
+                    ? label.GetString()!
+                    : "",
+                item.TryGetProperty("width", out var width) && width.ValueKind == JsonValueKind.Number
+                    ? width.GetUInt32()
+                    : 0u));
+        }
+        return columns;
+    }
+
+    /// <summary>警告计数按原始 JSON 读：缺字段或形状不符时整组为空；负数计数视为非法丢弃该条。</summary>
+    static IReadOnlyList<LogcoreWarning> ParseWarnings(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+        var warnings = new List<LogcoreWarning>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("code", out var code)
+                || code.ValueKind != JsonValueKind.String
+                || !item.TryGetProperty("count", out var count)
+                || count.ValueKind != JsonValueKind.Number
+                || !count.TryGetUInt64(out var value))
+            {
+                return [];
+            }
+            warnings.Add(new LogcoreWarning(code.GetString()!, value));
+        }
+        return warnings;
+    }
 }
 
 /// <summary>进度快照：stage 五值、total 未知为 null。</summary>

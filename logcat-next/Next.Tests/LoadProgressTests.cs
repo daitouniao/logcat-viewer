@@ -56,6 +56,7 @@ public class LoadProgressTests
         Assert.Equal("Stage.Opening", LoadProgressView.From(new LogcoreProgress("Opening", 0, null)).StageKey);
         Assert.Equal("Stage.Spooling", LoadProgressView.From(new LogcoreProgress("Spooling", 0, 10)).StageKey);
         Assert.Equal("Stage.Indexing", LoadProgressView.From(new LogcoreProgress("Indexing", 5, 10)).StageKey);
+        Assert.Equal("Stage.Decoding", LoadProgressView.From(new LogcoreProgress("Decoding", 3, 10)).StageKey);
         Assert.Equal("Stage.Capturing", LoadProgressView.From(new LogcoreProgress("Capturing", 0, null)).StageKey);
         Assert.Equal("Stage.Draining", LoadProgressView.From(new LogcoreProgress("Draining", 0, 3)).StageKey);
     }

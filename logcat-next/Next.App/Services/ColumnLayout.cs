@@ -1,16 +1,18 @@
 namespace Next.App.Services;
 
 /// <summary>
-/// 固定列（# / Time / PID / TID / Lv / Tag）的宽度与起点（design D1/D2/D3）：
-/// 表头、分隔线与自绘画布共用这一份，起点等于各列宽度的前缀和；无 UI 依赖，便于单测。
+/// 列布局：固定列（序号 + 源格式声明的数据列）的宽度与起点；Message 列吃剩余宽度，
+/// 不在固定列内（design D1/D2/D3）。列集由源格式列集驱动（契约按 id 取值，不按位置），
+/// 数据列 id → 默认宽 / 最小宽查同一张参数表；表头、分隔线与自绘画布共用这一份，
+/// 起点等于各列宽度的前缀和；无 UI 依赖，便于单测。
 /// </summary>
 public sealed class ColumnLayout
 {
-    /// <summary>可拖拽的固定列数；Message 列吃掉剩余宽度，不在此列。</summary>
-    public const int FixedColumnCount = 6;
+    /// <summary>序号列 id：恒在的第一固定列，不在源格式数据列声明内。</summary>
+    public const string RowColumnId = "row";
 
-    /// <summary>含 Message 的列数（起点个数）。</summary>
-    public const int ColumnCount = FixedColumnCount + 1;
+    /// <summary>正文列 id：恒在的末列，吃剩余宽度。</summary>
+    public const string MessageColumnId = "message";
 
     /// <summary>拖拽时正文列的最小可读宽度。</summary>
     public const double MessageMinWidth = 120;
@@ -18,31 +20,89 @@ public sealed class ColumnLayout
     /// <summary>单列宽度上限，防止异常记录把窗口撑爆。</summary>
     public const double MaxColumnWidth = 4000;
 
-    /// <summary>默认宽度（DIP）：与静态起点 0 / 78 / 206 / 274 / 342 / 372 / 572 一致；# 列含崩溃角标槽位。</summary>
-    public static readonly double[] DefaultWidths = { 78, 128, 68, 68, 30, 200 };
+    /// <summary>未知数据列 id 的兜底参数（新格式先于宿主参数表到达时不崩，可用即可）。</summary>
+    const double UnknownDefaultWidth = 100;
+    const double UnknownMinWidth = 60;
 
-    /// <summary>各列最小宽度（DIP）；# 列最小宽保证角标槽位与少量行号可见。</summary>
-    public static readonly double[] MinWidths = { 53, 80, 48, 48, 24, 60 };
+    /// <summary>数据列参数表（design D1 决策 C）：logcat 各列沿用既有现值，DLT 按列 id 取同表值。</summary>
+    static readonly Dictionary<string, (double Default, double Min)> ColumnParameters = new()
+    {
+        [RowColumnId] = (78, 53),
+        ["time"] = (128, 80),
+        ["level"] = (30, 24),
+        ["pid"] = (68, 48),
+        ["tid"] = (68, 48),
+        ["tag"] = (200, 60),
+    };
 
+    /// <summary>
+    /// logcat 数据列的界面呈现顺序（与既有界面一致：Time / PID / TID / Lv / Tag）。
+    /// 引擎列集声明的是集合与稳定 id，呈现顺序由宿主 UI 序决定（本 change D1）。
+    /// </summary>
+    public static readonly string[] LogcatDataColumns = ["time", "pid", "tid", "level", "tag"];
+
+    /// <summary>已知数据列的界面呈现顺序：未知列 id 按声明序追加在已知列之后（正文列除外）。</summary>
+    public static readonly string[] KnownColumnOrder = ["time", "pid", "tid", "level", "tag"];
+
+    /// <summary>logcat 默认布局（# + 5 数据列）：未打开文件或描述符缺列集时的兜底。</summary>
+    public static ColumnLayout LogcatDefault() => new(LogcatDataColumns);
+
+    readonly string[] _ids;
     readonly double[] _widths;
+    readonly double[] _minWidths;
 
-    /// <summary>按持久化记录建布局；记录缺失或非法时用默认宽度（design D4）。</summary>
-    public ColumnLayout(IReadOnlyList<double>? stored = null) =>
-        _widths = NormalizeStored(stored) ?? (double[])DefaultWidths.Clone();
+    /// <summary>
+    /// 按数据列 id 序列建布局；持久化记录缺失、数量不符或非法时用默认宽度（design D4）。
+    /// </summary>
+    public ColumnLayout(IReadOnlyList<string> dataColumnIds, IReadOnlyList<double>? stored = null)
+    {
+        ArgumentNullException.ThrowIfNull(dataColumnIds);
+        if (dataColumnIds.Count == 0)
+        {
+            throw new ArgumentException("数据列不得为空", nameof(dataColumnIds));
+        }
+
+        _ids = [RowColumnId, .. dataColumnIds];
+        _minWidths = new double[_ids.Length];
+        var defaults = new double[_ids.Length];
+        for (var i = 0; i < _ids.Length; i++)
+        {
+            var (def, min) = ColumnParameters.TryGetValue(_ids[i], out var p)
+                ? p
+                : (UnknownDefaultWidth, UnknownMinWidth);
+            defaults[i] = def;
+            _minWidths[i] = min;
+        }
+
+        _widths = ClampToMinimum(
+            NormalizeStored(stored, _ids.Length) ?? defaults);
+    }
+
+    /// <summary>列 id 序列（含序号列，不含 Message）。</summary>
+    public IReadOnlyList<string> ColumnIds => _ids;
+
+    /// <summary>可拖拽的固定列数；Message 列吃掉剩余宽度，不在此列。</summary>
+    public int FixedColumnCount => _ids.Length;
+
+    /// <summary>含 Message 的列数（起点个数）。</summary>
+    public int ColumnCount => _ids.Length + 1;
 
     /// <summary>宽度变化（拖动中每次生效都触发），用于表头重排与画布重绘。</summary>
     public event EventHandler? Changed;
 
     public IReadOnlyList<double> Widths => _widths;
 
-    /// <summary>前 6 列宽度之和。</summary>
+    /// <summary>全部固定列宽度之和。</summary>
     public double FixedWidth => Sum(_widths, FixedColumnCount);
 
-    /// <summary>第 column 列的起点（0 = #，6 = Message），等于前面各列宽度之和。</summary>
+    /// <summary>第 column 列的起点（0 = 序号列），等于前面各列宽度之和。</summary>
     public double Start(int column) => Sum(_widths, column);
 
     /// <summary>正文列宽度：可用宽度减去固定列总和，永不为负（窄窗直接裁剪）。</summary>
     public double MessageWidth(double availableWidth) => Math.Max(0, availableWidth - FixedWidth);
+
+    /// <summary>按 id 取列位置（0 = 序号列）；未声明返回 -1。</summary>
+    public int IndexOf(string columnId) => Array.IndexOf(_ids, columnId);
 
     /// <summary>
     /// 设置第 index 列宽度：取整到整数 DIP，不低于该列最小宽度、不超过单列上限，
@@ -68,29 +128,39 @@ public sealed class ColumnLayout
 
     /// <summary>
     /// 持久化记录归一化：记录不可用（缺失、数量不符、非数值、非正值）返回 null；
-    /// 可用时把低于最小值的正值截到最小值，并限制单列上限。
+    /// 可用时把正值截到单列上限（最小宽截取在实例构造内按各列参数执行）。
     /// </summary>
-    public static double[]? NormalizeStored(IReadOnlyList<double>? stored)
+    public static double[]? NormalizeStored(IReadOnlyList<double>? stored, int fixedColumnCount)
     {
-        if (stored is null || stored.Count != FixedColumnCount)
+        if (stored is null || stored.Count != fixedColumnCount)
         {
             return null;
         }
 
-        var normalized = new double[FixedColumnCount];
-        for (var i = 0; i < FixedColumnCount; i++)
+        var normalized = new double[fixedColumnCount];
+        for (var i = 0; i < fixedColumnCount; i++)
         {
             var value = stored[i];
             if (double.IsNaN(value) || double.IsInfinity(value) || value <= 0)
             {
                 return null;
             }
-            normalized[i] = Math.Clamp(
+            normalized[i] = Math.Min(
                 Math.Round(value, MidpointRounding.AwayFromZero),
-                MinWidths[i],
                 MaxColumnWidth);
         }
         return normalized;
+    }
+
+    /// <summary>默认宽度按各列最小宽与单列上限钳制。</summary>
+    double[] ClampToMinimum(double[] widths)
+    {
+        var clamped = new double[widths.Length];
+        for (var i = 0; i < widths.Length; i++)
+        {
+            clamped[i] = Math.Clamp(widths[i], _minWidths[i], MaxColumnWidth);
+        }
+        return clamped;
     }
 
     double Clamp(int index, double width, double availableWidth)
@@ -98,7 +168,7 @@ public sealed class ColumnLayout
         var others = FixedWidth - _widths[index];
         var growthLimit = Math.Min(MaxColumnWidth, availableWidth - MessageMinWidth - others);
         var upper = Math.Max(_widths[index], growthLimit);
-        return Math.Clamp(width, MinWidths[index], upper);
+        return Math.Clamp(width, _minWidths[index], upper);
     }
 
     static double Sum(double[] widths, int count)

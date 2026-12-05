@@ -27,7 +27,7 @@ public partial class MainWindow : Window
     readonly MainViewModel _vm = new(scheduleAutoApply: FilterAutoApplyTimer.Schedule);
     readonly RowSelection _selection = new();
     readonly SelectionGesture _gesture;
-    readonly ColumnLayout _layout = AppStorage.Settings.Layout;
+    ColumnLayout _layout;
     readonly List<SeparatorSlot> _separators = new();
     readonly ImeCommitSuppressor _imeSuppressor = new();
     readonly List<CheckBox> _levelChecks = new();
@@ -45,19 +45,34 @@ public partial class MainWindow : Window
     readonly FollowScroll _follow = new();
     bool _captureWasActive;
 
+    /// <summary>固定列 id → 表头控件（列集驱动显隐与定位；未声明列的表头隐藏）。</summary>
+    readonly Dictionary<string, TextBlock> _headerLabels;
+
     public MainWindow()
     {
         InitializeComponent();
+        _layout = AppStorage.Settings.LayoutFor(
+            NextSettingsService.LogcatFormat, ColumnLayout.LogcatDataColumns);
+        _headerLabels = new Dictionary<string, TextBlock>
+        {
+            [ColumnLayout.RowColumnId] = HeaderNum,
+            ["time"] = HeaderTime,
+            ["pid"] = HeaderPid,
+            ["tid"] = HeaderTid,
+            ["level"] = HeaderLevel,
+            ["tag"] = HeaderTag,
+        };
         Canvas.Layout = _layout;
         BuildSeparators();
         LayoutHeader();
-        _layout.Changed += (_, _) => LayoutHeader();
+        _layout.Changed += OnLayoutWidthChanged;
         ActualThemeVariantChanged += (_, _) => RefreshSeparatorBrushes();
         _gesture = new SelectionGesture(_selection);
         Canvas.Selection = _selection;
         _selection.Changed += () => _vm.SetSelectionState(!_selection.IsEmpty);
         Canvas.MarkView = _vm.MarkView;
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
+        _vm.ColumnSetApplied += OnColumnSetApplied;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
         // 采集期间上滚立即暂停跟随：滚轮与追加贴底同时发生时会互相拉扯造成闪烁
@@ -100,16 +115,50 @@ public partial class MainWindow : Window
         Opened += async (_, _) => await _vm.RefreshDevicesAsync();
     }
 
-    /// <summary>表头与分隔线位置取自 ColumnLayout，与自绘列起点同源（design D1）。</summary>
+    /// <summary>
+    /// 源格式列集落定：按新格式取布局实例并整体换装（画布、表头、分隔线、过滤行）。
+    /// 同列集重复落定（如提升、重装载）时布局实例复用，不重建。
+    /// </summary>
+    void OnColumnSetApplied(string format, IReadOnlyList<string> dataColumnIds)
+    {
+        var layout = AppStorage.Settings.LayoutFor(format, dataColumnIds);
+        if (ReferenceEquals(layout, _layout))
+        {
+            return;
+        }
+        var old = _layout;
+        _layout = layout;
+        Canvas.Layout = layout;
+        if (old is not null)
+        {
+            old.Changed -= OnLayoutWidthChanged;
+        }
+        _layout.Changed += OnLayoutWidthChanged;
+        RebuildSeparators();
+        LayoutHeader();
+    }
+
+    void OnLayoutWidthChanged(object? sender, EventArgs e) => LayoutHeader();
+
+    /// <summary>表头与分隔线位置取自 ColumnLayout，与自绘列起点同源（design D1）；
+    /// 未声明的列（如 DLT 无进程、线程）隐藏对应表头。</summary>
     void LayoutHeader()
     {
-        TextBlock[] labels = [HeaderNum, HeaderTime, HeaderPid, HeaderTid, HeaderLevel, HeaderTag, HeaderMessage];
-        for (var i = 0; i < labels.Length; i++)
+        foreach (var pair in _headerLabels)
         {
+            var index = _layout.IndexOf(pair.Key);
+            pair.Value.IsVisible = index >= 0;
+            if (index < 0)
+            {
+                continue;
+            }
             // # 列表头与行号数字同步右移，让出崩溃角标槽位（design D2）
-            var inset = i == 0 ? LogCanvas.NumberTextInset : LogCanvas.TextPadding;
-            Avalonia.Controls.Canvas.SetLeft(labels[i], inset + _layout.Start(i));
+            var inset = index == 0 ? LogCanvas.NumberTextInset : LogCanvas.TextPadding;
+            Avalonia.Controls.Canvas.SetLeft(pair.Value, inset + _layout.Start(index));
         }
+        var messageIndex = _layout.ColumnCount - 1;
+        Avalonia.Controls.Canvas.SetLeft(
+            HeaderMessage, LogCanvas.TextPadding + _layout.Start(messageIndex));
         for (var i = 0; i < _separators.Count; i++)
         {
             Avalonia.Controls.Canvas.SetLeft(_separators[i].Hit, _layout.Start(i + 1) - SeparatorHitWidth / 2);
@@ -120,6 +169,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 过滤行布局（design D1）：各条件控件按对应列起点与列宽定位；正文框覆盖 Message 列，
     /// 窄窗钳制到 0，保持右侧裁剪行为。行高固定 24 DIP。
+    /// 源格式不含对应维度列（如 DLT 无进程、线程）时控件不呈现（spec 条件输入可用性）。
     /// </summary>
     void LayoutFilterRow()
     {
@@ -128,15 +178,30 @@ public partial class MainWindow : Window
         Avalonia.Controls.Canvas.SetTop(MarkedOnlyCheck, 2);
         MarkedOnlyCheck.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
 
-        PlaceBox(MinuteBox, 1);
-        PlaceBox(PidBox, 2);
-        PlaceBox(TidBox, 3);
-        PlaceBox(LevelButton, 4);
-        PlaceBox(TagBox, 5);
-        PlaceBox(FilterBox, 6, FilterRowLayout.ComputeInputWidth(
+        PlaceDimensionBox(MinuteBox, "time");
+        PlaceDimensionBox(PidBox, "pid");
+        PlaceDimensionBox(TidBox, "tid");
+        PlaceDimensionBox(LevelButton, "level");
+        PlaceDimensionBox(TagBox, "tag");
+        var messageIndex = _layout.ColumnCount - 1;
+        PlaceBox(FilterBox, messageIndex, FilterRowLayout.ComputeInputWidth(
             available,
             _layout.FixedWidth,
             LogCanvas.TextPadding));
+    }
+
+    /// <summary>按维度列 id 定位条件控件（决策在 FilterRowLayout.PlaceFor）；该维度未声明时不呈现。</summary>
+    void PlaceDimensionBox(Control control, string columnId)
+    {
+        var placement = FilterRowLayout.PlaceFor(_layout, columnId, LogCanvas.TextPadding);
+        control.IsVisible = placement.Visible;
+        if (!placement.Visible)
+        {
+            return;
+        }
+        Avalonia.Controls.Canvas.SetLeft(control, placement.Left);
+        Avalonia.Controls.Canvas.SetTop(control, 0);
+        control.Width = placement.Width;
     }
 
     void PlaceBox(Control control, int column, double? width = null)
@@ -309,10 +374,10 @@ public partial class MainWindow : Window
         || LevelButton.IsKeyboardFocusWithin
         || _levelOpen;
 
-    /// <summary>6 条列边界的透明命中区与 1 DIP 分隔线（design D5）。</summary>
+    /// <summary>列边界透明命中区与 1 DIP 分隔线（design D5），数量随当前列集（本 change D1）。</summary>
     void BuildSeparators()
     {
-        for (var i = 0; i < ColumnLayout.FixedColumnCount; i++)
+        for (var i = 0; i < _layout.FixedColumnCount; i++)
         {
             var line = new Border
             {
@@ -338,6 +403,20 @@ public partial class MainWindow : Window
             HeaderCanvas.Children.Add(hit);
             _separators.Add(new SeparatorSlot(hit, line));
         }
+    }
+
+    /// <summary>列集变化时重建分隔线命中区：先移除旧命中区再按新列数生成。</summary>
+    void RebuildSeparators()
+    {
+        _dragColumn = -1;
+        _dragChanged = false;
+        foreach (var slot in _separators)
+        {
+            HeaderCanvas.Children.Remove(slot.Hit);
+        }
+        _separators.Clear();
+        BuildSeparators();
+        LayoutHeader();
     }
 
     /// <summary>悬停或拖动中的分隔线用 Accent，其余用 Surface.Border（design D5）。</summary>
@@ -428,7 +507,7 @@ public partial class MainWindow : Window
         SetSeparatorActive(_separators[column].Hit, false);
         if (changed)
         {
-            AppStorage.Settings.SetColumnWidths(_layout.Widths);
+            AppStorage.Settings.SetColumnWidths(_vm.SourceFormat, _layout.Widths);
         }
         Scroller.Focus();
     }

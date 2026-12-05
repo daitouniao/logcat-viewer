@@ -117,5 +117,11 @@
   "Status.SaveAsFailed": "另存为失败：{0}",
   "Status.SaveAsDisabledWhileCapturing": "采集中不可另存为",
   "Status.MarkDisabledWhileCapturing": "采集中不可标记",
-  "Status.OpenDisabledWhileCapturing": "采集中不可打开文件，请先停止采集"
+  "Status.OpenDisabledWhileCapturing": "采集中不可打开文件，请先停止采集",
+  "Stage.Decoding": "解码中",
+  "Warn.DltRecordSkipped": "已跳过 {0:N0} 条无法解码的损坏记录",
+  "Warn.DltTruncated": "{0:N0} 条记录被截断",
+  "Error.Load.DltDecodeFailed": "DLT 解码失败：记录损坏或不受支持（偏移 {0}）",
+  "Open.FileTypeLog": "日志文件 (*.log *.txt *.dlt)",
+  "Open.FileTypeAll": "所有文件 (*.*)"
 }

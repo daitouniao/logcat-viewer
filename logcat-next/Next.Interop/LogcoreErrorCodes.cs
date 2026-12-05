@@ -25,6 +25,9 @@ public static class LogcoreErrorCodes
     public const int Panic = 19;
     public const int HandleInvalid = 20;
 
+    /// <summary>DLT 首条记录解析失败且无法重同步；params 携带失败记录偏移（offset）。</summary>
+    public const int DltDecodeFailed = 21;
+
     /// <summary>单页行数上限（与 core 的 MAX_PAGE_ROWS 一致）。</summary>
     public const int MaxPageRows = 4096;
 
@@ -49,6 +52,7 @@ public static class LogcoreErrorCodes
         SubstrInvalid => "SUBSTR_INVALID",
         Panic => "PANIC",
         HandleInvalid => "HANDLE_INVALID",
+        DltDecodeFailed => "DLT_DECODE_FAILED",
         _ => $"UNKNOWN_{code}",
     };
 }
