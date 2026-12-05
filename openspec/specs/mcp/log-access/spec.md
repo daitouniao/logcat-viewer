@@ -287,13 +287,17 @@
 服务端 SHALL 支持对已打开文档提交匹配条件并返回命中行数。条件 SHALL 为按列分键的对象，
 原样透传引擎过滤 JSON，不做形状改写：`msg` SHALL 支持子串（`mode:"substring"`，缺省）与
 正则（`mode:"regex"`）两种匹配模式；`tags` / `pids` / `tids` / `levels` / `minutes` 列
-条件 SHALL 可用；条件间相交、同列多值间的逻辑组合（`op`）、排除（`exclude`）与大小写
+条件 SHALL 可用；`crashKinds` 列条件 SHALL 可用，其取值 SHALL 为崩溃类别数字编码
+（`0` Java / `1` Native / `2` ANR / `3` Tombstone），命中范围 SHALL 限于携带该类别崩溃
+标记的文档行；条件间相交、同列多值间的逻辑组合（`op`）、排除（`exclude`）与大小写
 开关（`case`）语义 SHALL 与引擎既有的过滤语义一致（以 `crates/core/src/filter.rs` 为准）。
 `markedOnly` 为 `true` 时 SHALL 命中文档当前标记行集（含文档打开时从文档侧车文件恢复的
 标记与会话内标记变更，标记写入通道由标记能力承担）；文档当前无标记时单独提交
 `markedOnly` SHALL 返回命中数 0 而非错误。计数请求 SHALL 携带至少一个有效匹配条件：有效
-条件指任一列条件非空（数组列 `levels` / `minutes` 元素非空，对象列 `pids` / `tids` /
-`tags` / `msg` 的 `values` 非空）或 `markedOnly` 为 `true`；不含任何有效条件（空条件）的
+条件指任一列条件非空（数组列 `levels` / `minutes` / `crashKinds` 元素非空，对象列 `pids` /
+`tids` / `tags` / `msg` 的 `values` 非空）或 `markedOnly` 为 `true`；有效条件的判定口径
+SHALL 与服务端判定一致，即级别条件恰好覆盖该列的全部合法取值时，该列 SHALL 视为空条件。
+不含任何有效条件（空条件）的
 计数请求 SHALL 以参数错误拒绝，错误码取 `TOOL_FAILED`，SHALL NOT 退化为全量行数统计
 （全量行数由元信息查询承担）。条件不满足引擎校验（如正则表达式非法）时 SHALL 以错误结果
 拒绝，错误码取 `TOOL_FAILED`，错误描述 SHALL 保留引擎给出的拒绝原因。查询结果 SHALL 只含
@@ -364,6 +368,24 @@
 - **GIVEN** 客户端已打开一个多行日志文档，其内存在不同级别取值的行
 - **WHEN** 客户端仅提交数组列条件（如 `{"levels":[3]}`）请求计数
 - **THEN** 服务端返回该级别行的命中行数，请求不被判为空条件拒绝
+
+#### Scenario: 崩溃类别条件的计数
+
+- **GIVEN** 客户端已打开一个含崩溃事件的日志文档，其内存在不同崩溃类别的行
+- **WHEN** 客户端仅提交崩溃类别条件（如 `{"crashKinds":[0]}`）请求计数
+- **THEN** 服务端返回该崩溃类别行的命中行数，请求不被判为空条件拒绝，且命中行不含无崩溃标记的行
+
+#### Scenario: 崩溃类别条件与列条件相交
+
+- **GIVEN** 客户端已打开一个含崩溃事件的日志文档
+- **WHEN** 客户端同时提交崩溃类别条件与正文子串条件请求计数
+- **THEN** 服务端返回的命中行数只计同时满足两个条件的行
+
+#### Scenario: 等价于空条件的计数被拒绝
+
+- **GIVEN** 客户端已打开一个日志文档
+- **WHEN** 客户端提交的级别条件恰好覆盖该列的全部合法取值，且无其他有效条件
+- **THEN** 服务端返回错误码 `TOOL_FAILED` 的参数错误结果，SHALL NOT 退化为返回文档总行数
 
 #### Scenario: 对未打开的文档发起查询
 
