@@ -3655,16 +3655,202 @@ fn capture_page_closed_returns_closed() {
 }
 
 #[test]
-fn capture_query_and_marks_still_rejected() {
+fn capture_query_rejected_marks_allowed() {
     let dir = temp_dir("capture-gates");
     let h = device_plan(&dir);
     h.commit().unwrap();
     h.feed(batch("g", 2)).unwrap();
     wait_rows(&h, 2);
-    assert_eq!(h.mark(0).unwrap_err().code, INVALID_STATE);
-    assert_eq!(h.unmark(0).unwrap_err().code, INVALID_STATE);
+    h.mark(0).unwrap();
+    h.unmark(0).unwrap();
     let q = h.query_snapshot().err().expect("采集态不取整份装载快照");
     assert_eq!(q.code, INVALID_STATE);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_marks_empty_on_start() {
+    let dir = temp_dir("capture-marks-start");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    assert_eq!(h.mark_count().unwrap(), 0, "采集启动集合为空");
+    assert_eq!(h.next_mark(0).unwrap(), None);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_mark_bounds_use_published_rows() {
+    let dir = temp_dir("capture-marks-bounds");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.mark(2).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    let err = h.mark(3).unwrap_err();
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(err.params["field"], "row");
+    assert_eq!(h.mark_count().unwrap(), 1, "越界不改集合");
+    h.unmark(2).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 0);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_mark_unpublished_row_rejected() {
+    let dir = temp_dir("capture-marks-unpublished");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    assert_eq!(
+        h.mark(0).unwrap_err().code,
+        INVALID_ARG,
+        "已发布行数为 0 时标记被拒"
+    );
+    h.feed(batch("a", 1)).unwrap();
+    wait_rows(&h, 1);
+    h.mark(0).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_mark_rows_stable_on_append() {
+    let dir = temp_dir("capture-marks-stable");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.mark(1).unwrap();
+    h.feed(batch("b", 3)).unwrap();
+    wait_rows(&h, 6);
+    assert_eq!(h.mark_count().unwrap(), 1, "追加不改已标记行号");
+    let mut bits = [0u8; 2];
+    assert_eq!(h.mark_bits(0, 2, &mut bits).unwrap(), 2);
+    assert_eq!(bits, [0, 1]);
+    assert_eq!(h.next_mark(0).unwrap(), Some(1));
+    assert_eq!(h.prev_mark(6).unwrap(), Some(1));
+    h.mark(5).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 2, "新发布行可标记");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_mark_bits_reflect_live() {
+    let dir = temp_dir("capture-marks-live-bits");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.mark(1).unwrap();
+    let mut bits = [0u8; 3];
+    assert_eq!(h.mark_bits(0, 3, &mut bits).unwrap(), 3);
+    assert_eq!(bits, [0, 1, 0], "批量读取反映实时标记位");
+    let mut tail = [0u8; 2];
+    assert_eq!(h.mark_bits(2, 2, &mut tail).unwrap(), 1, "按已发布行数截断");
+    assert_eq!(tail[..1], [0]);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_page_marks_per_live_filter() {
+    let dir = temp_dir("capture-marks-page");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.mark(1).unwrap();
+    let page = h.page(0, 3).unwrap();
+    for flags in page_flags(&page) {
+        assert_eq!(flags & 0b10, 0, "采集查询页标记恒未标记");
+    }
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_marks_dropped_on_reopen() {
+    let dir = temp_dir("capture-marks-reopen");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.mark(0).unwrap();
+    h.close().unwrap();
+    drop(h);
+    let h2 = device_plan(&dir);
+    h2.commit().unwrap();
+    h2.feed(batch("b", 2)).unwrap();
+    wait_rows(&h2, 2);
+    assert_eq!(h2.mark_count().unwrap(), 0, "重开不继承旧标记");
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn capture_marks_dropped_on_failure() {
+    let dir = temp_dir("capture-marks-failed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    h.mark(0).unwrap();
+    h.set_fail_writes(true);
+    h.feed(batch("b", 2)).unwrap();
+    wait_state(&h, State::Failed);
+    assert_eq!(
+        h.mark_count().unwrap_err().code,
+        INVALID_STATE,
+        "失败后标记读面不可用"
+    );
+    h.close().unwrap();
+    drop(h);
+    let dir2 = temp_dir("capture-marks-after-failed");
+    let h2 = device_plan(&dir2);
+    h2.commit().unwrap();
+    h2.feed(batch("c", 2)).unwrap();
+    wait_rows(&h2, 2);
+    assert_eq!(h2.mark_count().unwrap(), 0, "失败后新源集合为空");
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn capture_marks_retained_after_promote() {
+    let dir = temp_dir("capture-marks-promote");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.mark(0).unwrap();
+    h.mark(2).unwrap();
+    h.stop().unwrap();
+    h.promote().unwrap();
+    assert_eq!(h.state(), State::Loaded);
+    assert_eq!(h.mark_count().unwrap(), 2, "提升保留集合");
+    assert!(!h.marks_writer_installed());
+    let mut bits = [0u8; 3];
+    assert_eq!(h.mark_bits(0, 3, &mut bits).unwrap(), 3);
+    assert_eq!(bits, [1, 0, 1]);
+    h.mark(1).unwrap();
+    assert_eq!(h.mark_count().unwrap(), 3, "提升后新标记可用");
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
@@ -5442,12 +5628,13 @@ fn proxy_source_no_marks_file() {
 }
 
 #[test]
-fn capture_source_no_marks_file() {
+fn capture_marks_no_sidecar_written() {
     let dir = temp_dir("marks-capture");
     let h = device_plan(&dir);
     h.commit().unwrap();
     h.feed(batch("c", 2)).unwrap();
     wait_rows(&h, 2);
+    h.mark(0).unwrap();
     assert!(!h.marks_writer_installed());
     h.close().unwrap();
     let files: Vec<String> = walk(&dir)

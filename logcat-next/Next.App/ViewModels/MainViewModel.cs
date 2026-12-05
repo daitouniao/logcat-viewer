@@ -258,11 +258,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>当前源标记总数（「仅看标记」文案与标记计数）。</summary>
     public ulong MarkCount => _marks?.Count ?? 0;
 
-    /// <summary>标记入口、导航与「仅看标记」开关的可用性（采集期间禁用）。</summary>
-    public bool MarksEnabled => HasRows && _marks is not null && !CaptureActive;
+    /// <summary>标记入口与导航的可用性（采集期间同样可用）。</summary>
+    public bool MarksEnabled => HasRows && _marks is not null;
 
-    /// <summary>「仅看标记」复选框可用性：与标记能力同口径，导出中冻结过滤边界。</summary>
-    public bool MarkedOnlyEnabled => MarksEnabled && !ExportActive;
+    /// <summary>「仅看标记」复选框可用性：采集期与导出中禁用。</summary>
+    public bool MarkedOnlyEnabled => MarksEnabled && !CaptureActive && !ExportActive;
 
     /// <summary>装载渐进进行中（导出门控；与状态栏装载进度同源）。</summary>
     public bool IsLoading => _progress is not null;
@@ -1184,7 +1184,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         TotalRows = controller.Rows;
         ViewRowCount = controller.Rows;
         Provider = live;
-        SetMarks(null);
+        SetMarks(session.Source is { } source ? CreateMarkController(source) : null);
         FollowEnabled = true;
         _filter.LiveMode = false;   // 采集开始已清空过滤；后续套用时再置位
         SetCaptureState(CaptureState.Capturing);
@@ -1501,11 +1501,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>切换目标行标记：返回切换后状态；无文档或失败返回 null 并落状态栏。</summary>
     public bool? ToggleMark(long docRow)
     {
-        if (CaptureActive)
-        {
-            SetStatus("Status.MarkDisabledWhileCapturing");
-            return null;
-        }
         if (_marks is not { } marks || !HasRows)
         {
             return null;

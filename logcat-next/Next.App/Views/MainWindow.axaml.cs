@@ -647,12 +647,6 @@ public partial class MainWindow : Window
         }
         if (e.Key == Key.M && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == 0)
         {
-            if (_vm.CaptureActive)
-            {
-                _vm.ShowMarkDisabledWhileCapturing();
-                e.Handled = true;
-                return;
-            }
             ToggleMarkAtTarget();
             e.Handled = true;
             return;

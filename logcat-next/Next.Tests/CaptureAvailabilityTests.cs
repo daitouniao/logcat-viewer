@@ -1,6 +1,7 @@
 using Next.App.Services;
 using Next.App.Storage;
 using Next.App.ViewModels;
+using Next.Interop;
 using Xunit;
 
 namespace Next.Tests;
@@ -43,17 +44,101 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void CaptureDisablesMarksAndSaveAs()
+    public void CaptureEnablesMarksButDisablesMarkedOnlyAndSaveAs()
     {
         var vm = MakeViewModel();
         vm.SetPathsForTest(@"C:\tmp\capture.log", null);
         vm.SetCaptureStateForTest(CaptureState.Capturing);
 
-        Assert.False(vm.MarksEnabled);
+        Assert.True(vm.MarksEnabled);
         Assert.False(vm.MarkedOnlyEnabled);
         Assert.False(vm.CanSaveAs);
         Assert.False(vm.OpenEnabled);
         Assert.False(vm.DeviceSelectionEnabled);
+    }
+
+    [Fact]
+    public void Capture_Mark_Toggle_Available()
+    {
+        var vm = MakeViewModel();
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+
+        Assert.True(vm.ToggleMark(3));
+        Assert.Equal(1UL, vm.MarkCount);
+        Assert.False(vm.ToggleMark(3));
+        Assert.Equal(0UL, vm.MarkCount);
+    }
+
+    [Fact]
+    public void Capture_MarkedOnly_StillDisabled()
+    {
+        var vm = MakeViewModel();
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+        Assert.True(vm.MarksEnabled);
+        Assert.False(vm.MarkedOnlyEnabled);
+
+        vm.SetCaptureStateForTest(CaptureState.Stopping);
+        Assert.True(vm.MarksEnabled);
+        Assert.False(vm.MarkedOnlyEnabled);
+    }
+
+    [Fact]
+    public void Capture_Mark_Visual_FromBits()
+    {
+        var vm = MakeViewModel();
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+        vm.ToggleMark(3);
+
+        Assert.NotNull(vm.MarkView);
+        Assert.True(vm.MarkView!.IsMarked(3, false));
+        Assert.False(vm.MarkView.IsMarked(4, false));
+    }
+
+    [Fact]
+    public async Task Capture_Mark_Navigation_FullView_Only()
+    {
+        var store = new MarkTestSupport.FakeMarkStore { NextResult = 30 };
+        var vm = new MainViewModel(MarkTestSupport.Loc(), _ => new Query());
+        vm.AttachDocumentForTest(new MarkTestSupport.StubView { TotalRows = 100 }, 100, store);
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+
+        Assert.Equal(30, vm.NavigateMark(forward: true, anchor: 10));
+
+        vm.FilterText = "hit";
+        await vm.ApplyFilterAsync(0);
+        Assert.Null(vm.NavigateMark(forward: true, anchor: 10));
+        Assert.Equal("过滤视图中不可用", vm.StatusText);
+    }
+
+    [Fact]
+    public void Capture_Marks_Retained_After_Promote()
+    {
+        var vm = MakeViewModel();
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+        vm.ToggleMark(3);
+        vm.ToggleMark(8);
+        Assert.Equal(2UL, vm.MarkCount);
+
+        vm.SetCaptureStateForTest(CaptureState.Promoted);
+        Assert.Equal(2UL, vm.MarkCount);
+        Assert.True(vm.MarkView!.IsMarked(3, false));
+        Assert.True(vm.MarkView.IsMarked(8, false));
+        Assert.True(vm.MarkedOnlyEnabled);
+    }
+
+    sealed class Query : IQueryPageSource, IDisposable
+    {
+        public ulong RowCount => 1;
+
+        public long? Resolve(long docRow) => 0;
+
+        public Next.Interop.LogcorePage GetPage(long start, int count) =>
+            new([new Next.Interop.LogcorePageRow { Ord = 0 }], 0);
+
+        public Next.Interop.LogcorePage GetPageBackward(long end, int count) =>
+            Next.Interop.LogcorePage.Empty;
+
+        public void Dispose() { }
     }
 
     [Fact]
