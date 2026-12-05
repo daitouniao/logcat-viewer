@@ -1,11 +1,13 @@
 import { Server } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 import { failureResult, successResult, ToolErrorCode } from './contract.js';
+import { reportDiagnostic } from './diagnostics.js';
 import { DocumentManager } from './docs/manager.js';
 import { LogcoreEngine } from './logcore/engine.js';
+import {
+  resolveStorageRoots as resolveStorageRootsDetailed,
+} from './logcore/storage-roots.js';
 import { ToolError } from './tool-error.js';
 import type { ToolContext } from './tool-context.js';
 import {
@@ -56,15 +58,6 @@ export interface ServerOptions {
    * 默认注册。测试可用 false 得到纯壳层服务端（引擎完全不被触碰）。
    */
   includeDataTools?: boolean;
-}
-
-/** 存储根（镜像 C# StorageRootResolver 口径，独立于 GUI 的 logcat-next 目录）。 */
-export function resolveStorageRoots(): { tempDir: string; cacheDir: string } {
-  const appData = process.env['LOCALAPPDATA'] ?? tmpdir();
-  return {
-    tempDir: join(tmpdir(), 'logcat-mcp'),
-    cacheDir: join(appData, 'logcat-mcp', 'cache'),
-  };
 }
 
 /** 构造自述工具：产出需要读到协商后的协议版本与已声明的能力集，故持有 server 引用。 */
@@ -243,9 +236,18 @@ export function createAppServer(options: ServerOptions): AppServer {
       tools.push(createInfoTool(srv, options.serverVersion));
     }
     if (options.includeDataTools !== false) {
-      const roots = resolveStorageRoots();
+      const roots = resolveStorageRootsDetailed();
+      for (const diagnostic of roots.diagnostics) {
+        reportDiagnostic(diagnostic);
+      }
+      reportDiagnostic(
+        `cache dir ${roots.cacheDir} (source: ${roots.cacheDirSource}), config dir ${roots.configDir}`,
+      );
       const engine = new LogcoreEngine();
-      const manager = new DocumentManager(engine, roots.tempDir, roots.cacheDir);
+      const manager = new DocumentManager(engine, roots.tempDir, roots.cacheDir, {
+        entryLimitBytes: roots.config.entryLimitBytes,
+        dirLimitBytes: roots.config.dirLimitBytes,
+      });
       dispose = () => manager.dispose();
       tools.push(
         createListTool(manager),

@@ -5,13 +5,23 @@
  * 线上行为观测，不做任何进程内替换。
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** 子进程服务端的可执行入口（构建产物）。 */
+/** 子进程可执行入口（构建产物）。 */
 export const SERVER_ENTRY = path.resolve(here, '..', '..', 'src', 'index.js');
+
+/**
+ * 默认缓存目录（测试隔离）。
+ *
+ * 服务端默认把缓存写在自身部署目录内；测试不应污染开发树，故默认注入一个
+ * 临时目录。个别用例需要自己的缓存目录时，在 env 中显式给出。
+ */
+const DEFAULT_CACHE_DIR = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-test-cache-'));
 
 export interface ServerProcess {
   /** 进程句柄。 */
@@ -36,7 +46,12 @@ export interface ServerProcess {
 export function startServer(env?: Record<string, string>): ServerProcess {
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: env ? { ...process.env, ...env } : process.env,
+    env: {
+      ...process.env,
+      // 默认隔离缓存目录（服务端默认写在部署目录内，测试不应污染开发树）。
+      LOGCAT_MCP_CACHE_DIR: DEFAULT_CACHE_DIR,
+      ...(env ?? {}),
+    },
   }) as ChildProcessWithoutNullStreams;
 
   const stdoutLines: string[] = [];

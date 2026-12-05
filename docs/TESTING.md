@@ -916,7 +916,7 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 
 | 入口 | 说明 |
 | --- | --- |
-| `npm --prefix mcp ci` | 按锁文件安装依赖（Node ≥ 20） |
+| `npm --prefix mcp ci` | 按锁文件安装依赖（Node ≥ 22.6） |
 | `npm --prefix mcp run build` | TypeScript 编译，产出在 `mcp/dist/`（已忽略，不入库） |
 | `npm --prefix mcp test` | 编译后跑 `node --test "dist/test/*.test.js"`（Node 内置测试运行器，无第三方 runner；参数用 glob 而非目录，原因见本节末的 Node 版本口径） |
 | `npm --prefix mcp run test:coverage` | 同上并输出 Node 内置覆盖率（`--experimental-test-coverage`） |
@@ -925,7 +925,8 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 覆盖内容：契约信封与错误码（信封同源、错误码取值与命名族、区域无关性）、
 握手与能力声明、工具注册与列举、未注册工具与未握手调用的拒绝路径、
 自述工具五项字段、stdout 纯净性、端到端链路（子进程拉起）、客户端断开后的进程退出、
-引擎无关性与依赖清单检查。
+引擎无关性与依赖清单检查、缓存与配置落位解析、启动维护（残留与损坏条目清理、超限回收、
+至多一次、降级不阻断、诊断写标准错误）。
 
 本机实测（2026-11-26）：**45 条用例，45 通过 / 0 失败 / 0 跳过**。
 「收到终止信号后退出」这条需求由 `shutdown.test.ts` 在所有平台直接断言收尾逻辑
@@ -934,6 +935,15 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 处理的信号（`child.kill('SIGTERM')` 与 `SIGBREAK` 都是强杀），而本仓 dev 与 CI
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
+
+> 2026-12-05 **mcp-cache-maintenance**：MCP 全量实测 **201 条，201 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **184 条 +17**——
+> 缓存与配置落位解析（部署目录可用 / 不可写回退应用数据目录 / 临时目录恒在系统 temp /
+> 环境变量与配置文件覆盖优先级 / 部署目录定位回退）6 条、配置文件容错读取（缺失 / 合法 /
+> 内容非法整体回落 / 单字段非法单独回落 / 默认上限）5 条、维护执行器（请求形状、缺省上限
+> 不写入、配置覆盖上限写入、引擎缺维护入口则跳过、维护失败收敛为失败结果、成功含七项统计）
+> 5 条、启动维护端到端（首次数据访问前清理损坏条目与 `.tmp-` 残留、诊断写标准错误且不出现在
+> 标准输出、重复打开不重复维护）1 条。本次只动 MCP 侧，Rust / C# 侧零改动。
 
 > 2026-12-03 **mcp-encoding-desc-fix**：MCP 全量实测 **168 条，168 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **167 条 +1**——

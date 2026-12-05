@@ -975,7 +975,7 @@ describe('log access e2e', () => {
 // ── context e2e（窗口读取端到端，spec「上下文窗口读取」） ──
 
 describe('marks e2e', () => {
-  // 标记侧车夹具：缓存目录经 LOCALAPPDATA 注入（resolveStorageRoots 口径）。
+  // 标记侧车夹具：缓存目录经 LOGCAT_MCP_CACHE_DIR 注入（resolveStorageRoots 口径）。
   // 夹具标记行覆盖中文行（8）、超长行（21）与 ANR 行（37）。
   const MARKED_LINES = [3, 8, 21, 37];
   let marksRoot: string;
@@ -983,7 +983,7 @@ describe('marks e2e', () => {
 
   before(() => {
     marksRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-'));
-    writeMarksSidecar(fixturePath, path.join(marksRoot, 'logcat-mcp', 'cache'), fixtureLineBytes, MARKED_LINES);
+    writeMarksSidecar(fixturePath, path.join(marksRoot, 'cache'), fixtureLineBytes, MARKED_LINES);
     emptyRoot = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-nomarks-'));
   });
 
@@ -996,7 +996,7 @@ describe('marks e2e', () => {
   function startMarksServer(marks: boolean): ServerProcess {
     return startServer({
       LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
-      LOCALAPPDATA: marks ? marksRoot : emptyRoot,
+      LOGCAT_MCP_CACHE_DIR: path.join(marks ? marksRoot : emptyRoot, 'cache'),
     });
   }
 
@@ -1173,7 +1173,7 @@ describe('marks e2e', () => {
   it('e2e_open_with_sidecar_leaves_files_unchanged: 打开与查询不改动源文件与侧车（只读边界）', dllGate, async () => {
     const server = startMarksServer(true);
     try {
-      const cacheDir = path.join(marksRoot, 'logcat-mcp', 'cache');
+      const cacheDir = path.join(marksRoot, 'cache');
       const sidecar = sidecarPathFor(fixturePath, cacheDir);
       const logBefore = statSync(fixturePath);
       const sideBefore = statSync(sidecar);

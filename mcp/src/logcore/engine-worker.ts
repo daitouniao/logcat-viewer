@@ -107,6 +107,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
     case 'disposeAll':
       binding.disposeAll();
       return null;
+    case 'startupMaintain':
+      return binding.startupMaintain(a['requestJson'] as string);
     case 'shutdown':
       binding.shutdown();
       return null;

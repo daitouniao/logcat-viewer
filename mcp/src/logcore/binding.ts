@@ -50,12 +50,31 @@ interface Slot {
   handle: unknown;
 }
 
+/** 启动维护的统计结果（core 维护原语的返回形状）。 */
+export interface MaintainStats {
+  status: string;
+  removedCorrupt: number;
+  removedTempWrites: number;
+  removedOrphans: number;
+  skippedInUse: number;
+  evicted: number;
+  kept: number;
+  freedBytes: number;
+}
+
 /** 绑定实例：持 dll 与句柄槽位表。单线程使用，不做内部加锁。 */
 export class LogcoreBinding {
   private readonly slots = new Map<SlotId, Slot>();
   private nextSlot = 1;
   private readonly lib: LogcoreLib;
   private readonly fns: Record<string, KoffiFn>;
+  /**
+   * 可选导出：缺失时不抛错、记为不可用（design D3）。
+   *
+   * koffi 在绑定期即解析符号，缺失即抛——故绑定处 try/catch 即可。
+   * 必需符号仍维持硬绑：缺一即整个 MCP 不可用（与既有口径一致）。
+   */
+  private readonly optionalFns: Record<string, KoffiFn | undefined>;
 
   private constructor(lib: LogcoreLib) {
     this.lib = lib;
@@ -124,6 +143,22 @@ export class LogcoreBinding {
       takeLastError: lib.func('int32_t logcore_take_last_error(_Out_ LogcoreStr *out_json)'),
       shutdown: lib.func('int32_t logcore_shutdown()'),
     };
+
+    // 可选导出：维护原语缺失时只降级本项能力，不影响其它导出与整体可用性。
+    this.optionalFns = {
+      startupMaintain: this.tryBind(
+        'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
+      ),
+    };
+  }
+
+  /** 绑定可选导出；符号缺失时返回 undefined（不抛错）。 */
+  private tryBind(definition: string): KoffiFn | undefined {
+    try {
+      return this.lib.func(definition);
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -481,6 +516,44 @@ export class LogcoreBinding {
     } catch {
       // 收尾失败不再上抛：进程即将退出。
     }
+  }
+
+  // ── 启动维护（可选能力，design D3） ──
+
+  /** 引擎是否提供维护原语；缺失时本能力整体跳过。 */
+  hasMaintain(): boolean {
+    return this.optionalFns['startupMaintain'] !== undefined;
+  }
+
+  /**
+   * 启动维护：对缓存目录做残留清理、损坏条目清理与超限回收。
+   *
+   * 引擎未提供该原语时返回 null（调用方按「跳过」处理）。
+   * 请求体形状与 core 侧一致：`{cacheDir, tempDir, entryLimitBytes?, dirLimitBytes?}`。
+   */
+  startupMaintain(requestJson: string): MaintainStats | null {
+    const fn = this.optionalFns['startupMaintain'];
+    if (fn === undefined) return null;
+    const out = [null];
+    const rc = fn(requestJson, out) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      const engineCode = taken?.engineCode ?? rc;
+      const mapped = taken?.mapped ?? mapEngineError(null);
+      throw new EngineOpError(engineCode, mapped);
+    }
+    const parsed = JSON.parse(String(out[0])) as Partial<MaintainStats>;
+    const num = (value: unknown): number => (typeof value === 'number' ? value : 0);
+    return {
+      status: typeof parsed.status === 'string' ? parsed.status : 'Unknown',
+      removedCorrupt: num(parsed.removedCorrupt),
+      removedTempWrites: num(parsed.removedTempWrites),
+      removedOrphans: num(parsed.removedOrphans),
+      skippedInUse: num(parsed.skippedInUse),
+      evicted: num(parsed.evicted),
+      kept: num(parsed.kept),
+      freedBytes: num(parsed.freedBytes),
+    };
   }
 
   /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */

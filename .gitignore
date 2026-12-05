@@ -19,6 +19,8 @@ node_modules/
 # Node 工程的编译输出与覆盖率产物（mcp/ 下 TypeScript 构建）
 mcp/dist/
 mcp/coverage/
+# MCP 运行时缓存（部署目录即缓存落点；开发树内为 mcp/cache/）
+mcp/cache/
 # Rust 的 src/bin/ 是源码目录（如测试代理），不是构建产物
 !logcore/src/bin/
 !logcore/src/bin/*.rs
