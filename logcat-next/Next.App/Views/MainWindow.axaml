@@ -72,6 +72,7 @@
         <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" IsEnabled="{Binding OpenEnabled}" />
         <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />
         <Separator />
+        <MenuItem Header="{loc:Loc Key=Capture.SaveAs}" Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportSelected}" Click="OnExportSelectedClick" IsEnabled="{Binding CanExportSelection}" />
       </MenuItem>
@@ -91,9 +92,22 @@
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
             Padding="8,4" ClipToBounds="True">
       <StackPanel Orientation="Horizontal" Spacing="6">
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Start}"
+                Click="OnStartCaptureClick" IsEnabled="{Binding CanStartCapture}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Stop}"
+                Click="OnStopCaptureClick" IsEnabled="{Binding CanStopCapture}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Clear}"
+                Click="OnClearLogClick" IsEnabled="{Binding CanClearLog}" />
+        <CheckBox Content="{loc:Loc Key=Capture.Follow}" Margin="4,0,0,0"
+                  VerticalAlignment="Center"
+                  IsChecked="{Binding FollowEnabled, Mode=TwoWay}"
+                  IsVisible="{Binding CaptureActive}" />
+        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Retry}"
+                Click="OnRetryCaptureClick" IsVisible="{Binding CaptureCanRetry}" />
+        <!-- 设备列表与刷新置于按钮行最右（design D4）；另存为已移入 File 菜单 -->
         <TextBlock Text="{loc:Loc Key=Capture.Device}" VerticalAlignment="Center"
                    Foreground="{DynamicResource Text.Muted}" />
-        <ComboBox x:Name="DeviceCombo" Width="220" Height="24" MinHeight="0"
+        <ComboBox x:Name="DeviceCombo" Width="300" Height="24" MinHeight="0"
                   ItemsSource="{Binding Devices}"
                   SelectedItem="{Binding SelectedDevice, Mode=TwoWay}"
                   IsEnabled="{Binding DeviceSelectionEnabled}">
@@ -105,20 +119,6 @@
         </ComboBox>
         <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Refresh}"
                 Click="OnRefreshDevicesClick" IsEnabled="{Binding DeviceSelectionEnabled}" />
-        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Start}"
-                Click="OnStartCaptureClick" IsEnabled="{Binding CanStartCapture}" />
-        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Stop}"
-                Click="OnStopCaptureClick" IsEnabled="{Binding CanStopCapture}" />
-        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Clear}"
-                Click="OnClearLogClick" IsEnabled="{Binding CanClearLog}" />
-        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.SaveAs}"
-                Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
-        <CheckBox Content="{loc:Loc Key=Capture.Follow}" Margin="4,0,0,0"
-                  VerticalAlignment="Center"
-                  IsChecked="{Binding FollowEnabled, Mode=TwoWay}"
-                  IsVisible="{Binding CaptureActive}" />
-        <Button Classes="toolbar" Content="{loc:Loc Key=Capture.Retry}"
-                Click="OnRetryCaptureClick" IsVisible="{Binding CaptureCanRetry}" />
       </StackPanel>
     </Border>
 

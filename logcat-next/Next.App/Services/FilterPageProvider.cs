@@ -55,8 +55,9 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
             if (hitCount > _hitCount)
             {
                 _forwardTerminal.Clear();
+                // 结果集只追加：命中数只增不减，晚到的旧条件计数不得回退视图行数（design D6）
+                _hitCount = hitCount;
             }
-            _hitCount = hitCount;
             _docRows = docTotalRows > long.MaxValue ? long.MaxValue : (long)docTotalRows;
         }
         NotifyChanged();

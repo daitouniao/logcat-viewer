@@ -1,5 +1,6 @@
 using Xunit;
 using Next.App.Services;
+using Next.App.Storage;
 
 namespace Next.Tests;
 
@@ -63,18 +64,42 @@ public class RecentFilesMenuTests
         Assert.False(RecentFilesMenu.Build([Missing], _ => false).IsEnabled);
     }
 
+    /// <summary>省略边界：恰好等于上限原样显示，超过一个字符才省略。</summary>
     [Fact]
-    public void ElidesMiddleBeyondEighty()
+    public void ElidesOnlyBeyondLimit()
     {
-        var path = @"C:\logs\" + new string('a', 60) + @"\" + new string('b', 40) + ".log";
+        var limit = RecentFilesMenu.MaxDisplayLength;
+        var exact = new string('x', limit);
+        var over = new string('x', limit + 1);
+        Assert.Equal(exact, RecentFilesMenu.ElideMiddle(exact, limit));
+        Assert.Equal(limit, RecentFilesMenu.ElideMiddle(over, limit).Length);
+        Assert.Contains("…", RecentFilesMenu.ElideMiddle(over, limit));
+    }
+
+    /// <summary>显示上限已调为 120：超长路径按新上限省略，仍是首尾保留 + 原路径不变。</summary>
+    [Fact]
+    public void LongerDisplayLimit()
+    {
+        Assert.Equal(120, RecentFilesMenu.MaxDisplayLength);
+        var path = @"C:\logs\" + new string('a', 90) + @"\" + new string('b', 60) + ".log";
         var model = RecentFilesMenu.Build([path], _ => true);
 
         var entry = Assert.Single(model.Entries);
-        Assert.Equal(80, entry.DisplayText.Length);
+        Assert.Equal(RecentFilesMenu.MaxDisplayLength, entry.DisplayText.Length);
         Assert.Contains("…", entry.DisplayText);
         Assert.StartsWith(@"C:\logs\", entry.DisplayText, StringComparison.Ordinal);
         Assert.EndsWith(".log", entry.DisplayText, StringComparison.Ordinal);
         Assert.Equal(path, entry.FullPath);
+    }
+
+    /// <summary>显示长度变化不改变规模口径：上限仍由存储层 MaxCount=10 决定（本函数只显示传入集合）。</summary>
+    [Fact]
+    public void CapStillTen()
+    {
+        Assert.Equal(10, RecentFilesList.MaxCount);
+        var paths = Enumerable.Range(0, 15).Select(i => $@"C:\logs\file{i}.log").ToArray();
+        var capped = RecentFilesList.Normalize(paths);
+        Assert.Equal(10, capped.Count);
     }
 
     [Fact]

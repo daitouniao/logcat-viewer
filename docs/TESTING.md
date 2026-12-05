@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-05 **next-ui-polish**：Next.Tests 457 → **474**（+17：`LogRowLevelColorTests` 3 条整行级别色决策与双主题 token；`CaptureSelectionPaintTests` 4 条页未就绪选中绘制决策；`RecentFilesMenuTests` 2 条显示上限 120 与规模上限不变；`SaveAsMenuPlacementTests` 3 条另存为 File 菜单绑定与工具栏零入口；`DevicePickerLayoutTests` 1 条设备列表宽度与右对齐；`CaptureFilterCountTests` 4 条采集切过滤计数复位、只增不减、Applied 不回写与文件视图边界）。实测 Next.Tests **474/474**、主仓 en-US **932/932** 全绿；覆盖率未重采。
+>
 > 2026-12-05 **mcp-error-field-mapping**：只动 MCP 侧，MCP 用例 180 → **184**（+4，全在 MCP：错误映射
 > 字段归属 2 条——参数类拒绝带字段时描述指明字段且不外露引擎原始错误码、无字段时沿用既有兜底文案；
 > 打开阶段错误映射 2 条——字段归属同上、无字段时沿用「打开失败需重开」文案）。真实引擎 e2e 断言同步
