@@ -1381,12 +1381,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (live)
             {
+                // 命中视图已用新查询开启命中数建立（opened.Hits），此处不再用 FilterCounts 覆盖；
+                // 旧条件的残留计数已在切过滤前由 DrainEvents 复位（design D6）
                 _followTailOnce = FollowEnabled;
-                if (_capture is { } capture)
-                {
-                    var counts = capture.FilterCounts;
-                    _filter.UpdateLiveCounts(counts.MatchedTotalRows, counts.DocTotalRows);
-                }
             }
             else
             {

@@ -18,7 +18,7 @@ public sealed record RecentFilesMenuModel(
 public static class RecentFilesMenu
 {
     /// <summary>条目显示宽度上限（字符数，含省略号）。</summary>
-    public const int MaxDisplayLength = 80;
+    public const int MaxDisplayLength = 120;
 
     public static RecentFilesMenuModel Build(IEnumerable<string> paths, Func<string, bool> exists)
     {

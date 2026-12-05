@@ -198,7 +198,6 @@ public class LogCanvas : Control
         }
 
         var muted = TryBrush("Text.Muted");
-        var primary = TryBrush("Text.Primary") ?? muted;
         var selectionBrush = TryBrush("Surface.Selection");
         var markRowBrush = TryBrush("Mark.Row");
         var markTextBrush = TryBrush("Mark.Foreground") ?? muted;
@@ -231,10 +230,16 @@ public class LogCanvas : Control
                 break;
             }
             var y = index * RowHeight - OffsetY;
+            var isSelected = selection?.Contains(index) == true;
             var row = provider.TryGetRow(index);
             if (row is null)
             {
-                // 页未就绪：画占位行号，数据到达后经 Changed 重绘
+                // 页未就绪：选中底色仍按视图行号绘制（design D5），数据到达后经 Changed 重绘正文
+                if (selectionBrush is not null
+                    && SelectionPaint.For(pageReady: false, isSelected: isSelected).PaintSelectionBackground)
+                {
+                    context.FillRectangle(selectionBrush, new Rect(0, y, Bounds.Width, RowHeight));
+                }
                 DrawCell(context, layout, 0, y, (index + 1).ToString(), muted, NumberTextInset);
                 continue;
             }
@@ -254,7 +259,8 @@ public class LogCanvas : Control
             {
                 context.FillRectangle(markRowBrush, new Rect(0, y, Bounds.Width, RowHeight));
             }
-            if (selectionBrush is not null && selection?.Contains(index) == true)
+            if (selectionBrush is not null
+                && SelectionPaint.For(pageReady: true, isSelected: isSelected).PaintSelectionBackground)
             {
                 // 选中底色铺满整行（含 Message 右侧留白），文字颜色不变（design D5）
                 context.FillRectangle(selectionBrush, new Rect(0, y, Bounds.Width, RowHeight));
@@ -265,30 +271,32 @@ public class LogCanvas : Control
                 var badgeBrush = crashBrushes[(int)CrashBadge.FromKind(row.CrashKind) - 1].Badge ?? muted;
                 DrawCrashBadge(context, layout, y, paint.BadgeGlyph!, badgeBrush);
             }
+            var rowPaint = RowTextPaint.For(row.Level, marked);
+            var levelBrush = TryBrush(rowPaint.LevelBrushKey) ?? muted;
             var ordText = CrashPaint.NumberLabel(marked, row.Ord);
-            DrawCell(context, layout, 0, y, ordText, marked ? markTextBrush : muted, NumberTextInset);
+            DrawCell(context, layout, 0, y, ordText,
+                marked ? TryBrush(rowPaint.NumberBrushKey) ?? markTextBrush : levelBrush, NumberTextInset);
             if (timeIndex >= 0)
             {
-                DrawCell(context, layout, timeIndex, y, row.Time, primary);
+                DrawCell(context, layout, timeIndex, y, row.Time, levelBrush);
             }
             if (pidIndex >= 0)
             {
-                DrawCell(context, layout, pidIndex, y, row.Pid.ToString(), muted);
+                DrawCell(context, layout, pidIndex, y, row.Pid.ToString(), levelBrush);
             }
             if (tidIndex >= 0)
             {
-                DrawCell(context, layout, tidIndex, y, row.Tid.ToString(), muted);
+                DrawCell(context, layout, tidIndex, y, row.Tid.ToString(), levelBrush);
             }
             if (levelIndex >= 0)
             {
-                var levelBrush = TryBrush("Level." + LevelName(row.Level)) ?? muted;
                 DrawCell(context, layout, levelIndex, y, LevelLetter(row.Level), levelBrush);
             }
             if (tagIndex >= 0)
             {
-                DrawCell(context, layout, tagIndex, y, row.Tag ?? "", primary);
+                DrawCell(context, layout, tagIndex, y, row.Tag ?? "", levelBrush);
             }
-            DrawCell(context, layout, messageIndex, y, row.Message, primary);
+            DrawCell(context, layout, messageIndex, y, row.Message, levelBrush);
         }
     }
 
@@ -337,18 +345,6 @@ public class LogCanvas : Control
             brush);
         context.DrawText(formatted, new Point(leftInset + x, y + PadTop));
     }
-
-    static string LevelName(byte level) => level switch
-    {
-        1 => "Verbose",
-        2 => "Debug",
-        3 => "Info",
-        4 => "Warn",
-        5 => "Error",
-        6 => "Fatal",
-        7 => "Assert",
-        _ => "Unknown",
-    };
 
     static string LevelLetter(byte level) =>
         level < LevelLetters.Length ? LevelLetters[level] : LevelQuestion;

@@ -174,9 +174,18 @@ public sealed class CaptureController : IDisposable
     ulong _matchedTotalRows;
     ulong _docTotalRows;
 
-    /// <summary>丢弃当前事件队列（切换查询前排空旧条件残留事件）。</summary>
+    /// <summary>
+    /// 丢弃当前事件队列并复位计数残留（切换查询前排空旧条件残留事件，design D6）。
+    /// 只丢事件不清计数会让旧条件的命中总数在新视图建立后被回写，故两者一并复位。
+    /// </summary>
     public void DrainEvents()
     {
+        lock (_pendingLock)
+        {
+            _matchedRows = 0;
+            _matchedTotalRows = 0;
+            _docTotalRows = 0;
+        }
         try { _session?.PollEvents(); } catch (LogcoreException) { /* 排空失败不阻断切换 */ }
     }
 
