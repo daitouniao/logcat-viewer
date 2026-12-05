@@ -56,7 +56,7 @@
 - [x] 6.1 `npm --prefix mcp test` 全量通过并报告口径数字（对比基线，无新增失败）；确认 `git status` 显示 `crates/` 无改动
 - [x] 6.2 `mcp/README.md` 核查：README 的工具清单（`list`/`search`/`rows`/`context`/`export`/`marks` 与自述工具）与实际注册工具一致，本 change 不增删工具故无需改；记录核查结论
 - [x] 6.3 契约版本核对：确认 `mcp/src/contract.ts` 的 `CONTRACT_VERSION` 保持 `0.2.0`（design D9 的判定链），本 change 未触发递增；验证：确认后记录结论
-- [ ] 6.4 wt 合入目标分支：`git merge wt/mcp-tool-schema-surface` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` 通过、合入提交在位
+- [x] 6.4 wt 合入目标分支：`git merge wt/mcp-tool-schema-surface` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` 通过、合入提交在位
 - [x] 6.5 测试文档数字联动：按 AGENTS.md §3.4「用例数一变即更新」，把本次 MCP 用例数变化写入 `docs/TESTING.md` 的 MCP 节实测记录，并同步 README 中的测试数字/徽章；验证：数字与实测一致、两处 README 同步
 
 ## Workflow follow-up
