@@ -24,8 +24,11 @@ export const logFilterSchema = z.record(z.string(), z.unknown());
 export const searchInputSchema = z.object({
   /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
   doc: z.string().optional(),
-  /** count：返回命中总数；resolve：返回结果集中距锚点最近的结果行号。 */
-  mode: z.union([z.literal('count'), z.literal('resolve')]),
+  /**
+   * 结果形态：count 返回命中总数，resolve 返回定位行号；缺省 count
+   * （与工具描述一致，handler 的默认逻辑承接省略场景）。
+   */
+  mode: z.union([z.literal('count'), z.literal('resolve')]).optional(),
   /**
    * 匹配条件：完整镜像引擎过滤 JSON（按列分键，如
    * `{"msg":{"values":["ANR"],"mode":"substring","case":false}}`），

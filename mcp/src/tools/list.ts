@@ -24,7 +24,13 @@ export const listOutputSchema = z.object({
 
 export type ListOutput = z.infer<typeof listOutputSchema>;
 
-export const listInputSchema = z.object({}).passthrough();
+/**
+ * 打开路径：可选参数，显式声明供客户端内省；缺省 = 查询当前驻留文档。
+ * 不设 min(1)：空串属于「打开请求缺少路径」，须穿透到 handler 以
+ * `TOOL_PATH_REQUIRED` 报错（spec 锁定的错误码），不能被 schema 校验拦下。
+ * strict 拒绝未知键：挡住调用方拼错参数名后静默失效。
+ */
+export const listInputSchema = z.object({ path: z.string().optional() }).strict();
 
 export const listToolTitle = 'Open or inspect the log document';
 
@@ -78,15 +84,17 @@ export function createListTool(manager: DocumentManager): {
     inputSchema: listInputSchema,
     outputSchema: listOutputSchema,
     async handle(args, ctx) {
-      const path = typeof args['path'] === 'string' ? args['path'] : undefined;
+      // schema 已把 path 校验为 string | undefined（null 在校验层拒绝），此处断言收窄。
+      const path = args['path'] as string | undefined;
       const openCtx: OpenContext = { signal: ctx.signal, progress: ctx.progress };
 
-      if (path === undefined || path === '') {
-        if (args['path'] === '') {
-          throw new ToolError(ToolErrorCode.PathRequired, 'A non-empty absolute path is required to open a log');
-        }
+      if (path === undefined) {
         const current = manager.current();
         return { docs: current === null ? [] : [toDocEntry(current)] };
+      }
+
+      if (path === '') {
+        throw new ToolError(ToolErrorCode.PathRequired, 'A non-empty absolute path is required to open a log');
       }
 
       if (!isAbsolute(path)) {

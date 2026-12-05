@@ -153,7 +153,12 @@ export function createServerWithTools(
 
     const parsed = tool.inputSchema.safeParse(args ?? {});
     if (!parsed.success) {
-      return failureResult(ToolErrorCode.Failed, `Invalid arguments for tool: ${name}`);
+      // 参数类失败须可定位到字段（server-shell spec）：附上各条校验失败的
+      // 字段路径与预期，避免模型只拿到一句无法定位入参的通用文案。
+      const detail = parsed.error.issues
+        .map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`)
+        .join('; ');
+      return failureResult(ToolErrorCode.Failed, `Invalid arguments for tool: ${name} (${detail})`);
     }
 
     // 进度令牌门禁：客户端请求携带令牌才提供进度回调（协议要求）。
