@@ -99,6 +99,8 @@ pub(crate) struct Shared {
     progress: Progress,
     events: EventQueue,
     cancelled: AtomicBool,
+    /// 仅由 `cancel()` 置位：区分「取消」与「close / drop 的正常收尾」。
+    cancel_requested: AtomicBool,
     discard: AtomicBool,
     rows: AtomicU64,
     doc_size: AtomicU64,
@@ -125,6 +127,13 @@ pub(crate) struct Shared {
     loader_gate: Mutex<bool>,
     #[cfg(any(test, feature = "test-support"))]
     loader_cv: Condvar,
+    /// 测试闸门：拦住装载线程在「装载成功」与「发布 Loaded」之间，用于复现取消竞态。
+    #[cfg(any(test, feature = "test-support"))]
+    finalize_gate: Mutex<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    finalize_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    finalize_waiting: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     chunk_first: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -164,6 +173,7 @@ impl Shared {
             progress: Progress::default(),
             events: EventQueue::default(),
             cancelled: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
             discard: AtomicBool::new(false),
             rows: AtomicU64::new(0),
             doc_size: AtomicU64::new(0),
@@ -187,6 +197,12 @@ impl Shared {
             loader_gate: Mutex::new(true),
             #[cfg(any(test, feature = "test-support"))]
             loader_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            finalize_gate: Mutex::new(true),
+            #[cfg(any(test, feature = "test-support"))]
+            finalize_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            finalize_waiting: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             chunk_first: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -279,6 +295,31 @@ impl Shared {
             let mut open = self.loader_gate.lock().unwrap();
             while !*open && !self.cancelled.load(Ordering::SeqCst) {
                 open = self.loader_cv.wait(open).unwrap();
+            }
+        }
+    }
+
+    /// 测试闸门：拦住装载线程在「装载成功」之后、发布 `Loaded` 之前。
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_finalize(&self) {
+        *self.finalize_gate.lock().unwrap() = false;
+    }
+
+    fn wait_finalize_gate(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut open = self.finalize_gate.lock().unwrap();
+            if !*open {
+                self.finalize_waiting.store(true, Ordering::SeqCst);
+                // 取消同样放行：定时唤醒轮询取消位，避免与 cancel 的 join 互等。
+                while !*open && !self.cancel_requested.load(Ordering::SeqCst) {
+                    let (guard, _) = self
+                        .finalize_cv
+                        .wait_timeout(open, std::time::Duration::from_millis(10))
+                        .unwrap();
+                    open = guard;
+                }
+                self.finalize_waiting.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -1066,6 +1107,7 @@ impl SourceHandle {
         {
             let _life = self.lifecycle.lock().unwrap();
             state::check(self.state(), Op::Cancel)?;
+            self.shared.cancel_requested.store(true, Ordering::SeqCst);
             self.shared.cancelled.store(true, Ordering::SeqCst);
             loader = lock_inner(&self.inner).loader.take();
         }
@@ -1387,6 +1429,15 @@ impl SourceHandle {
         self.shared.release_loader();
     }
 
+    /// 拦住装载线程在「装载成功」与发布 `Loaded` 之间；取消会放行。
+    pub fn hold_finalize(&self) {
+        self.shared.hold_finalize();
+    }
+
+    pub fn finalize_waiting(&self) -> bool {
+        self.shared.finalize_waiting.load(Ordering::SeqCst)
+    }
+
     pub fn set_slow_parse(&self, on: bool) {
         self.shared.set_slow_parse(on);
     }
@@ -1669,6 +1720,14 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
     };
     match result {
         Ok(()) => {
+            shared.wait_finalize_gate();
+            // 装载已成功但取消已先到：按中止收尾，不发布 Loaded、不触发侧车落盘。
+            if shared.cancel_requested.load(Ordering::SeqCst) {
+                cleanup_resources(&mut inner.lock().unwrap());
+                shared.state.store(State::Closed as u8, Ordering::SeqCst);
+                shared.events.clear();
+                return;
+            }
             shared.state.store(State::Loaded as u8, Ordering::SeqCst);
             shared.events.push(Event::Done);
             spawn_pending_save(&inner, &shared);
@@ -2208,8 +2267,7 @@ fn spawn_pending_save(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) {
     };
     #[cfg(test)]
     let inject_panic = shared.panic_in_pending_save.load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    let _ = shared;
+    let shared_ref = Arc::clone(shared);
     std::thread::spawn(move || {
         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
             #[cfg(test)]
@@ -2231,7 +2289,15 @@ fn spawn_pending_save(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>) {
                 payload,
                 encoding,
             } = job;
+            // 落盘线程启动前已被取消：直接放弃，不产生侧车。
+            if shared_ref.cancel_requested.load(Ordering::SeqCst) {
+                return;
+            }
             let _ = store.save(&display, Some(&before), &after, &payload, encoding);
+            // 落盘期间才到取消：删除本条，避免「取消后仍留下完整侧车」。
+            if shared_ref.cancel_requested.load(Ordering::SeqCst) {
+                store.discard(&display, encoding);
+            }
         }));
     });
 }

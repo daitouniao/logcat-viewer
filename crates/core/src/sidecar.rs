@@ -595,6 +595,11 @@ impl CacheStore {
         true
     }
 
+    /// 取消竞态兜底：删除本次已落盘的条目（调用方确认该次落盘不应保留）。
+    pub fn discard(&self, source_path: &str, encoding: Encoding) {
+        let _ = fs::remove_file(self.entry_path(source_path, encoding));
+    }
+
     fn evict_for_space(&self, incoming: u64, new_entry: &Path) {
         let mut entries: Vec<(PathBuf, String, SystemTime, u64)> = Vec::new();
         let mut total = 0u64;
@@ -1035,6 +1040,19 @@ pub mod tests {
             store.probe_header(&src, &changed, Encoding::Utf8).is_none(),
             "尾指纹不一致必须未命中（证明读取了尾部指纹）"
         );
+    }
+
+    #[test]
+    fn sidecar_discard_removes_saved_entry() {
+        let dir = temp_dir("discard");
+        let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
+        let id = sample_identity();
+        let src = "C:\\logs\\discard.log".to_string();
+        assert!(store.save(&src, Some(&id), &id, &sample_payload(), Encoding::Utf8));
+        let entry = store.entry_path(&src, Encoding::Utf8);
+        assert!(entry.exists());
+        store.discard(&src, Encoding::Utf8);
+        assert!(!entry.exists(), "取消兜底应删除已落盘条目");
     }
 
     #[test]

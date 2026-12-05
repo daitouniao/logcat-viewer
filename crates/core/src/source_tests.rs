@@ -1421,6 +1421,39 @@ fn done_before_sidecar_flush() {
 }
 
 #[test]
+fn cancel_at_load_completion_skips_sidecar_flush() {
+    let dir = temp_dir("cancel-finalize");
+    let cache = dir.join("cache");
+    let file = text_file(&dir, "c.log", &["11-14 12:00:01.123  1  2 I T: c"]);
+    let req = file_request(
+        &file,
+        &dir,
+        &cache,
+        &unique_pipe("cancel-finalize"),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_finalize();
+    h.commit().unwrap();
+    assert!(
+        wait_until(|| h.finalize_waiting()),
+        "装载线程未到达收尾闸门"
+    );
+    h.cancel().unwrap();
+    assert_eq!(h.state(), State::Closed, "取消应落在已关闭态");
+    let entry = cache.join(crate::sidecar::derive_name(&file.to_string_lossy(), Encoding::Utf8));
+    assert!(!entry.exists(), "装载成功后被取消，不得落盘侧车");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!entry.exists(), "取消后不得迟到写入侧车");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sidecar_write_failure_silent() {
     let dir = temp_dir("flush-fail");
     let cache = dir.join("cache");

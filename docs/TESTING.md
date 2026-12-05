@@ -778,9 +778,16 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **799/799**（串行，2026-12-05；`--workspace` 口径：core 753 + cabi 46，
+「串行口径 N 条」。本机实测：Rust UT **801/801**（串行，2026-12-05；`--workspace` 口径：core 755 + cabi 46，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-05
 随主仓 en-US 全量复跑通过）。
+
+> 2026-12-05 **取消不落盘完整侧车（R16）**：Rust UT 799 → **801**（+2，core：
+> `cancel_at_load_completion_skips_sidecar_flush`——装载成功与发布 `Loaded` 之间取消，不得落盘侧车；
+> `sidecar_discard_removes_saved_entry`——取消兜底删除已落盘条目）。
+> 行为修复：装载收尾先查「取消已请求」再发布 `Loaded`；后台落盘线程启动前与落盘后再查一次，命中即跳过或删除。
+> 新增内部位 `cancel_requested` 只由 `cancel()` 置位，`close` / `drop` 的正常收尾仍照常落盘（既有 3 条侧车用例守护）。
+> 串行实测 **801/801**；C# / Next / MCP 零改动。
 
 > 2026-12-05 **logcore-crash-attribution**：Rust UT 789 → **799**（+10，全在 core：快筛大小写
 > `crash_screen_case_insensitive_signal`、头行触发 `crash_extractor_head_only_trigger`、窗口标记不改类
