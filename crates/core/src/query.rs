@@ -6,6 +6,8 @@
 use std::fs::File;
 use std::sync::{Arc, Mutex, Weak};
 
+use serde_json::Value;
+
 use crate::encoding::Encoding;
 use crate::error::{CoreError, CoreResult};
 use crate::filter::{self, FilterExpr};
@@ -322,6 +324,30 @@ impl QueryHandle {
             Some(binding) => Ok(binding.query.total_rows()),
             None => Ok(self.result.len() as u64),
         }
+    }
+
+    /// 分布聚合（`logcore/aggregation`）：一次一维，只读。
+    ///
+    /// 仅文件源查询可用；采集态查询句柄一律参数错误（`field = "query"`）。
+    pub fn aggregate(&self, request_json: &str) -> CoreResult<Value> {
+        let (payload, result) = self.aggregation_snapshot()?;
+        crate::aggregate::aggregate(payload, result, request_json)
+    }
+
+    /// 结果集内崩溃事件清单（`logcore/aggregation`）：只读。
+    ///
+    /// 仅文件源查询可用；采集态查询句柄一律参数错误（`field = "query"`）。
+    pub fn crashes(&self, request_json: &str) -> CoreResult<Value> {
+        let (payload, result) = self.aggregation_snapshot()?;
+        crate::aggregate::crashes(payload, result, request_json)
+    }
+
+    /// 聚合读取的开启时刻快照：采集态查询没有可聚合的列式数据。
+    fn aggregation_snapshot(&self) -> CoreResult<(&Payload, &ResultSet)> {
+        if self.live.is_some() {
+            return Err(CoreError::invalid_arg("query"));
+        }
+        Ok((&self.payload, &self.result))
     }
 
     /// 定位最近结果行并返回其**文档行号**；空结果集返回 `None`，负锚点取首条。

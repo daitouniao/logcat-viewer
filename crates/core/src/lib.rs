@@ -4,6 +4,7 @@
 //! 获取与装载（`source` / `proxy` / `parse` / `sidecar`）→ 事件与进度（`events`）。
 //! C ABI 面在 `crates/cabi`，调试壳在 `crates/cli`。
 
+pub mod aggregate;
 pub mod crash;
 pub mod descriptor;
 pub mod encoding;

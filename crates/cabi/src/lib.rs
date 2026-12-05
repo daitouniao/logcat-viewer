@@ -578,6 +578,77 @@ pub extern "C" fn logcore_query_page_backward(
     })
 }
 
+/// 分布聚合：请求 `{"dimension":"level|tag|pid|minute","topN":N}`，
+/// 响应 `{"items":[...],"totalDistinct":N,"truncated":bool}`。
+///
+/// 仅文件源查询可用（采集查询返回 `INVALID_ARG("query")`）；调用前清空 `out_json`，
+/// 成功时由 `logcore_free_string` 释放。同一查询上的调用由宿主串行发起。
+#[no_mangle]
+pub extern "C" fn logcore_query_aggregate(
+    query: *mut QueryHandle,
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        if !out_json.is_null() {
+            unsafe { *out_json = std::ptr::null_mut() };
+        }
+        let Some(q) = (unsafe { query.as_ref() }) else {
+            return record(CoreError::invalid_arg("query"));
+        };
+        if out_json.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        let result = (|| -> CoreResult<Value> {
+            let request = unsafe { request_text(request_json)? };
+            q.aggregate(request)
+        })();
+        match result {
+            Ok(value) => match write_json_out(out_json, &value) {
+                Ok(()) => OK,
+                Err(e) => record(e),
+            },
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 结果集内崩溃事件清单：请求 `{"crashKinds":[...],"limit":N}`，
+/// 响应 `{"items":[...],"total":N,"truncated":bool}`；项字段
+/// `row` / `kind` / `exceptionType` / `packageName` / `pid` / `tid`，缺失值 `null`。
+///
+/// 仅文件源查询可用（采集查询返回 `INVALID_ARG("query")`）；调用前清空 `out_json`，
+/// 成功时由 `logcore_free_string` 释放。同一查询上的调用由宿主串行发起。
+#[no_mangle]
+pub extern "C" fn logcore_query_crashes(
+    query: *mut QueryHandle,
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        if !out_json.is_null() {
+            unsafe { *out_json = std::ptr::null_mut() };
+        }
+        let Some(q) = (unsafe { query.as_ref() }) else {
+            return record(CoreError::invalid_arg("query"));
+        };
+        if out_json.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        let result = (|| -> CoreResult<Value> {
+            let request = unsafe { request_text(request_json)? };
+            q.crashes(request)
+        })();
+        match result {
+            Ok(value) => match write_json_out(out_json, &value) {
+                Ok(()) => OK,
+                Err(e) => record(e),
+            },
+            Err(e) => record(e),
+        }
+    })
+}
+
 /// 释放查询句柄：null 安全；查询不持有源句柄，无需先关源。
 #[no_mangle]
 pub extern "C" fn logcore_free_query(query: *mut QueryHandle) -> i32 {
@@ -743,7 +814,7 @@ pub extern "C" fn logcore_test_panic() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logcore_core::error::{CLOSED, DLT_DECODE_FAILED};
+    use logcore_core::error::{CLOSED, DLT_DECODE_FAILED, INVALID_ARG};
     use logcore_core::testutil::{file_request, temp_dir, text_file, wait_until};
     use std::ffi::CString;
 
@@ -1841,6 +1912,220 @@ mod tests {
         assert_eq!(logcore_export_free(job), OK, "释放阻塞至工作线程结束");
         assert!(!target.exists(), "释放后目标不存在");
         assert!(no_temp_files(&dir), "释放后无临时文件");
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    // ── 聚合与崩溃清单 ──
+
+    fn aggregate_call(query: *mut QueryHandle, request: &str) -> (i32, Value) {
+        let text = CString::new(request).unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let code = logcore_query_aggregate(query, text.as_ptr(), &mut out);
+        let value = if out.is_null() { Value::Null } else { take(out) };
+        (code, value)
+    }
+
+    fn crashes_call(query: *mut QueryHandle, request: &str) -> (i32, Value) {
+        let text = CString::new(request).unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let code = logcore_query_crashes(query, text.as_ptr(), &mut out);
+        let value = if out.is_null() { Value::Null } else { take(out) };
+        (code, value)
+    }
+
+    #[test]
+    fn cabi_query_aggregate_roundtrip() {
+        let (dir, file) = paging_fixture("ffi-agg-roundtrip");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ag", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, r#"{"pids":{"values":[1,3]}}"#);
+        assert_eq!(code, OK);
+        let (code, value) = aggregate_call(query, r#"{"dimension":"level"}"#);
+        assert_eq!(code, OK);
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["value"], 2);
+        assert_eq!(items[0]["count"], 1);
+        assert_eq!(items[1]["value"], 3);
+        assert_eq!(items[1]["count"], 1);
+        assert_eq!(value["totalDistinct"], 2);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_query_aggregate_empty_result() {
+        let (dir, file) = paging_fixture("ffi-agg-empty");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ae", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, r#"{"pids":{"values":[999]}}"#);
+        assert_eq!(code, OK);
+        let (code, value) = aggregate_call(query, r#"{"dimension":"pid"}"#);
+        assert_eq!(code, OK);
+        assert!(value["items"].as_array().unwrap().is_empty());
+        assert_eq!(value["totalDistinct"], 0);
+        assert_eq!(value["truncated"], false);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_query_aggregate_param_errors() {
+        let (dir, file) = paging_fixture("ffi-agg-param");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ap", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+
+        let (code, value) = aggregate_call(query, r#"{"dimension":"hour"}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null(), "失败不产出 JSON");
+        assert_eq!(take_error()["params"]["field"], "dimension");
+
+        let (code, value) = aggregate_call(query, r#"{"dimension":"level","topN":-1}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "topN");
+
+        let (code, value) = aggregate_call(std::ptr::null_mut(), r#"{"dimension":"level"}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "query");
+
+        let text = CString::new("{}").unwrap();
+        assert_eq!(
+            logcore_query_aggregate(query, text.as_ptr(), std::ptr::null_mut()),
+            INVALID_ARG
+        );
+        assert_eq!(take_error()["params"]["field"], "out");
+
+        let (code, value) = crashes_call(query, r#"{"crashKinds":[4]}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "crashKinds");
+
+        let (code, value) = crashes_call(query, r#"{"limit":-1}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "limit");
+
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_query_aggregate_live_rejected() {
+        let dir = temp_dir("ffi-agg-live");
+        let req = logcore_core::testutil::device_request(&dir);
+        let (code, handle, _) = plan(&req);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Running));
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+
+        let (code, value) = aggregate_call(query, r#"{"dimension":"level"}"#);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null(), "采集查询不产出空结果或部分结果");
+        assert_eq!(take_error()["params"]["field"], "query");
+
+        let (code, value) = crashes_call(query, "{}");
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "query");
+
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_stop(handle), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    fn crash_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = temp_dir(tag);
+        let file = text_file(
+            &dir,
+            "c.log",
+            &[
+                "11-14 12:00:00.000  100  200 E AndroidRuntime: FATAL EXCEPTION: main",
+                "11-14 12:00:00.001  100  200 E AndroidRuntime: Process: com.example.app, PID: 100",
+                "11-14 12:00:00.002  100  200 E AndroidRuntime: java.lang.RuntimeException: boom",
+                "11-14 12:00:00.003  100  200 I T: normal 1",
+                "11-14 12:00:00.004  100  200 E AndroidRuntime: FATAL EXCEPTION: second",
+                "11-14 12:00:00.005  100  200 E AndroidRuntime: Process: com.example.other, PID: 100",
+                "11-14 12:00:00.006  100  200 E AndroidRuntime: not an exception",
+                "11-14 12:00:00.007  100  200 I T: normal 2",
+                "ANR in com.example.anr",
+            ],
+        );
+        (dir, file)
+    }
+
+    #[test]
+    fn cabi_query_crashes_roundtrip() {
+        let (dir, file) = crash_fixture("ffi-crash-roundtrip");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-cr", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+
+        let (code, value) = crashes_call(query, r#"{"crashKinds":[0],"limit":1}"#);
+        assert_eq!(code, OK);
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["row"], 0);
+        assert_eq!(items[0]["kind"], 0);
+        assert_eq!(items[0]["exceptionType"], "java.lang.RuntimeException");
+        assert_eq!(items[0]["packageName"], "com.example.app");
+        assert_eq!(items[0]["pid"], 100);
+        assert_eq!(items[0]["tid"], 200);
+        assert_eq!(value["total"], 2);
+        assert_eq!(value["truncated"], true);
+
+        let (code, value) = crashes_call(query, "{}");
+        assert_eq!(code, OK);
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3, "Java 两条 + ANR 一条");
+        assert_eq!(items[1]["row"], 4);
+        assert!(items[1]["exceptionType"].is_null(), "缺失异常类型返回 null");
+        assert_eq!(items[1]["packageName"], "com.example.other");
+        let anr = &items[2];
+        assert_eq!(anr["row"], 8);
+        assert_eq!(anr["kind"], 2);
+        assert!(anr["pid"].is_null(), "缺失进程号返回 null");
+        assert!(anr["tid"].is_null(), "缺失线程号返回 null");
+        assert_eq!(anr["packageName"], "com.example.anr");
+        assert_eq!(value["total"], 3);
+        assert_eq!(value["truncated"], false);
+
+        let (code, value) = crashes_call(query, r#"{"crashKinds":[1]}"#);
+        assert_eq!(code, OK);
+        assert!(value["items"].as_array().unwrap().is_empty());
+        assert_eq!(value["total"], 0);
+        assert_eq!(value["truncated"], false);
+
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn cabi_query_crashes_empty() {
+        let (dir, file) = paging_fixture("ffi-crash-empty");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ce", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let (code, value) = crashes_call(query, "{}");
+        assert_eq!(code, OK);
+        assert!(value["items"].as_array().unwrap().is_empty());
+        assert_eq!(value["total"], 0);
+        assert_eq!(value["truncated"], false);
         assert_eq!(logcore_free_query(query), OK);
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
