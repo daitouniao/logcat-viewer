@@ -32,6 +32,9 @@ export interface DocIdentity {
   tailHash?: string;
 }
 
+/** 显式编码轴（引擎编码轴四值；能力守卫沿用 encodingOverride，语义不变）。 */
+export type ExplicitEncoding = 'Utf8' | 'Gbk' | 'Utf16Le' | 'Utf16Be';
+
 export interface DocMeta {
   docId: string;
   path: string;
@@ -41,6 +44,21 @@ export interface DocMeta {
   markedCount: number;
   identity: DocIdentity | null;
   elapsedMs: number;
+  /** 源格式标识（descriptor.format，原样透出；缺失为空字符串）。 */
+  format: string;
+  /** 声明列集（descriptor.columns，每项含 id/labelKey/width；缺失为空数组）。 */
+  columns: Array<Record<string, unknown>>;
+  /** 装载模式（descriptor.loadMode：OneShot/Progressive；缺失为空字符串）。 */
+  loadMode: string;
+  /** 引擎实际读取路径（descriptor.sourcePath；缺失为 null）。 */
+  sourcePath: string | null;
+}
+
+/** 声明列集条目形状（descriptor.columns 的每项）。 */
+export interface DocColumn {
+  id: string;
+  labelKey: string;
+  width: number;
 }
 
 interface ResidentDoc {
@@ -50,9 +68,15 @@ interface ResidentDoc {
   rowCount: number;
   encoding: string;
   /** 打开时显式指定的编码；`undefined` 表示自动判定。重建时沿用该值。 */
-  encodingOverride?: 'Utf8' | 'Gbk';
+  encodingOverride?: ExplicitEncoding;
   /** 源格式（descriptor.format）：决定行记录对外形状（DLT 平铺十一列语义）。 */
   format: string;
+  /** 声明列集（descriptor.columns 原样驻留；缺失为空数组）。 */
+  columns: Array<Record<string, unknown>>;
+  /** 装载模式（descriptor.loadMode；缺失为空字符串）。 */
+  loadMode: string;
+  /** 引擎实际读取路径（descriptor.sourcePath；缺失为 null）。 */
+  sourcePath: string | null;
   markedCount: number;
   identity: DocIdentity | null;
 }
@@ -63,7 +87,7 @@ export interface OpenContext {
   /** 取消信号：中止打开（或中止查询触发的重建）。 */
   signal?: AbortSignal;
   /** 显式指定文件编码；省略时由引擎自动判定。 */
-  encoding?: 'Utf8' | 'Gbk';
+  encoding?: ExplicitEncoding;
 }
 
 /** rows 分页结果的统一形状（正向与反向共用）。 */
@@ -96,7 +120,7 @@ function buildRequestJson(
   path: string,
   tempDir: string,
   cacheDir: string,
-  encoding?: 'Utf8' | 'Gbk',
+  encoding?: ExplicitEncoding,
 ): string {
   return JSON.stringify({
     kind: 'File',
@@ -165,15 +189,7 @@ export class DocumentManager {
   current(): DocMeta | null {
     const doc = this.resident;
     if (doc === null) return null;
-    return {
-      docId: doc.docId,
-      path: doc.path,
-      rowCount: doc.rowCount,
-      encoding: doc.encoding,
-      markedCount: doc.markedCount,
-      identity: doc.identity,
-      elapsedMs: 0,
-    };
+    return this.metaOf(doc);
   }
 
   /** 打开（或复用/重建）文档并返回元信息；打开互斥下串行执行。 */
@@ -275,6 +291,10 @@ export class DocumentManager {
       markedCount: doc.markedCount,
       identity: doc.identity,
       elapsedMs: 0,
+      format: doc.format,
+      columns: doc.columns,
+      loadMode: doc.loadMode,
+      sourcePath: doc.sourcePath,
     };
   }
 
@@ -335,6 +355,9 @@ export class DocumentManager {
         encoding: typeof descriptor['encoding'] === 'string' ? descriptor['encoding'] : 'Utf8',
         ...(requestedEncoding !== undefined ? { encodingOverride: requestedEncoding } : {}),
         format: typeof descriptor['format'] === 'string' ? descriptor['format'] : '',
+        columns: descriptorColumns(descriptor),
+        loadMode: typeof descriptor['loadMode'] === 'string' ? descriptor['loadMode'] : '',
+        sourcePath: typeof descriptor['sourcePath'] === 'string' ? descriptor['sourcePath'] : null,
         markedCount,
         identity: {
           size: stat.size,
@@ -1081,6 +1104,19 @@ export class DocumentManager {
     }
     await this.engine.dispose();
   }
+}
+
+/**
+ * 描述符列集抽取（design D4：驻留而非二次读取）：columns 数组原样透出，
+ * 仅过滤非对象项；字段缺失或形状不符回退空数组，不使打开失败。
+ */
+export function descriptorColumns(descriptor: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw = descriptor['columns'];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (entry): entry is Record<string, unknown> =>
+      entry !== null && typeof entry === 'object' && !Array.isArray(entry),
+  );
 }
 
 /**

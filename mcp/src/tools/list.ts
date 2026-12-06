@@ -4,8 +4,11 @@ import { z } from 'zod';
 
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
-import type { DocumentManager, DocMeta, OpenContext } from '../docs/manager.js';
+import type { DocMeta, DocumentManager, ExplicitEncoding, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
+
+/** 显式编码四值（与引擎编码轴一致；能力守卫沿用 encodingOverride）。 */
+const EXPLICIT_ENCODINGS = ['Utf8', 'Gbk', 'Utf16Le', 'Utf16Be'] as const;
 
 export const listOutputSchema = z.object({
   docs: z.array(
@@ -17,6 +20,20 @@ export const listOutputSchema = z.object({
       /** 当前标记总数：打开时从侧车恢复的标记加上本会话经 marks 写入后的实时值。 */
       markedCount: z.number().int().nonnegative(),
       identity: z.union([z.null(), z.record(z.string(), z.unknown())]),
+      /** 源格式标识（引擎描述符 format，如 "Logcat" / "Dlt"）。 */
+      format: z.string(),
+      /** 声明列集（有序，每项含 id/labelKey/width），供调用方按列标识构造查询与导出。 */
+      columns: z.array(
+        z.object({
+          id: z.string(),
+          labelKey: z.string(),
+          width: z.number(),
+        }),
+      ),
+      /** 装载模式："OneShot"（一次性装载）或 "Progressive"（渐进装载）。 */
+      loadMode: z.string(),
+      /** 引擎实际读取的源路径（与请求路径可能不同，如解码产物）。 */
+      sourcePath: z.union([z.null(), z.string()]),
       elapsedMs: z.number().nonnegative(),
     }),
   ),
@@ -34,9 +51,11 @@ export const listInputSchema = z
   .object({
     path: z.string().optional().describe('要打开的日志文件绝对路径；省略则查询当前驻留文档'),
     encoding: z
-      .enum(['Utf8', 'Gbk'])
+      .enum(EXPLICIT_ENCODINGS)
       .optional()
-      .describe('显式指定文件编码（Utf8 或 Gbk）；省略时由引擎自动判定'),
+      .describe(
+        '显式指定文件编码（Utf8 / Gbk / Utf16Le / Utf16Be）；省略时由引擎自动判定',
+      ),
   })
   .strict();
 
@@ -45,27 +64,47 @@ export const listToolTitle = 'Open or inspect the log document (optional explici
 /**
  * 工具描述（面向模型）。
  *
- * 编码口径如实披露（mcp/log-access「正文按引擎归一后的文本返回」）：
- * UTF-8 与 GBK 均受支持，编码标识取引擎判定结果，GBK 源正文已归一为
- * UTF-8 返回（不是乱码）。只读边界一并声明，避免模型尝试写入类操作。
- * 标记口径与 search/marks 一致：markedCount 为当前总数（打开恢复 +
- * 本会话写入的实时回填值）。
+ * 编码口径如实披露（mcp/log-access「正文按引擎归一后的文本返回」）：四值编码
+ * 轴均受支持，编码标识取引擎判定结果，非 UTF-8 源正文已归一为 UTF-8 返回
+ * （不是乱码）。只读边界一并声明，避免模型尝试写入类操作。标记口径与
+ * search/marks 一致：markedCount 为当前总数（打开恢复 + 本会话写入的实时
+ * 回填值）。源描述元信息（format/columns/loadMode/sourcePath）原样取自引擎
+ * 描述符，供调用方按列标识构造查询与导出。
  */
 export const listToolDescription =
   'Open a log file by absolute path and return its metadata (document id, path, total row ' +
-  'count, encoding, current mark count, file identity), or omit "path" to inspect the ' +
+  'count, encoding, current mark count, file identity, source format, declared columns, ' +
+  'load mode and the engine\'s source path), or omit "path" to inspect the ' +
   'currently open document. The mark count ("markedCount") is the current total of rows ' +
   'marked in the document — marks restored from the companion mark file at open plus any ' +
   'marks written via the "marks" tool in this session; query them with "rows" using a ' +
   'filter {"markedOnly": true}. Files are opened ' +
-  'read-only; this tool never modifies the file. UTF-8 and GBK text logs are supported: ' +
-  'the log engine detects the file encoding and the "encoding" field reports it ("Utf8" ' +
-  'or "Gbk"); GBK files are transcoded to UTF-8, so their Chinese text is returned ' +
-  'readable instead of garbled. To override detection, pass "encoding" ("Utf8" or ' +
-  '"Gbk"); when omitted the engine detects the encoding automatically. Explicit ' +
-  'encoding requires an engine that supports it. Binary files are rejected. Opening a ' +
+  'read-only; this tool never modifies the file. UTF-8, GBK and UTF-16 (both byte orders) ' +
+  'text logs are supported: ' +
+  'the log engine detects the file encoding and the "encoding" field reports it ("Utf8", ' +
+  '"Gbk", "Utf16Le" or "Utf16Be"); non-UTF-8 sources are transcoded to UTF-8, so their ' +
+  'Chinese text is returned readable instead of garbled. To override detection, pass ' +
+  '"encoding" ("Utf8", "Gbk", "Utf16Le" or "Utf16Be"); when omitted the engine detects ' +
+  'the encoding automatically. Explicit ' +
+  'encoding requires an engine that supports it. Binary files are rejected. The "format" ' +
+  'field identifies the source format ("Logcat", "Dlt", ...) and "columns" is the ordered ' +
+  'declared column set (each entry carries "id", "labelKey" and "width") — use the column ' +
+  'ids to build query and export conditions; "loadMode" is "OneShot" or "Progressive", and ' +
+  '"sourcePath" is the path the engine actually reads (it can differ from the requested ' +
+  'path, e.g. a decoded artifact). These fields come from the engine descriptor unchanged; ' +
+  'a descriptor that lacks one of them yields an empty string, an empty array or null ' +
+  'instead of failing the call. Opening a ' +
   'large file may take a while (progress is reported when supported); cancellation is ' +
   'honored.';
+
+/** 列集条目整形：描述符条目原样取值，形状不符按空值兜底（不使 list 失败）。 */
+function toColumnEntry(entry: Record<string, unknown>): { id: string; labelKey: string; width: number } {
+  return {
+    id: typeof entry['id'] === 'string' ? entry['id'] : '',
+    labelKey: typeof entry['labelKey'] === 'string' ? entry['labelKey'] : '',
+    width: typeof entry['width'] === 'number' ? entry['width'] : 0,
+  };
+}
 
 /** 构造 list 工具的元信息条目（无驻留文档时 docs 为空数组）。 */
 function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
@@ -76,6 +115,10 @@ function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
     encoding: meta.encoding,
     markedCount: meta.markedCount,
     identity: (meta.identity as Record<string, unknown> | null) ?? null,
+    format: meta.format,
+    columns: meta.columns.map(toColumnEntry),
+    loadMode: meta.loadMode,
+    sourcePath: meta.sourcePath,
     elapsedMs: meta.elapsedMs,
   };
 }
@@ -97,7 +140,7 @@ export function createListTool(manager: DocumentManager): {
     async handle(args, ctx) {
       // schema 已把 path 校验为 string | undefined（null 在校验层拒绝），此处断言收窄。
       const path = args['path'] as string | undefined;
-      const encoding = args['encoding'] as 'Utf8' | 'Gbk' | undefined;
+      const encoding = args['encoding'] as ExplicitEncoding | undefined;
       const openCtx: OpenContext = {
         signal: ctx.signal,
         progress: ctx.progress,

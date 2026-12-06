@@ -8,7 +8,7 @@ import { z } from 'zod';
 
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
-import { isEmptyCondition } from './search.js';
+import { isEmptyCondition } from './filter-condition.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -67,7 +67,7 @@ export const summarizeInputSchema = z
       .record(z.string(), z.unknown())
       .optional()
       .describe(
-        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致，原样透传引擎；缺省对全文档行聚合，携带时先筛后聚合',
+        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；缺省对全文档行聚合，携带时先筛后聚合',
       ),
   })
   .strict();
@@ -88,9 +88,12 @@ export const summarizeToolDescription =
   'to summarize — it defaults to the currently open document, and an ' +
   'identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
   'The optional "filter" takes the same column-keyed object as the "search" ' +
-  'tool\'s "query" and is applied before aggregating, so the counts then ' +
+  'tool\'s "query" (including the "timeRange" interval condition ' +
+  '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval) and is applied ' +
+  'before aggregating, so the counts then ' +
   'describe the matching rows only; a filter with no valid condition is ' +
-  'rejected with TOOL_FAILED rather than silently meaning "no filter". ' +
+  'rejected with TOOL_FAILED rather than silently meaning "no filter" — a "timeRange" ' +
+  'with at least one non-empty endpoint is a valid condition on its own. ' +
   '"topN" caps the number of reported values (default 100, max 1000); when ' +
   'the distribution is truncated the result says so with "truncated": true. ' +
   'The analysis runs inside the log engine in one pass, so the time it takes ' +

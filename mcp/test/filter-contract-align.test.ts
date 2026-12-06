@@ -17,14 +17,16 @@ import { describe, it } from 'node:test';
 import { ToolErrorCode } from '../src/contract.js';
 import { ToolError } from '../src/tool-error.js';
 import { CRASH_KIND_NAMES } from '../src/logcore/crash-kind.js';
-import { hasValidCondition, isEmptyCondition } from '../src/tools/search.js';
+import { hasValidCondition, isEmptyCondition } from '../src/tools/filter-condition.js';
 import { searchToolDescription } from '../src/tools/search.js';
 import { rowsToolDescription } from '../src/tools/rows.js';
+import { summarizeToolDescription } from '../src/tools/summarize.js';
 import { contextToolDescription } from '../src/tools/context.js';
 import { exportToolDescription } from '../src/tools/export.js';
 import { marksToolDescription } from '../src/tools/marks.js';
 import { createSearchTool } from '../src/tools/search.js';
 import { createRowsTool } from '../src/tools/rows.js';
+import { createSummarizeTool } from '../src/tools/summarize.js';
 import type { DocumentManager } from '../src/docs/manager.js';
 import type { ToolContext } from '../src/tool-context.js';
 
@@ -47,6 +49,10 @@ function stubManager(calls: string[]): DocumentManager {
     rows: async () => {
       calls.push('rows');
       return { rows: [], start: 1, returned: 0, hitCount: 0, elapsedMs: 0 };
+    },
+    aggregate: async () => {
+      calls.push('aggregate');
+      return { items: [], totalDistinct: 0, truncated: false, hitCount: 0, elapsedMs: 0 };
     },
   } as unknown as DocumentManager;
 }
@@ -84,6 +90,57 @@ describe('有效条件判定（与服务端口径一致）', () => {
 
   it('未知列（值非对象）不构成有效条件', () => {
     assert.equal(isEmptyCondition({ foo: 1 }), true);
+  });
+});
+
+describe('时间区间条件（mcp-core-alignment：至少一端非空即有效）', () => {
+  it('任一端点非空字符串即判为有效条件', () => {
+    assert.equal(hasValidCondition({ timeRange: { from: '12-06 10:00:00', to: '12-06 10:00:01' } }), true);
+    assert.equal(hasValidCondition({ timeRange: { from: '12-06 10:00:00' } }), true);
+    assert.equal(hasValidCondition({ timeRange: { to: '12-06 10:00:01' } }), true);
+  });
+
+  it('两端都空或都缺省判为空条件（单独提交会被拒绝）', () => {
+    assert.equal(isEmptyCondition({ timeRange: {} }), true);
+    assert.equal(isEmptyCondition({ timeRange: { from: '', to: '' } }), true);
+    assert.equal(isEmptyCondition({ timeRange: { from: '' } }), true);
+    assert.equal(isEmptyCondition({ timeRange: { to: null } }), true);
+    assert.equal(isEmptyCondition({ timeRange: 'bad' }), true);
+    assert.equal(isEmptyCondition({ timeRange: ['12-06 10:00:00'] }), true);
+  });
+
+  it('时间区间与列条件相交仍判为有效', () => {
+    assert.equal(hasValidCondition({ timeRange: {}, msg: { values: ['ANR'] } }), true);
+    assert.equal(hasValidCondition({ timeRange: { from: '12-06 10:00:00' }, levels: [3] }), true);
+  });
+});
+
+describe('仅时间区间在三个工具上放行（不触碰判定拒绝路径）', () => {
+  it('search / rows / summarize 均进入数据面', async () => {
+    const searchCalls: string[] = [];
+    const rowsCalls: string[] = [];
+    const summarizeCalls: string[] = [];
+    const search = createSearchTool(stubManager(searchCalls));
+    const rows = createRowsTool(stubManager(rowsCalls));
+    const summarize = createSummarizeTool(stubManager(summarizeCalls));
+
+    const range = { timeRange: { from: '12-06 10:00:00', to: '12-06 10:00:01' } };
+    await search.handle({ query: range }, ctx);
+    await rows.handle({ filter: range }, ctx);
+    await summarize.handle({ groupBy: 'level', filter: range }, ctx);
+    assert.ok(searchCalls.includes('count'), 'search 应进入计数路径');
+    assert.ok(rowsCalls.includes('rows'), 'rows 应进入分页路径');
+    assert.ok(summarizeCalls.includes('aggregate'), 'summarize 应进入聚合路径');
+  });
+
+  it('两端全空的 timeRange 单独提交仍按空条件以 TOOL_FAILED 拒绝', async () => {
+    const calls: string[] = [];
+    const search = createSearchTool(stubManager(calls));
+    await assert.rejects(
+      () => search.handle({ query: { timeRange: {} } }, ctx),
+      (error: unknown) => error instanceof ToolError && error.code === ToolErrorCode.Failed,
+    );
+    assert.deepEqual(calls, [], '空条件路径不得触碰引擎');
   });
 });
 
@@ -139,6 +196,25 @@ describe('描述披露：取值域与文档标识语义', () => {
     assert.match(searchToolDescription, /"doc"/);
     assert.match(searchToolDescription, /TOOL_DOC_NOT_FOUND/);
     assert.match(searchToolDescription, /every valid level \(1–7\) is likewise treated as no condition/);
+  });
+
+  it('四个工具的描述均披露 timeRange 口径（端点格式、闭区间与至少一端）', () => {
+    for (const description of [
+      searchToolDescription,
+      rowsToolDescription,
+      summarizeToolDescription,
+      exportToolDescription,
+    ]) {
+      assert.match(description, /"timeRange"/);
+      assert.match(description, /MM-DD HH:MM:SS/);
+      assert.match(description, /closed interval/);
+      assert.match(description, /at least one (non-empty|required)/);
+    }
+    // search 需额外声明 timeRange 单独即有效条件。
+    assert.match(
+      searchToolDescription,
+      /a time range with at least one non-empty endpoint counts as a valid condition on its own/,
+    );
   });
 
   it('rows 披露取值域与文档标识语义', () => {

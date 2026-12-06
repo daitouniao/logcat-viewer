@@ -87,6 +87,53 @@ describe('list explicit encoding contract', () => {
     assert.equal(planOptions?.['encoding'], 'Gbk', '显式编码须写入 plan 请求 options.encoding');
   });
 
+  it('utf16_explicit_encoding_passes_plan_option_and_reports_descriptor', async () => {
+    for (const encoding of ['Utf16Le', 'Utf16Be'] as const) {
+      const engine = new FakeEngine();
+      let planOptions: Record<string, unknown> | undefined;
+      engine.on('encodingOverrideCapability', () => 'supported');
+      engine.on('plan', (args) => {
+        const request = JSON.parse(String(args['requestJson'])) as Record<string, unknown>;
+        planOptions = request['options'] as Record<string, unknown>;
+        return { slot: 1, planJson: {} };
+      });
+
+      const manager = makeManager(engine, { encoding });
+      const meta = await manager.open(fixturePath, { encoding });
+
+      assert.equal(
+        planOptions?.['encoding'],
+        encoding,
+        'UTF-16 显式编码须原样写入 plan 请求 options.encoding',
+      );
+      assert.equal(meta.encoding, encoding, '元信息编码标识取引擎描述符返回值');
+    }
+  });
+
+  it('utf16_explicit_encoding_unsupported_engine_rejected', async () => {
+    for (const capability of ['unsupported', 'unknown'] as const) {
+      const engine = new FakeEngine();
+      engine.on('encodingOverrideCapability', () => capability);
+      const tool = createListTool(makeManager(engine));
+
+      await assert.rejects(
+        () =>
+          tool.handle(
+            { path: fixturePath, encoding: 'Utf16Le' },
+            { signal: new AbortController().signal },
+          ),
+        (error: unknown) =>
+          error instanceof ToolError && error.code === ToolErrorCode.EngineUnavailable,
+        `能力 ${capability} 时 UTF-16 显式编码须拒绝为 TOOL_ENGINE_UNAVAILABLE`,
+      );
+      assert.equal(
+        engine.calls.some((call) => call.op === 'plan'),
+        false,
+        '能力不满足时不得静默退化为自动判定（不发起 plan）',
+      );
+    }
+  });
+
   it('list_explicit_encoding_unsupported_engine_rejected', async () => {
     for (const capability of ['unsupported', 'unknown'] as const) {
       const engine = new FakeEngine();
@@ -109,5 +156,102 @@ describe('list explicit encoding contract', () => {
         '能力不满足时不得静默退化为自动判定（不发起 plan）',
       );
     }
+  });
+});
+
+describe('list 源描述元信息（mcp-core-alignment design D4）', () => {
+  const LOGCAT_COLUMNS = [
+    { id: 'time', labelKey: 'ColTime', width: 130 },
+    { id: 'level', labelKey: 'ColLevel', width: 40 },
+    { id: 'pid', labelKey: 'ColPid', width: 60 },
+    { id: 'tid', labelKey: 'ColTid', width: 60 },
+    { id: 'tag', labelKey: 'ColTag', width: 100 },
+    { id: 'message', labelKey: 'ColMessage', width: 420 },
+  ];
+  const DLT_COLUMNS = [
+    { id: 'time', labelKey: 'ColTime', width: 130 },
+    { id: 'ecu', labelKey: 'ColEcu', width: 80 },
+    { id: 'session', labelKey: 'ColSession', width: 60 },
+    { id: 'mcnt', labelKey: 'ColMcnt', width: 50 },
+    { id: 'noar', labelKey: 'ColNoar', width: 50 },
+    { id: 'type', labelKey: 'ColType', width: 60 },
+    { id: 'subtype', labelKey: 'ColSubtype', width: 60 },
+    { id: 'apid', labelKey: 'ColApid', width: 70 },
+    { id: 'ctid', labelKey: 'ColCtid', width: 70 },
+    { id: 'level', labelKey: 'ColLevel', width: 40 },
+    { id: 'message', labelKey: 'ColMessage', width: 420 },
+  ];
+
+  function makeMetaTool(engine: FakeEngine, descriptors: Record<string, unknown>) {
+    return createListTool(makeManager(engine, descriptors));
+  }
+
+  it('logcat 文档元信息含六列、装载模式与源路径', async () => {
+    const engine = new FakeEngine();
+    engine.on('encodingOverrideCapability', () => 'supported');
+    engine.on('plan', () => ({ slot: 1, planJson: {} }));
+    const tool = makeMetaTool(engine, {
+      format: 'Logcat',
+      columns: LOGCAT_COLUMNS,
+      loadMode: 'OneShot',
+      sourcePath: fixturePath,
+    });
+
+    const output = await tool.handle(
+      { path: fixturePath },
+      { signal: new AbortController().signal },
+    );
+    const doc = output.docs[0]!;
+    assert.equal(doc.format, 'Logcat');
+    assert.deepEqual(
+      doc.columns.map((column) => column.id),
+      ['time', 'level', 'pid', 'tid', 'tag', 'message'],
+      'logcat 六列按声明顺序输出',
+    );
+    assert.equal(doc.loadMode, 'OneShot');
+    assert.equal(doc.sourcePath, fixturePath);
+  });
+
+  it('DLT 文档元信息含十一列', async () => {
+    const engine = new FakeEngine();
+    engine.on('encodingOverrideCapability', () => 'supported');
+    engine.on('plan', () => ({ slot: 1, planJson: {} }));
+    const tool = makeMetaTool(engine, {
+      format: 'Dlt',
+      columns: DLT_COLUMNS,
+      loadMode: 'Progressive',
+      sourcePath: fixturePath,
+    });
+
+    const output = await tool.handle(
+      { path: fixturePath },
+      { signal: new AbortController().signal },
+    );
+    const doc = output.docs[0]!;
+    assert.equal(doc.format, 'Dlt');
+    assert.equal(doc.columns.length, 11, 'DLT 十一列');
+    assert.deepEqual(
+      doc.columns.map((column) => column.id),
+      ['time', 'ecu', 'session', 'mcnt', 'noar', 'type', 'subtype', 'apid', 'ctid', 'level', 'message'],
+    );
+    assert.equal(doc.loadMode, 'Progressive');
+  });
+
+  it('描述符缺字段时回退空值且不失败', async () => {
+    const engine = new FakeEngine();
+    engine.on('encodingOverrideCapability', () => 'supported');
+    engine.on('plan', () => ({ slot: 1, planJson: {} }));
+    // makeManager 的 getDescriptor 兜底只给 encoding；其余字段全部缺失。
+    const tool = makeMetaTool(engine, {});
+
+    const output = await tool.handle(
+      { path: fixturePath },
+      { signal: new AbortController().signal },
+    );
+    const doc = output.docs[0]!;
+    assert.equal(doc.format, '');
+    assert.deepEqual(doc.columns, []);
+    assert.equal(doc.loadMode, '');
+    assert.equal(doc.sourcePath, null);
   });
 });

@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 
 import { presentRow } from '../src/docs/manager.js';
 import { contextRowSchema, rowSchema } from '../src/tools/rows.js';
-import { hasValidCondition } from '../src/tools/search.js';
+import { hasValidCondition } from '../src/tools/filter-condition.js';
 
 const ENGINE_DLT_ROW = {
   engineRow: 0,

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN } from '../logcore/crash-kind.js';
-import { isEmptyCondition } from './search.js';
+import { isEmptyCondition } from './filter-condition.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -113,7 +113,7 @@ export const rowsInputSchema = z
       .record(z.string(), z.unknown())
       .optional()
       .describe(
-        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致，原样透传引擎；缺省对全文档行分页，携带时只对命中行集分页并给出 hitCount',
+        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；缺省对全文档行分页，携带时只对命中行集分页并给出 hitCount',
       ),
   })
   .strict();
@@ -128,7 +128,9 @@ export const rowsToolDescription =
   'Backward paging: "end" (exclusive 1-based line number; mutually exclusive with "start") ' +
   'returns the page of rows immediately before that line, in ascending order — useful for ' +
   'stepping backwards through a filtered hit set. With "filter" (same column-keyed shape as ' +
-  '"search", including regex mode and "markedOnly"; the column value ranges are the same as ' +
+  '"search", including regex mode, "markedOnly" and the "timeRange" interval condition ' +
+  '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval with at least one ' +
+  'non-empty endpoint; the column value ranges are the same as ' +
   'in "search" — levels 1–7, minutes 0–59, crash kinds 0–3, sessions 0–4294967295, message ' +
   'counters / noars 0–255 — and out-of-range values are ' +
   'rejected as invalid arguments): pages over matching rows only, plus ' +
@@ -139,7 +141,8 @@ export const rowsToolDescription =
   'marks yields 0 hits; check "markedCount" via "list" first. An empty ' +
   '"filter" (no valid condition) is rejected with an error rather than falling back to ' +
   'paging all rows — a "levels" filter covering every valid level (1–7) counts as no valid ' +
-  'condition, since it selects every row. Each row carries its line number, level, pid/tid, ' +
+  'condition, since it selects every row, while a "timeRange" with at least one non-empty ' +
+  'endpoint is a valid condition on its own. Each row carries its line number, level, pid/tid, ' +
   'tag, the raw line ' +
   'text and "marked" (whether the row carries a mark). Crash rows additionally carry ' +
   '"crash" (the crash kind by name: "java", "native", "anr", "tombstone", or "unknown" ' +

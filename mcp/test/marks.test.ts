@@ -266,7 +266,8 @@ describe('marks tool contract', () => {
       assert.doesNotMatch(list.description, /never writes marks/);
       // 编码口径（mcp/log-access「正文按引擎归一后的文本返回」）：UTF-8 与 GBK 均受支持，
       // GBK 源由引擎判定并转码为 UTF-8 返回；不得再宣称「仅支持 UTF-8」或「GBK 乱码」。
-      assert.match(list.description, /UTF-8 and GBK text logs are supported/i);
+      assert.match(list.description, /UTF-8, GBK and UTF-16 \(both byte orders\) text logs are supported/i);
+      assert.match(list.description, /"Utf8", "Gbk", "Utf16Le" or "Utf16Be"/i);
       assert.match(list.description, /transcoded to UTF-8/i);
       assert.doesNotMatch(list.description, /Only UTF-8/i);
       assert.doesNotMatch(list.description, /mojibake/i);

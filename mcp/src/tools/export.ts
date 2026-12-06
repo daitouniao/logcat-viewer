@@ -41,7 +41,7 @@ export const exportInputSchema = z
     filter: logFilterSchema
       .optional()
       .describe(
-        '匹配条件：形状与 "search" 的 query 一致，原样透传引擎；省略或空对象表示导出全量文档（与 "search" 的空条件拒绝口径不同）',
+        '匹配条件：形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；省略或空对象表示导出全量文档（与 "search" 的空条件拒绝口径不同）',
       ),
   })
   .strict();
@@ -56,7 +56,9 @@ export const exportToolDescription =
   'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
   'tags/pids/tids/levels/minutes, markedOnly, crashKinds — a numeric array of crash ' +
-  'kinds 0–3: Java, Native, ANR, Tombstone, and the DLT dimensions ecus/types/subtypes/' +
+  'kinds 0–3: Java, Native, ANR, Tombstone, the "timeRange" interval condition ' +
+  '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} (closed interval, at least one ' +
+  'non-empty endpoint, validated by the engine), and the DLT dimensions ecus/types/subtypes/' +
   'apids/ctids plus sessions/messageCounters/noars; the valid values are levels 1–7, ' +
   'minutes 0–59, crash kinds 0–3, sessions 0–4294967295 and message counters / noars ' +
   '0–255, and out-of-range values are rejected as invalid arguments). If ' +
