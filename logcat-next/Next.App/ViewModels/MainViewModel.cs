@@ -624,6 +624,56 @@ public sealed class MainViewModel : INotifyPropertyChanged
         set => SetFilterInput(_filter.CtidInput, value, v => _filter.CtidInput = v);
     }
 
+    /// <summary>时间区间起始原文（design D8）：面板内输入不自动生效，不走防抖；面板关闭统一校验生效。</summary>
+    public string TimeFromText
+    {
+        get => _filter.TimeFromInput;
+        set
+        {
+            var next = value ?? "";
+            if (_filter.TimeFromInput == next)
+            {
+                return;
+            }
+            _filter.TimeFromInput = next;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>时间区间结束原文。</summary>
+    public string TimeToText
+    {
+        get => _filter.TimeToInput;
+        set
+        {
+            var next = value ?? "";
+            if (_filter.TimeToInput == next)
+            {
+                return;
+            }
+            _filter.TimeToInput = next;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
+    /// <summary>崩溃类别勾选（0–3）：面板内勾选只更新状态，面板关闭统一生效。</summary>
+    public IReadOnlyList<int> CrashKinds
+    {
+        get => _filter.CrashKinds;
+        set
+        {
+            if (_filter.CrashKinds.SequenceEqual(value))
+            {
+                return;
+            }
+            _filter.CrashKinds = value;
+            _filter.ClearErrorOnInputChange();
+            Raise();
+        }
+    }
+
     /// <summary>条件原文的共同写入路径：变化时清错误、通知并安排自动生效。</summary>
     void SetFilterInput(string current, string? value, Action<string> set)
     {
@@ -674,6 +724,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _filter.LevelMask = _filter.AppliedLevelMask;
         Raise(nameof(LevelMask));
         Raise(nameof(LevelSummary));
+    }
+
+    /// <summary>高级面板 Esc 取消：恢复到已生效的时间区间与崩溃类别（design D8）。</summary>
+    public void RestoreAppliedAdvanced()
+    {
+        _filter.TimeFromInput = _filter.AppliedTimeFrom;
+        _filter.TimeToInput = _filter.AppliedTimeTo;
+        _filter.CrashKinds = _filter.AppliedCrashKinds;
+        Raise(nameof(TimeFromText));
+        Raise(nameof(TimeToText));
+        Raise(nameof(CrashKinds));
     }
 
     /// <summary>过滤套用 / 清除后的滚动目标（视图行号）；窗口据此移动滚动条。</summary>
@@ -2171,6 +2232,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(SubtypeText));
         Raise(nameof(ApidText));
         Raise(nameof(CtidText));
+        Raise(nameof(TimeFromText));
+        Raise(nameof(TimeToText));
+        Raise(nameof(CrashKinds));
         Raise(nameof(LevelMask));
         Raise(nameof(AppliedLevelMask));
         Raise(nameof(LevelSummary));

@@ -87,11 +87,29 @@ public sealed class FilterController
     /// <summary>DLT CTID 条件原文。</summary>
     public string CtidInput { get; set; } = "";
 
+    /// <summary>时间区间起始原文（design D2/D8）：面板内输入不即时生效，面板关闭统一校验。</summary>
+    public string TimeFromInput { get; set; } = "";
+
+    /// <summary>时间区间结束原文。</summary>
+    public string TimeToInput { get; set; } = "";
+
+    /// <summary>崩溃类别勾选（0–3，design D4）：空集合视为未启用；采集态保持可用。</summary>
+    public IReadOnlyList<int> CrashKinds { get; set; } = [];
+
     /// <summary>级别位掩码（码 1–7 对应位 0–6）；空集或全集视为未启用。</summary>
     public int LevelMask { get; set; }
 
     /// <summary>已生效的级别位掩码；级别面板 Esc 取消时恢复到此值。</summary>
     public int AppliedLevelMask => _appliedConditions?.LevelMask ?? 0;
+
+    /// <summary>已生效的时间区间起始；高级面板 Esc 取消时恢复到此值。</summary>
+    public string AppliedTimeFrom => _appliedConditions?.TimeFrom ?? "";
+
+    /// <summary>已生效的时间区间结束。</summary>
+    public string AppliedTimeTo => _appliedConditions?.TimeTo ?? "";
+
+    /// <summary>已生效的崩溃类别勾选。</summary>
+    public IReadOnlyList<int> AppliedCrashKinds => _appliedConditions?.CrashKinds ?? [];
 
     public bool IsActive { get; private set; }
 
@@ -169,7 +187,8 @@ public sealed class FilterController
         var parsed = FilterConditions.Parse(new FilterInputs(
             Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly,
             EcuInput, SessionInput, McntInput, NoarInput, TypeInput, SubtypeInput, ApidInput, CtidInput,
-            MessageOptions, TagOptions, PidExclude, TidExclude));
+            MessageOptions, TagOptions, PidExclude, TidExclude,
+            TimeFromInput, TimeToInput, CrashKinds));
         if (parsed.ErrorKey is not null)
         {
             SetError(parsed.ErrorKey, parsed.ErrorField);
@@ -311,6 +330,9 @@ public sealed class FilterController
         SubtypeInput = "";
         ApidInput = "";
         CtidInput = "";
+        TimeFromInput = "";
+        TimeToInput = "";
+        CrashKinds = [];
         LevelMask = 0;
         MarkedOnly = false;
         MessageOptions = FilterTextOptions.Default;
@@ -360,6 +382,9 @@ public sealed class FilterController
         SubtypeInput = "";
         ApidInput = "";
         CtidInput = "";
+        TimeFromInput = "";
+        TimeToInput = "";
+        CrashKinds = [];
         LevelMask = 0;
         HitCount = 0;
         Elapsed = null;
@@ -482,6 +507,9 @@ public sealed class FilterController
         && SubtypeInput.Length == 0
         && ApidInput.Length == 0
         && CtidInput.Length == 0
+        && TimeFromInput.Length == 0
+        && TimeToInput.Length == 0
+        && CrashKinds.Count == 0
         && LevelMask == 0
         && !MarkedOnly;
 

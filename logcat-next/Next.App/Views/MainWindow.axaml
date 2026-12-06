@@ -136,17 +136,28 @@
             ClipToBounds="True"
             PointerWheelChanged="OnChromeWheel">
       <Canvas x:Name="FilterRow" Height="24" ClipToBounds="True">
-        <CheckBox x:Name="MarkedOnlyCheck"
-                  AutomationProperties.AutomationId="MarkedOnlyCheck"
-                  Canvas.Left="0" Canvas.Top="0"
-                  Content="{Binding MarkedOnlyCheckText}"
-                  HorizontalAlignment="Left" VerticalAlignment="Center"
-                  Height="20" MinHeight="0" MinWidth="0" Padding="0"
-                  IsChecked="{Binding MarkedOnly, Mode=TwoWay}"
-                  IsEnabled="{Binding MarkedOnlyEnabled}"
-                  Focusable="False"
-                  ToolTip.Tip="{Binding MarkedOnlyText}"
-                  Click="OnMarkedOnlyClick" />
+        <!-- 行首区（spec 高级条件入口与面板）：「仅看标记」与高级条件入口同区，跟随标记文本宽度排布 -->
+        <StackPanel x:Name="FilterStartPanel" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+          <CheckBox x:Name="MarkedOnlyCheck"
+                    AutomationProperties.AutomationId="MarkedOnlyCheck"
+                    Content="{Binding MarkedOnlyCheckText}"
+                    HorizontalAlignment="Left" VerticalAlignment="Center"
+                    Height="20" MinHeight="0" MinWidth="0" Padding="0"
+                    IsChecked="{Binding MarkedOnly, Mode=TwoWay}"
+                    IsEnabled="{Binding MarkedOnlyEnabled}"
+                    Focusable="False"
+                    ToolTip.Tip="{Binding MarkedOnlyText}"
+                    Click="OnMarkedOnlyClick" />
+          <Button x:Name="AdvancedFilterButton"
+                  AutomationProperties.AutomationId="AdvancedFilterButton"
+                  Content="⋯"
+                  Height="20" MinHeight="0" Width="18" Padding="0"
+                  HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                  VerticalAlignment="Center"
+                  IsEnabled="{Binding FilterEnabled}"
+                  ToolTip.Tip="{loc:Loc Key=Filter.Advanced.Tooltip}"
+                  Click="OnAdvancedFilterClick" />
+        </StackPanel>
         <TextBox x:Name="MinuteBox" Canvas.Top="0"
                  Text="{Binding MinuteText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"
