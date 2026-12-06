@@ -994,7 +994,8 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 
 > 2026-12-06 **mcp-crash-stats**：MCP 全量实测 **267 条，267 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll——worktree 内 `cargo build` 自建产物，引擎 e2e 启用）。
-> 较同基点基线 **253 条 +14**——分析面（`crashes` / `summarize` 两个新工具，工具总数 7 → 9）14 条：描述面 2 条（两工具标题与
+> 较同基点基线 **253 条 +14**；合入 `master` 后（含 master 侧 `logcore-crash-context` 的 +3）全量
+> **270 条，270 通过 / 0 失败 / 0 跳过**——分析面（`crashes` / `summarize` 两个新工具，工具总数 7 → 9）14 条：描述面 2 条（两工具标题与
 > 关键句：类别命名枚举、四个维度、「元数据缺失」项、引擎内一次完成与耗时随文档规模增长）、
 > 参数校验 2 条（未打开文档两个工具均以 `TOOL_DOC_NOT_FOUND` 拒绝；非法崩溃类别与未声明入参键
 > 均 `TOOL_FAILED`）、符号缺失降级 1 条（绑定层：两个分析原语符号缺失时绑定照常构造、两个分析
