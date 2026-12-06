@@ -1,8 +1,8 @@
 # MCP 崩溃面与统计聚合面：探针实测
 
-- 状态：**已定稿**（探索与取证产物；实施走 OpenSpec change `mcp-crash-stats`）
+- 状态：**已归档**（探索与取证产物；对应 change `mcp-crash-stats` 已于 2026-12-06 归档，实施路径最终改为绑定引擎分析原语，宿主侧扫描方案未采用）
 - 日期：2026-12-03
-- 关联：`openspec/changes/mcp-crash-stats/`（proposal / design / specs / tasks）；探索稿 `openspec/notes/archive/2026-11-28-MCP-FUNCTIONALITY.md`（`summarize` / `crashes` 两工具的原始规划）
+- 关联：change `mcp-crash-stats`（已归档，2026-12-06）；探索稿 `openspec/notes/archive/2026-11-28-MCP-FUNCTIONALITY.md`（`summarize` / `crashes` 两工具的原始规划）
 - 验收结论：不适用（本文只做探索取证，不实施）
 
 > 本文记录的是**实测事实**（探针脚本见 `.tmp-test/mcp-agg-probe.mjs` 与 `.tmp-test/mcp-agg-probe2.mjs`），不是推测。探针只用现有 C ABI 原语，不修改任何代码或 Rust 侧。
