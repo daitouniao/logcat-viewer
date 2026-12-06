@@ -150,3 +150,19 @@ jobs:
 
       - name: Test
         run: npm test
+
+      # 发现链验证：清空 LOGCAT_LOGCORE_DLL，让宿主走完整发现链
+      # （显式路径 → 环境变量 → vendor → 开发树回退），并做一次真实数据访问。
+      #
+      # 上面的 Test 步骤靠环境变量命中 dll，覆盖不到回退分支——回退命中的是
+      # 与当前源码不同代的产物时（发布档是跨 change 复用的本地缓存），故障
+      # 只在本地出现、CI 看不见。此步骤专测该分支：探针确认命中的途径确是
+      # 开发树回退，端到端用例据此跑一次真实数据访问。
+      #
+      # 既有用例集与通过标准不变，此为新增的独立步骤。
+      - name: Verify dll discovery fallback (dev tree)
+        env:
+          LOGCAT_LOGCORE_DLL: ''
+        run: |
+          node dev/probe-dll-path.mjs devtree
+          node --test "dist/test/log-access.test.js"

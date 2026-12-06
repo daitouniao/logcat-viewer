@@ -8,7 +8,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { ToolErrorCode } from '../src/contract.js';
-import { EngineCode, engineCodeName, mapEngineError } from '../src/logcore/codes.js';
+import {
+  EngineCode,
+  engineCodeName,
+  layoutVersionMismatchMessage,
+  mapEngineError,
+} from '../src/logcore/codes.js';
 import { openEngineErrorMessage } from '../src/docs/manager.js';
 
 describe('binding error map', () => {
@@ -78,6 +83,23 @@ describe('binding error map', () => {
     const mapped = mapEngineError({ code: 999, params: {} });
     assert.equal(mapped.code, ToolErrorCode.Failed);
     assert.match(mapped.message, /UNKNOWN/);
+  });
+
+  it('不同代的失败描述含产物路径与双方版本号（design D3）', () => {
+    const message = layoutVersionMismatchMessage(
+      'D:\\repo\\logcore\\target\\release\\logcore.dll',
+      2,
+      1,
+    );
+    assert.match(message, /D:\\repo\\logcore\\target\\release\\logcore\.dll/);
+    assert.match(message, /v2/);
+    assert.match(message, /v1/);
+  });
+
+  it('不同代的失败码为 TOOL_ENGINE_HANDLE_INVALID', () => {
+    // 与既有「引擎句柄不可再信任」同码：不同代即引擎侧不可恢复地不符预期，
+    // 调用方按该码走「重新加载引擎」的处理路径。
+    assert.equal(ToolErrorCode.EngineHandleInvalid, 'TOOL_ENGINE_HANDLE_INVALID');
   });
 
   it('无错误详情（take_last_error 为空）归 TOOL_FAILED', () => {

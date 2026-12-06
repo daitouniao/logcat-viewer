@@ -22,26 +22,22 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
 import { sidecarPathFor, writeMarksSidecar } from './helpers/marks-sidecar.js';
+import { findDevtreeDll } from '../src/logcore/discovery.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-/** 供测试解析 dll 的查找链：环境变量 → 自工程根向上的开发树回退。 */
+/**
+ * 供测试解析 dll 的查找链：环境变量 → 自工程根向上的开发树回退。
+ *
+ * 回退一段直接复用生产实现（`findDevtreeDll`），不另写一份档位顺序——
+ * 否则用例里的回退次序会与实现漂移，CI 的发现链验证也就失去意义。
+ */
 function resolveDllForTests(): string | null {
   const fromEnv = process.env.LOGCAT_LOGCORE_DLL;
   if (fromEnv !== undefined && fromEnv !== '') {
     return existsSync(fromEnv) ? fromEnv : null;
   }
-  let dir = path.resolve(here, '..', '..');
-  for (let depth = 0; depth < 8; depth += 1) {
-    for (const profile of ['release', 'debug']) {
-      const candidate = path.join(dir, 'logcore', 'target', profile, 'logcore.dll');
-      if (existsSync(candidate)) return candidate;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-  return null;
+  return findDevtreeDll([path.resolve(here, '..', '..')]);
 }
 
 const DLL_PATH = resolveDllForTests();

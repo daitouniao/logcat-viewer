@@ -63,6 +63,29 @@ export class PageLayoutError extends Error {
   }
 }
 
+/**
+ * 页布局版本不符（宿主与引擎不同代）的失败（design D2）。
+ *
+ * 单独成类是为了让调用层能识别出「不同代」这一根因，并据此构造带
+ * 「实际产物路径 + 期望版本 + 实际版本」的可定位失败，而不是笼统的
+ * 解码异常——两者在错误通道上不同（前者为引擎句柄失效，后者为普通失败）。
+ */
+export class PageLayoutVersionError extends PageLayoutError {
+  /** 宿主期望的页布局版本。 */
+  readonly expectedVersion: number;
+  /** 引擎产物实际携带的页布局版本。 */
+  readonly actualVersion: number;
+
+  constructor(expectedVersion: number, actualVersion: number) {
+    super(
+      `Page buffer layout version mismatch: host expects v${expectedVersion}, engine produced v${actualVersion}`,
+    );
+    this.name = 'PageLayoutVersionError';
+    this.expectedVersion = expectedVersion;
+    this.actualVersion = actualVersion;
+  }
+}
+
 function readU32(bytes: Uint8Array, offset: number): number {
   return (
     bytes[offset]! |
@@ -116,8 +139,10 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
   if (readU32(bytes, 0) !== MAGIC) {
     throw new PageLayoutError('Page buffer magic mismatch');
   }
-  if (readU32(bytes, 4) !== VERSION) {
-    throw new PageLayoutError('Page buffer layout version mismatch');
+  const version = readU32(bytes, 4);
+  if (version !== VERSION) {
+    // 不同代：带上双方版本号，供上层构造可定位失败（design D2）。
+    throw new PageLayoutVersionError(VERSION, version);
   }
 
   const rowCount = readU32(bytes, 8);

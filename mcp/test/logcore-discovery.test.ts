@@ -4,9 +4,10 @@
  * 纯契约层用例，不依赖真实 dll 存在：优先级与回退形态在这里钉死。
  */
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { resolveDllPath } from '../src/logcore/discovery.js';
+import { DEVTREE_PROFILE_ORDER, findDevtreeDll, resolveDllPath } from '../src/logcore/discovery.js';
 
 describe('dll discovery', () => {
   it('显式路径优先于一切', () => {
@@ -84,5 +85,36 @@ describe('dll discovery', () => {
         process.env.LOGCAT_LOGCORE_DLL = previous;
       }
     }
+  });
+
+  it('开发树回退在两档位产物并存时命中调试档（design D4）', () => {
+    // 调试产物随每次 `cargo build` 更新，发布档是跨 change 复用的本地缓存，
+    // 容易与当前源码不同代——回退须优先取调试档。
+    const root = 'C:\\fake\\repo';
+    const existing = new Set([
+      join(root, 'logcore', 'target', 'debug', 'logcore.dll'),
+      join(root, 'logcore', 'target', 'release', 'logcore.dll'),
+    ]);
+    const found = findDevtreeDll([root], (candidate) => existing.has(candidate));
+    assert.equal(found, join(root, 'logcore', 'target', 'debug', 'logcore.dll'));
+  });
+
+  it('开发树回退仅有发布档产物时命中发布档', () => {
+    const root = 'C:\\fake\\repo';
+    const release = join(root, 'logcore', 'target', 'release', 'logcore.dll');
+    const found = findDevtreeDll([root], (candidate) => candidate === release);
+    assert.equal(found, release);
+  });
+
+  it('开发树回退档位顺序为调试档优先', () => {
+    assert.deepEqual([...DEVTREE_PROFILE_ORDER], ['debug', 'release']);
+  });
+
+  it('开发树回退自根目录逐层向上查找', () => {
+    // 产物目录不在起点时，须向上找到含 `logcore/target` 的祖先目录。
+    const root = 'C:\\fake\\repo\\sub\\dir';
+    const target = join('C:\\fake\\repo', 'logcore', 'target', 'debug', 'logcore.dll');
+    const found = findDevtreeDll([root], (candidate) => candidate === target);
+    assert.equal(found, target);
   });
 });
