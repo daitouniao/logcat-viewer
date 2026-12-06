@@ -20,12 +20,24 @@ public enum FilterAction
 /// </summary>
 public sealed class FilterController
 {
+    /// <summary>BUSY 重试次数上限（首次开启之外的重试轮数；共 3 次尝试，design D3）。</summary>
+    const int BusyRetryCount = 2;
+
+    /// <summary>BUSY 重试间隔（ms）：窗口来源为旧查询释放完成（毫秒级）+ 消费者 150ms 批间隔锁。</summary>
+    const int BusyRetryDelayMs = 30;
+
     readonly LocalizationService _loc;
     readonly Func<string, IQueryPageSource> _openQuery;
     long _version;
     long _appliedAnchorDocRow;
     long? _pendingScroll;
     FilterConditionSet? _appliedConditions;
+
+    /// <summary>
+    /// 最近一次登记的查询释放任务（pending-release，设计 D2）：引擎限制采集源同一时刻至多一个活动查询，
+    /// 开启新查询前须等待旧查询释放完成。清除 / 切换登记，重置丢弃登记（装载后源已切换，无顺序依赖）。
+    /// </summary>
+    Task? _pendingRelease;
 
     public FilterController(LocalizationService localization, Func<string, IQueryPageSource> openQuery)
     {
@@ -84,8 +96,9 @@ public sealed class FilterController
     public bool IsActive { get; private set; }
 
     /// <summary>
-    /// 采集期实时过滤模式：同一采集源至多一个活动查询，切换条件须先释放旧结果集再开启新查询，
-    /// 失败后回到全量采集视图（文件视图仍保持"失败保持原视图"）。由宿主在采集态设置。
+    /// 采集期实时过滤模式：同一采集源至多一个活动查询，开启新查询前先等待旧结果集释放完成，
+    /// 遇占用自动重试；失败后回落全量采集视图——无本地化原因的引擎错误静默回落，有原因的提示
+    /// （文件视图保持"失败保持原视图"且一律提示）。由宿主在采集态设置。
     /// </summary>
     public bool LiveMode { get; set; }
 
@@ -120,7 +133,7 @@ public sealed class FilterController
 
     public IViewRowSource? View { get; private set; }
 
-    /// <summary>失败原因键（未识别错误码为 null，表示走通用文案）。</summary>
+    /// <summary>失败原因键（未识别错误码为 null，表示走通用文案；采集态引擎码无条目时静默不呈现）。</summary>
     public string? ErrorReasonKey { get; private set; }
 
     /// <summary>出错字段：窗口据此给对应输入框加红框。</summary>
@@ -187,18 +200,19 @@ public sealed class FilterController
         ClearError(raise: false);
         RaiseChanged();
 
-        // 采集态：引擎限制同一源至多一个活动查询，先释放旧实时结果集再开新查询。
+        // 采集态：引擎限制同一源至多一个活动查询，先释放旧实时结果集再开新查询；
+        // 释放登记为待释放任务，开启前等待其完成（design D1/D2）。
         var retired = LiveMode ? View : null;
         if (retired is not null)
         {
             View = null;
             IsActive = false;
-            _ = Task.Run(() => (retired as IDisposable)?.Dispose());
+            _pendingRelease = Task.Run(() => (retired as IDisposable)?.Dispose());
         }
 
         try
         {
-            var opened = await Task.Run(() => OpenQuery(payload, anchorDocRow)).ConfigureAwait(true);
+            var opened = await Task.Run(() => OpenAfterPendingRelease(payload, anchorDocRow, version)).ConfigureAwait(true);
             if (version != _version)
             {
                 // 装载新文件等已顶替本次请求：丢弃晚到结果（design D6）
@@ -236,8 +250,22 @@ public sealed class FilterController
                     HitCount = 0;
                     Elapsed = null;
                     ActiveKeywords = [];
+                    var reasonKey = MapErrorKey(error);
+                    if (reasonKey is not null || error is not LogcoreException)
+                    {
+                        // 白名单口径（design D4）：已知引擎码提示原因；宿主侧意外异常走通用文案
+                        SetError(reasonKey);
+                    }
+                    else
+                    {
+                        // 瞬态耗尽 / 生命周期 / 未识别引擎码：静默回落，不呈现任何错误
+                        RaiseChanged();
+                    }
                 }
-                SetError(MapErrorKey(error));
+                else
+                {
+                    SetError(MapErrorKey(error));
+                }
             }
             return version == _version ? FilterAction.Unchanged : FilterAction.Busy;
         }
@@ -294,7 +322,7 @@ public sealed class FilterController
         View = null;
         if (retired is IDisposable disposable)
         {
-            _ = Task.Run(disposable.Dispose);
+            _pendingRelease = Task.Run(disposable.Dispose);
         }
         IsActive = false;
         HitCount = 0;
@@ -341,6 +369,7 @@ public sealed class FilterController
         ClearError(raise: false);
         var retired = View;
         View = null;
+        _pendingRelease = null;   // 装载后源已切换，旧查询释放与后续开启无顺序依赖（design D2）
         if (retired is IDisposable disposable)
         {
             _ = Task.Run(disposable.Dispose);
@@ -348,12 +377,50 @@ public sealed class FilterController
         RaiseChanged();
     }
 
+    /// <summary>
+    /// 采集态开启入口：先等待最近登记的释放任务完成（pending-release，design D2），
+    /// 保证引擎单活动查询登记位已腾出；遇 BUSY（登记位仍被占）按 design D3 有限重试。
+    /// 重试前核查代次守卫，被重置顶替时立即放弃（晚到丢弃口径）。
+    /// </summary>
+    (IQueryPageSource Query, TimeSpan Elapsed, ulong Hits, LogcorePage? AnchorPage) OpenAfterPendingRelease(
+        string payload,
+        long anchorDocRow,
+        long expectedVersion)
+    {
+        var pending = Volatile.Read(ref _pendingRelease);
+        if (pending is not null)
+        {
+            try
+            {
+                pending.Wait(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // 释放自身失败不阻塞开启；引擎侧登记由引擎契约保证腾出。
+            }
+        }
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return OpenQuery(payload, anchorDocRow);
+            }
+            catch (LogcoreException e) when (e.CodeName == "BUSY" && attempt < BusyRetryCount)
+            {
+                if (expectedVersion != Volatile.Read(ref _version))
+                {
+                    throw;   // 已被装载重置顶替：放弃重试，晚到丢弃
+                }
+                Thread.Sleep(BusyRetryDelayMs);
+            }
+        }
+    }
+
     /// <summary>开启查询：仅计时 open_query，随后取结果数与锚点命中页（design D11）。</summary>
     (IQueryPageSource Query, TimeSpan Elapsed, ulong Hits, LogcorePage? AnchorPage) OpenQuery(
         string payload,
         long anchorDocRow)
-    {
-        IQueryPageSource? query = null;
+    {        IQueryPageSource? query = null;
         try
         {
             var stopwatch = Stopwatch.StartNew();

@@ -245,7 +245,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>过滤失败文案：已识别原因给具体说明，未识别错误码回退通用文案（design D8）。</summary>
+    /// <summary>过滤失败文案：已识别原因给具体说明，未识别错误码回退通用文案（design D8）。采集态无原因错误静默，不经过此文案。</summary>
     public string? FilterErrorText =>
         !_filter.HasError
             ? null
@@ -1825,6 +1825,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>测试 seam：直接切换采集状态（可用性断言）。</summary>
     internal void SetCaptureStateForTest(CaptureState state) => SetCaptureState(state);
+
+    /// <summary>测试 seam：设置状态栏消息键（模拟采集启动 / 刷新设定的消息，静默回落恢复断言）。</summary>
+    internal void SetStatusForTest(string key, params object[] args) => SetStatus(key, args);
 
     /// <summary>测试 seam：注入采集控制器（丢弃 / 停流失败分支）。</summary>
     internal void SetCaptureControllerForTest(CaptureController controller)

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Next.App.Localization;
 using Next.App.Services;
 using Next.App.Storage;
@@ -37,13 +38,29 @@ public class CaptureFilterBehaviorTests
     sealed class Query : IQueryPageSource, IDisposable
     {
         readonly long[] _hits;
-        public Query(long[] hits) => _hits = hits;
+        readonly Opener? _owner;
+        public Query(long[] hits, Opener? owner = null, int ord = 0)
+        {
+            _hits = hits;
+            _owner = owner;
+            Ord = ord;
+        }
+        public int Ord { get; }
         public bool Disposed { get; private set; }
         public ulong RowCount => (ulong)_hits.Length;
         public long? Resolve(long docRow) => _hits.Length == 0 ? null : _hits[Math.Clamp((int)docRow, 0, _hits.Length - 1)];
         public LogcorePage GetPage(long start, int count) => LogcorePage.Empty;
         public LogcorePage GetPageBackward(long end, int count) => LogcorePage.Empty;
-        public void Dispose() => Disposed = true;
+        public void Dispose()
+        {
+            if (_owner is { } owner)
+            {
+                // 可观察的释放耗时：断言「释放完成先于开启」的时序锚点
+                Thread.Sleep(owner.DisposeDelayMs);
+                owner.LogDispose(Ord);
+            }
+            Disposed = true;
+        }
     }
 
     sealed class Opener
@@ -51,19 +68,39 @@ public class CaptureFilterBehaviorTests
         readonly List<string> _log = [];
         public int FailOn { get; set; }
         public ManualResetEventSlim? Gate { get; set; }
+        public int DisposeDelayMs { get; set; }
+        public int BusyFailures { get; set; }
+        public int LifecycleFailures { get; set; }
+        public int LifecycleCode { get; set; }
+        public Action? OnOpen { get; set; }
         public int Opens { get; private set; }
         public List<Query> Created { get; } = [];
         public IReadOnlyList<string> Log => _log;
+
+        public void LogDispose(int ord) => _log.Add($"dispose{ord}");
 
         public IQueryPageSource Open(string payload)
         {
             Opens++;
             Gate?.Wait(TimeSpan.FromSeconds(5));
+            OnOpen?.Invoke();
+            if (Opens <= BusyFailures)
+            {
+                throw new LogcoreException(
+                    LogcoreErrorCodes.Busy,
+                    new Dictionary<string, JsonElement>());
+            }
+            if (Opens <= LifecycleFailures)
+            {
+                throw new LogcoreException(
+                    LifecycleCode,
+                    new Dictionary<string, JsonElement>());
+            }
             if (Opens == FailOn)
             {
                 throw new InvalidOperationException("fail");
             }
-            var query = new Query([0, 1, 2]);
+            var query = new Query([0, 1, 2], this, Opens);
             Created.Add(query);
             _log.Add($"open{Opens}");
             return query;
@@ -78,9 +115,9 @@ public class CaptureFilterBehaviorTests
     }
 
     [Fact]
-    public async Task ReleasesBeforeOpenAndSingleActive()
+    public async Task ReleaseCompletesBeforeNextOpen()
     {
-        var opener = new Opener();
+        var opener = new Opener { DisposeDelayMs = 100 };
         var controller = Controller(opener);
         await controller.ApplyAsync(0, 100);
         controller.Input = "next";
@@ -88,12 +125,7 @@ public class CaptureFilterBehaviorTests
         await controller.ApplyAsync(0, 100);
 
         Assert.Equal(2, opener.Opens);
-        for (var i = 0; i < 50 && !opener.Created[0].Disposed; i++)
-        {
-            await Task.Delay(10);
-        }
-        Assert.True(opener.Created[0].Disposed);
-        Assert.Equal(["open1", "open2"], opener.Log);
+        Assert.Equal(["open1", "dispose1", "open2"], opener.Log);   // 释放完成先于下一次开启
         Assert.Single(opener.Created.Where(q => !q.Disposed));
     }
 
@@ -111,6 +143,102 @@ public class CaptureFilterBehaviorTests
         Assert.Null(controller.View);
         Assert.False(controller.IsActive);
         Assert.True(controller.HasError);
+    }
+
+    [Fact]
+    public async Task ClearPendingReleaseAwaitedByNextOpen()
+    {
+        var opener = new Opener { DisposeDelayMs = 100 };
+        var controller = Controller(opener);
+        await controller.ApplyAsync(0, 100);
+        controller.Clear(null);
+        controller.Input = "hit";
+
+        await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(2, opener.Opens);
+        Assert.Equal(["open1", "dispose1", "open2"], opener.Log);   // 清除的释放完成先于下一次开启
+    }
+
+    // ── BUSY 重试与静默分流（tasks 2.x，design D3/D4）──
+
+    [Fact]
+    public async Task BusyRetriedSilentlyUntilSuccess()
+    {
+        var opener = new Opener { BusyFailures = 1 };
+        var controller = Controller(opener);
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Applied, action);
+        Assert.Equal(2, opener.Opens);              // 首次 BUSY 后自动重试一次
+        Assert.True(controller.IsActive);
+        Assert.False(controller.HasError);          // 全程无失败痕迹
+        Assert.Null(controller.ErrorReasonKey);
+    }
+
+    [Fact]
+    public async Task BusyExhaustedFallsBackSilently()
+    {
+        var opener = new Opener { BusyFailures = 99 };
+        var controller = Controller(opener);
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Null(controller.View);               // 回落全量采集视图
+        Assert.False(controller.IsActive);
+        Assert.False(controller.HasError);          // 静默：不置任何错误
+        Assert.Null(controller.ErrorReasonKey);
+        Assert.Equal("hit", controller.Input);      // 输入保留
+    }
+
+    [Theory]
+    [InlineData(LogcoreErrorCodes.Stopped)]
+    [InlineData(LogcoreErrorCodes.Closed)]
+    [InlineData(LogcoreErrorCodes.Failed)]
+    [InlineData(LogcoreErrorCodes.HandleInvalid)]
+    [InlineData(LogcoreErrorCodes.InvalidState)]
+    public async Task LifecycleFailureFallsBackSilentlyWithoutRetry(int code)
+    {
+        var opener = new Opener { LifecycleFailures = 1, LifecycleCode = code };
+        var controller = Controller(opener);
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Unchanged, action);
+        Assert.Equal(1, opener.Opens);              // 生命周期码不重试
+        Assert.Null(controller.View);
+        Assert.False(controller.HasError);
+        Assert.Null(controller.ErrorReasonKey);
+    }
+
+    [Fact]
+    public async Task BusyRetryAbandonedWhenResetSupersedes()
+    {
+        var opener = new Opener();
+        var controller = Controller(opener);
+        opener.OnOpen = () => controller.Reset();   // 首次开启发起时装载新文件顶替
+
+        var action = await controller.ApplyAsync(0, 100);
+
+        Assert.Equal(FilterAction.Busy, action);    // 晚到请求按代次丢弃
+        Assert.False(controller.HasError);          // 顶替方接管，不提示错误
+    }
+
+    [Fact]
+    public async Task SilentFallbackRestoresCaptureStatus()
+    {
+        var opener = new Opener { BusyFailures = 99 };
+        var vm = Vm(opener, out _);
+        vm.SetCaptureStateForTest(CaptureState.Capturing);
+        vm.SetStatusForTest("Status.CaptureRunning", "dev", 0ul);   // 模拟采集启动设定的消息键
+        vm.FilterText = "hit";
+
+        await vm.ApplyFilterAsync(0);
+
+        Assert.StartsWith("Capturing", vm.StatusText);      // 消息区恢复采集状态，不显示错误
+        Assert.DoesNotContain("Filter failed", vm.StatusText);
     }
 
     [Fact]
