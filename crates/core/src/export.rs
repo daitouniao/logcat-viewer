@@ -1,6 +1,6 @@
 //! 查询结果集导出：受理即返、异步写盘、进度/警示/取消与原子替换。
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -9,11 +9,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde_json::{json, Map, Value};
 
+use crate::descriptor;
 use crate::encoding::Encoding;
 use crate::error::{io_error, CoreError, CoreResult, INTERNAL};
 use crate::identity::read_exact_at;
+use crate::page::PageEntry;
 use crate::query::QueryHandle;
 use crate::result::ResultSet;
 use crate::sidecar::Payload;
@@ -22,6 +26,40 @@ const CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const WARNING_THRESHOLD: u64 = 1 << 30;
 const WRITE_BUFFER_BYTES: usize = 1 << 20;
+
+/// 导出格式：缺省文本；`Csv` 与 `Json` 为结构化格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Text,
+    Csv,
+    Json,
+}
+
+impl ExportFormat {
+    /// 大小写敏感的线格式取值；非法取值返回 `format` 字段参数错误。
+    pub fn parse(value: &str) -> CoreResult<Self> {
+        match value {
+            "Text" => Ok(Self::Text),
+            "Csv" => Ok(Self::Csv),
+            "Json" => Ok(Self::Json),
+            _ => Err(CoreError::invalid_arg("format")),
+        }
+    }
+}
+
+impl Default for ExportFormat {
+    fn default() -> Self {
+        Self::Text
+    }
+}
+
+/// 一次导出的选项；缺省等价于既有文本导出。
+#[derive(Clone, Debug, Default)]
+pub struct ExportOptions {
+    pub format: ExportFormat,
+    pub columns: Option<Vec<String>>,
+    pub gzip: bool,
+}
 
 #[derive(Debug)]
 enum ExportEvent {
@@ -149,7 +187,7 @@ impl Drop for ExportJob {
     }
 }
 
-/// 在查询句柄上发起导出；校验与线程启动均在调用线程同步完成。
+/// 在查询句柄上发起默认文本导出；校验与线程启动均在调用线程同步完成。
 pub fn begin(query: &QueryHandle, path: &str, overwrite: bool) -> CoreResult<ExportJob> {
     let (payload, file, display, result, encoding) = query.export_snapshot();
     begin_with_snapshot(
@@ -164,6 +202,27 @@ pub fn begin(query: &QueryHandle, path: &str, overwrite: bool) -> CoreResult<Exp
     )
 }
 
+/// 带导出选项发起导出；格式、列选择与 gzip 在受理线程同步校验。
+pub fn begin_with_options(
+    query: &QueryHandle,
+    path: &str,
+    overwrite: bool,
+    options: ExportOptions,
+) -> CoreResult<ExportJob> {
+    let (payload, file, display, result, encoding) = query.export_snapshot();
+    begin_with_options_snapshot(
+        payload,
+        file,
+        display,
+        result,
+        path,
+        overwrite,
+        WARNING_THRESHOLD,
+        encoding,
+        options,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn begin_with_snapshot(
     payload: Arc<Payload>,
@@ -175,6 +234,32 @@ pub(crate) fn begin_with_snapshot(
     warning_threshold: u64,
     encoding: Encoding,
 ) -> CoreResult<ExportJob> {
+    begin_with_options_snapshot(
+        payload,
+        file,
+        display,
+        result,
+        path,
+        overwrite,
+        warning_threshold,
+        encoding,
+        ExportOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn begin_with_options_snapshot(
+    payload: Arc<Payload>,
+    file: Arc<File>,
+    display: String,
+    result: Arc<ResultSet>,
+    path: &str,
+    overwrite: bool,
+    warning_threshold: u64,
+    encoding: Encoding,
+    options: ExportOptions,
+) -> CoreResult<ExportJob> {
+    validate_options(&options, &payload)?;
     let target = validate_target(path, overwrite, &file, &display)?;
     let events = Arc::new(ExportEventQueue::default());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -196,6 +281,7 @@ pub(crate) fn begin_with_snapshot(
                     &worker_cancel,
                     warning_threshold,
                     encoding,
+                    &options,
                 )
             }));
             let terminal = match outcome {
@@ -241,6 +327,7 @@ fn run_export(
     cancel: &AtomicBool,
     warning_threshold: u64,
     encoding: Encoding,
+    options: &ExportOptions,
 ) -> Terminal {
     #[cfg(any(test, feature = "test-support"))]
     test_hook_start();
@@ -265,10 +352,33 @@ fn run_export(
         path: temp_path.clone(),
         committed: false,
     };
-    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, temp_file);
+    let mut sink = match ExportSink::new(temp_file, options.gzip) {
+        Ok(sink) => sink,
+        Err(e) => return Terminal::Failed(io_error(target_display.clone(), &e)),
+    };
+
+    let declared = declared_columns(payload);
+    let selected: Vec<&'static str> = match &options.columns {
+        Some(columns) => columns
+            .iter()
+            .map(|id| {
+                declared
+                    .iter()
+                    .find(|column| column.id == id.as_str())
+                    .expect("列选择已在受理阶段校验")
+                    .id
+            })
+            .collect(),
+        None => declared.iter().map(|column| column.id).collect(),
+    };
+
+    if options.format == ExportFormat::Csv {
+        if let Err(e) = write_csv_header(&mut sink, &selected) {
+            return Terminal::Failed(io_error(target_display.clone(), &e));
+        }
+    }
 
     let mut written_rows = 0u64;
-    let mut written_bytes = 0u64;
     let mut warned = false;
     let mut last_progress = Instant::now();
     let mut buffer: Vec<u8> = Vec::new();
@@ -300,23 +410,49 @@ fn run_export(
             }
         }
 
+        let structured_rows = if options.format == ExportFormat::Text {
+            None
+        } else {
+            Some(crate::page::page_rows_for(
+                result,
+                payload,
+                None,
+                ord,
+                end - ord,
+            ))
+        };
+
         for k in ord..end {
+            if cancel.load(Ordering::SeqCst) {
+                return Terminal::Cancelled { written_rows };
+            }
             let doc = result.doc_row(k) as usize;
             let start = (payload.offs[doc].max(0) as u64).saturating_sub(first_off) as usize;
             let len = payload.lens[doc].max(0) as usize;
             // 记录原文按源编码归一：`Utf8` 写源字节区间，`Gbk` 写归一 UTF-8。
             let text = encoding.normalize(&buffer[start..start + len]);
-            if let Err(e) = writer.write_all(&text) {
-                return Terminal::Failed(io_error(target_display.clone(), &e));
-            }
-            if let Err(e) = writer.write_all(b"\n") {
+            let written = match options.format {
+                ExportFormat::Text => sink
+                    .write_all(&text)
+                    .and_then(|_| sink.write_all(b"\n")),
+                ExportFormat::Csv => {
+                    let row = structured_rows.as_ref().expect("结构化格式已装配行")[k - ord].clone();
+                    let entry = row.with_text(text.into_owned());
+                    write_csv_row(&mut sink, &entry, &selected)
+                }
+                ExportFormat::Json => {
+                    let row = structured_rows.as_ref().expect("结构化格式已装配行")[k - ord].clone();
+                    let entry = row.with_text(text.into_owned());
+                    write_json_row(&mut sink, &entry, &selected)
+                }
+            };
+            if let Err(e) = written {
                 return Terminal::Failed(io_error(target_display.clone(), &e));
             }
             written_rows += 1;
-            written_bytes += text.len() as u64 + 1;
-            if !warned && written_bytes > warning_threshold {
+            if !warned && sink.bytes() > warning_threshold {
                 events.push(ExportEvent::Warning {
-                    bytes: written_bytes,
+                    bytes: sink.bytes(),
                     threshold_bytes: warning_threshold,
                 });
                 warned = true;
@@ -339,13 +475,10 @@ fn run_export(
         written_rows,
         total_rows,
     });
-    if let Err(e) = writer.flush() {
-        return Terminal::Failed(io_error(target_display.clone(), &e));
-    }
-    if let Err(e) = writer.get_ref().sync_all() {
-        return Terminal::Failed(io_error(target_display.clone(), &e));
-    }
-    drop(writer);
+    let written_bytes = match sink.finish() {
+        Ok(bytes) => bytes,
+        Err(e) => return Terminal::Failed(io_error(target_display.clone(), &e)),
+    };
 
     if cancel.load(Ordering::SeqCst) {
         return Terminal::Cancelled { written_rows };
@@ -370,6 +503,259 @@ fn run_export(
         rows: written_rows,
         bytes: written_bytes,
     }
+}
+
+/// 计数写入器：统计通过写入链的字节数（gzip 下为压缩后字节）。
+struct CountingWriter<W: Write> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum ExportSink {
+    Plain(CountingWriter<BufWriter<File>>),
+    Gzip(GzEncoder<CountingWriter<BufWriter<File>>>),
+}
+
+impl ExportSink {
+    fn new(file: File, gzip: bool) -> io::Result<Self> {
+        let base = CountingWriter {
+            inner: BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
+            bytes: 0,
+        };
+        if gzip {
+            Ok(Self::Gzip(GzEncoder::new(base, Compression::default())))
+        } else {
+            Ok(Self::Plain(base))
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Plain(writer) => writer.bytes,
+            Self::Gzip(encoder) => encoder.get_ref().bytes,
+        }
+    }
+
+    /// 先完成压缩流与刷盘、再同步；返回写入链累计字节数。
+    fn finish(self) -> io::Result<u64> {
+        match self {
+            Self::Plain(mut writer) => {
+                writer.flush()?;
+                let bytes = writer.bytes;
+                writer.inner.get_ref().sync_all()?;
+                Ok(bytes)
+            }
+            Self::Gzip(encoder) => {
+                let mut writer = encoder.finish()?;
+                writer.flush()?;
+                let bytes = writer.bytes;
+                writer.inner.get_ref().sync_all()?;
+                Ok(bytes)
+            }
+        }
+    }
+}
+
+impl Write for ExportSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(writer) => writer.write(buf),
+            Self::Gzip(encoder) => encoder.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(writer) => writer.flush(),
+            Self::Gzip(encoder) => encoder.flush(),
+        }
+    }
+}
+
+fn declared_columns(payload: &Payload) -> &'static [descriptor::ColumnDef] {
+    let format = if payload.dlt.is_some() {
+        descriptor::Format::Dlt
+    } else {
+        descriptor::Format::Logcat
+    };
+    descriptor::columns_for(format)
+}
+
+fn validate_options(options: &ExportOptions, payload: &Payload) -> CoreResult<()> {
+    match options.format {
+        ExportFormat::Text => {
+            if options.columns.is_some() {
+                return Err(CoreError::invalid_arg("columns"));
+            }
+        }
+        ExportFormat::Csv | ExportFormat::Json => {
+            if let Some(columns) = &options.columns {
+                if columns.is_empty() {
+                    return Err(CoreError::invalid_arg("columns"));
+                }
+                let declared = declared_columns(payload);
+                let mut seen = HashSet::new();
+                for id in columns {
+                    if !declared.iter().any(|column| column.id == id.as_str())
+                        || !seen.insert(id.as_str())
+                    {
+                        return Err(CoreError::invalid_arg("columns"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum CellValue<'a> {
+    Null,
+    Int(i64),
+    UInt(u64),
+    Str(&'a str),
+}
+
+fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
+    let row = &entry.row;
+    let text = &entry.text;
+    match id {
+        "time" => {
+            if entry.time_len == 0 {
+                CellValue::Null
+            } else {
+                let start = entry.time_start as usize;
+                let end = start + entry.time_len as usize;
+                CellValue::Str(std::str::from_utf8(&text[start..end]).unwrap_or(""))
+            }
+        }
+        "level" => {
+            if row.level == 0 {
+                CellValue::Null
+            } else {
+                CellValue::UInt(u64::from(row.level))
+            }
+        }
+        "pid" => {
+            if row.pid < 0 {
+                CellValue::Null
+            } else {
+                CellValue::Int(i64::from(row.pid))
+            }
+        }
+        "tid" => {
+            if row.tid < 0 {
+                CellValue::Null
+            } else {
+                CellValue::Int(i64::from(row.tid))
+            }
+        }
+        "tag" => option_str(row.tag.as_deref()),
+        "message" => {
+            let start = (row.moff as usize).min(text.len());
+            CellValue::Str(std::str::from_utf8(&text[start..]).unwrap_or(""))
+        }
+        "ecu" => option_str(row.ecu.as_deref()),
+        "session" => row
+            .session
+            .map(|value| CellValue::UInt(u64::from(value)))
+            .unwrap_or(CellValue::Null),
+        "mcnt" => CellValue::UInt(u64::from(row.message_counter)),
+        "noar" => CellValue::UInt(u64::from(row.noar)),
+        "type" => option_str(row.type_name.as_deref()),
+        "subtype" => option_str(row.subtype_name.as_deref()),
+        "apid" => option_str(row.apid.as_deref()),
+        "ctid" => option_str(row.ctid.as_deref()),
+        _ => CellValue::Null,
+    }
+}
+
+fn option_str(value: Option<&str>) -> CellValue<'_> {
+    match value {
+        Some(text) => CellValue::Str(text),
+        None => CellValue::Null,
+    }
+}
+
+fn write_csv_header<W: Write>(writer: &mut W, columns: &[&str]) -> io::Result<()> {
+    for (index, id) in columns.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",")?;
+        }
+        writer.write_all(id.as_bytes())?;
+    }
+    writer.write_all(b"\n")
+}
+
+fn write_csv_row<W: Write>(
+    writer: &mut W,
+    entry: &PageEntry,
+    columns: &[&str],
+) -> io::Result<()> {
+    for (index, id) in columns.iter().enumerate() {
+        if index > 0 {
+            writer.write_all(b",")?;
+        }
+        match cell_value(entry, id) {
+            CellValue::Null => {}
+            CellValue::Int(value) => write!(writer, "{value}")?,
+            CellValue::UInt(value) => write!(writer, "{value}")?,
+            CellValue::Str(value) => write_csv_field(writer, value)?,
+        }
+    }
+    writer.write_all(b"\n")
+}
+
+fn write_csv_field<W: Write>(writer: &mut W, value: &str) -> io::Result<()> {
+    let bytes = value.as_bytes();
+    let needs_quote = bytes
+        .iter()
+        .any(|byte| matches!(*byte, b',' | b'"' | b'\r' | b'\n'));
+    if !needs_quote {
+        return writer.write_all(bytes);
+    }
+    writer.write_all(b"\"")?;
+    let mut start = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'"' {
+            writer.write_all(&bytes[start..index])?;
+            writer.write_all(b"\"\"")?;
+            start = index + 1;
+        }
+    }
+    writer.write_all(&bytes[start..])?;
+    writer.write_all(b"\"")
+}
+
+fn write_json_row<W: Write>(
+    writer: &mut W,
+    entry: &PageEntry,
+    columns: &[&str],
+) -> io::Result<()> {
+    let mut object = Map::new();
+    for id in columns {
+        let value = match cell_value(entry, id) {
+            CellValue::Null => Value::Null,
+            CellValue::Int(number) => Value::Number(number.into()),
+            CellValue::UInt(number) => Value::Number(number.into()),
+            CellValue::Str(text) => Value::String(text.to_string()),
+        };
+        object.insert((*id).to_string(), value);
+    }
+    serde_json::to_writer(&mut *writer, &Value::Object(object))
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+    writer.write_all(b"\n")
 }
 
 struct TempGuard {
@@ -645,6 +1031,35 @@ mod tests {
                 overwrite,
                 1 << 30,
                 self.encoding,
+            )
+        }
+
+        fn begin_opts(
+            &self,
+            target: &Path,
+            overwrite: bool,
+            options: ExportOptions,
+        ) -> CoreResult<ExportJob> {
+            self.begin_opts_threshold(target, overwrite, 1 << 30, options)
+        }
+
+        fn begin_opts_threshold(
+            &self,
+            target: &Path,
+            overwrite: bool,
+            warning_threshold: u64,
+            options: ExportOptions,
+        ) -> CoreResult<ExportJob> {
+            begin_with_options_snapshot(
+                Arc::clone(&self.payload),
+                Arc::clone(&self.file),
+                self.display.clone(),
+                Arc::clone(&self.result),
+                &target.to_string_lossy(),
+                overwrite,
+                warning_threshold,
+                self.encoding,
+                options,
             )
         }
     }
@@ -1221,5 +1636,515 @@ mod tests {
             "标记变更不改变导出内容"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn options(format: ExportFormat, columns: Option<Vec<&str>>, gzip: bool) -> ExportOptions {
+        ExportOptions {
+            format,
+            columns: columns.map(|columns| columns.into_iter().map(str::to_string).collect()),
+            gzip,
+        }
+    }
+
+    fn gunzip(path: &Path) -> String {
+        use std::io::Read;
+        let mut decoder = flate2::read::GzDecoder::new(File::open(path).unwrap());
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    fn dlt_lines() -> Vec<&'static str> {
+        vec![
+            "2026-10-13 08:00:00.000000 [MGUL] [1234] [77] [1] [MON] [CPUS] [log] [error] body",
+            "2026-10-13 08:00:01.000000 [MGUL] [-] [78] [0] [-] [-] [-] [-] raw",
+        ]
+    }
+
+    #[test]
+    fn export_invalid_format_rejected() {
+        let error = ExportFormat::parse("Bogus").unwrap_err();
+        assert_eq!(error.code, INVALID_ARG);
+        assert_eq!(error.params["field"], "format");
+    }
+
+    #[test]
+    fn export_columns_unknown_rejected() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-cols-unknown", &as_refs(&lines));
+        let target = f.target("out.csv");
+        let error = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, Some(vec!["nope"]), false))
+            .err()
+            .unwrap();
+        assert_eq!(error.code, INVALID_ARG);
+        assert_eq!(error.params["field"], "columns");
+        assert!(!target.exists());
+        assert!(no_temp_files(&f.dir));
+
+        for columns in [Some(vec!["time", "time"]), Some(Vec::<&str>::new())] {
+            let error = f
+                .begin_opts(&target, false, options(ExportFormat::Csv, columns, false))
+                .err()
+                .unwrap();
+            assert_eq!(error.code, INVALID_ARG);
+            assert_eq!(error.params["field"], "columns");
+        }
+    }
+
+    #[test]
+    fn export_columns_rejected_for_text() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-cols-text", &as_refs(&lines));
+        let target = f.target("out.log");
+        let error = f
+            .begin_opts(
+                &target,
+                false,
+                options(ExportFormat::Text, Some(vec!["time"]), false),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.code, INVALID_ARG);
+        assert_eq!(error.params["field"], "columns");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn export_default_text_unchanged() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-default-text", &as_refs(&lines)).with_rows(vec![1, 4]);
+        let target = f.target("out.log");
+        let job = f.begin_opts(&target, false, ExportOptions::default()).unwrap();
+        wait_events(&job);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{}\n{}\n", lines[1], lines[4])
+        );
+    }
+
+    #[test]
+    fn export_default_text_done_bytes_unchanged() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-default-bytes", &as_refs(&lines)).with_rows(vec![0, 1, 2]);
+        let target = f.target("out.log");
+        let job = f.begin_opts(&target, false, ExportOptions::default()).unwrap();
+        let events = wait_events(&job);
+        let done = terminal(&events);
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["rows"], 3);
+        assert_eq!(done["bytes"], fs::metadata(&target).unwrap().len());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            joined(&[lines[0].clone(), lines[1].clone(), lines[2].clone()])
+        );
+    }
+
+    #[test]
+    fn export_csv_header_and_rows() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-csv", &as_refs(&lines)).with_rows(vec![0, 1]);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let expected = "time,level,pid,tid,tag,message\n\
+11-14 12:00:00.000,3,100,200,Tag,line 0\n\
+11-14 12:00:01.000,3,100,200,Tag,line 1\n";
+        assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    }
+
+    #[test]
+    fn export_csv_escapes_delimiters_and_quotes() {
+        let mut out = Vec::new();
+        write_csv_field(&mut out, "a,b").unwrap();
+        write_csv_field(&mut out, "say \"hi\"").unwrap();
+        write_csv_field(&mut out, "cr\rlf\n").unwrap();
+        write_csv_field(&mut out, "plain").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\"a,b\"\"say \"\"hi\"\"\"\"cr\rlf\n\"plain"
+        );
+    }
+
+    #[test]
+    fn export_csv_empty_result_header_only() {
+        let f = Fixture::new("export-csv-empty", &[]);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(
+                &target,
+                false,
+                options(ExportFormat::Csv, Some(vec!["tid", "time"]), false),
+            )
+            .unwrap();
+        wait_events(&job);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "tid,time\n");
+    }
+
+    #[test]
+    fn export_columns_default_all_declared_order() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-cols-default", &as_refs(&lines)).with_rows(vec![0]);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let text = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "time,level,pid,tid,tag,message"
+        );
+    }
+
+    #[test]
+    fn export_columns_subset_order() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-cols-subset", &as_refs(&lines)).with_rows(vec![3]);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(
+                &target,
+                false,
+                options(ExportFormat::Csv, Some(vec!["message", "time", "tid"]), false),
+            )
+            .unwrap();
+        wait_events(&job);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "message,time,tid\nline 3,11-14 12:00:03.000,200\n"
+        );
+    }
+
+    #[test]
+    fn export_structured_columns_match_page_rows() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-structured-page", &as_refs(&lines)).with_rows(vec![2]);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let rows = crate::page::page_rows_for(&f.result, &f.payload, None, 0, 1);
+        let text = lines[2].as_bytes().to_vec();
+        let entry = rows.into_iter().next().unwrap().with_text(text);
+        let message = std::str::from_utf8(&entry.text[entry.row.moff as usize..]).unwrap();
+        let csv = fs::read_to_string(&target).unwrap();
+        let row = csv.lines().nth(1).unwrap();
+        assert_eq!(
+            row,
+            format!(
+                "11-14 12:00:02.000,3,100,200,Tag,{}",
+                message
+            )
+        );
+    }
+
+    #[test]
+    fn export_jsonl_objects_and_types() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-json", &as_refs(&lines)).with_rows(vec![0]);
+        let target = f.target("out.jsonl");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Json, None, false))
+            .unwrap();
+        wait_events(&job);
+        let text = fs::read_to_string(&target).unwrap();
+        let value: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(value["time"], "11-14 12:00:00.000");
+        assert_eq!(value["level"], 3);
+        assert_eq!(value["pid"], 100);
+        assert_eq!(value["tid"], 200);
+        assert_eq!(value["tag"], "Tag");
+        assert_eq!(value["message"], "line 0");
+    }
+
+    #[test]
+    fn export_jsonl_key_order_matches_columns() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-json-order", &as_refs(&lines)).with_rows(vec![0]);
+        let target = f.target("out.jsonl");
+        let job = f
+            .begin_opts(
+                &target,
+                false,
+                options(ExportFormat::Json, Some(vec!["tid", "time", "message"]), false),
+            )
+            .unwrap();
+        wait_events(&job);
+        let text = fs::read_to_string(&target).unwrap();
+        let value: Value = serde_json::from_str(text.trim()).unwrap();
+        let keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["tid", "time", "message"]);
+    }
+
+    #[test]
+    fn export_json_empty_result_zero_bytes() {
+        let f = Fixture::new("export-json-empty", &[]);
+        let target = f.target("out.jsonl");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Json, None, false))
+            .unwrap();
+        wait_events(&job);
+        assert!(fs::read(&target).unwrap().is_empty());
+        assert_eq!(fs::metadata(&target).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn export_missing_metadata_as_null_or_empty() {
+        let lines = [
+            "garbage line without metadata",
+            "11-14 12:00:00.000  no metadata here",
+        ];
+        let f = Fixture::new("export-missing-meta", &lines);
+        let csv = f.target("out.csv");
+        let job = f
+            .begin_opts(&csv, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let csv_text = fs::read_to_string(&csv).unwrap();
+        let mut rows = csv_text.lines();
+        assert_eq!(rows.next().unwrap(), "time,level,pid,tid,tag,message");
+        assert_eq!(
+            rows.next().unwrap(),
+            ["", "", "", "", "", "garbage line without metadata"].join(",")
+        );
+        assert_eq!(
+            rows.next().unwrap(),
+            [
+                "11-14 12:00:00.000",
+                "",
+                "",
+                "",
+                "",
+                "11-14 12:00:00.000  no metadata here"
+            ]
+            .join(",")
+        );
+
+        let json = f.target("out.jsonl");
+        let job = f
+            .begin_opts(&json, false, options(ExportFormat::Json, None, false))
+            .unwrap();
+        wait_events(&job);
+        let json_text = fs::read_to_string(&json).unwrap();
+        let values: Vec<Value> = json_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(values[0]["time"].is_null());
+        assert!(values[0]["level"].is_null());
+        assert!(values[0]["pid"].is_null());
+        assert!(values[0]["tid"].is_null());
+        assert!(values[0]["tag"].is_null());
+        assert_eq!(values[1]["time"], "11-14 12:00:00.000");
+        assert!(values[1]["level"].is_null());
+        assert!(values[1]["pid"].is_null());
+        assert!(values[1]["tid"].is_null());
+    }
+
+    #[test]
+    fn export_dlt_default_all_declared_columns() {
+        let lines = dlt_lines();
+        let f = Fixture::new("export-dlt-cols", &lines);
+        assert!(f.payload.dlt.is_some(), "DLT 行应识别为 DLT 源");
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let text = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "time,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message"
+        );
+    }
+
+    #[test]
+    fn export_dlt_columns_and_types() {
+        let lines = dlt_lines();
+        let f = Fixture::new("export-dlt-types", &lines);
+        let target = f.target("out.csv");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let expected = [
+            "time,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message".to_string(),
+            [
+                "2026-10-13 08:00:00.000000",
+                "MGUL",
+                "1234",
+                "77",
+                "1",
+                "log",
+                "error",
+                "MON",
+                "CPUS",
+                "5",
+                "body",
+            ]
+            .join(","),
+            [
+                "2026-10-13 08:00:01.000000",
+                "MGUL",
+                "",
+                "78",
+                "0",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "raw",
+            ]
+            .join(","),
+        ]
+        .join("\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), format!("{expected}\n"));
+
+        let json = f.target("out.jsonl");
+        let job = f
+            .begin_opts(&json, false, options(ExportFormat::Json, None, false))
+            .unwrap();
+        wait_events(&job);
+        let json_text = fs::read_to_string(&json).unwrap();
+        let values: Vec<Value> = json_text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(values[0]["session"], 1234);
+        assert_eq!(values[0]["mcnt"], 77);
+        assert_eq!(values[0]["noar"], 1);
+        assert_eq!(values[0]["type"], "log");
+        assert_eq!(values[0]["subtype"], "error");
+        assert_eq!(values[0]["apid"], "MON");
+        assert_eq!(values[0]["ctid"], "CPUS");
+        assert_eq!(values[0]["level"], 5);
+        assert!(values[1]["session"].is_null());
+        assert_eq!(values[1]["mcnt"], 78);
+        assert_eq!(values[1]["noar"], 0);
+        assert!(values[1]["apid"].is_null());
+        assert!(values[1]["ctid"].is_null());
+        assert!(values[1]["type"].is_null());
+        assert!(values[1]["subtype"].is_null());
+        assert!(values[1]["level"].is_null());
+    }
+
+    #[test]
+    fn export_gzip_text_roundtrip() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-gzip-text", &as_refs(&lines)).with_rows(vec![0, 2]);
+        let target = f.target("out.log.gz");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Text, None, true))
+            .unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "done");
+        assert_eq!(gunzip(&target), format!("{}\n{}\n", lines[0], lines[2]));
+    }
+
+    #[test]
+    fn export_gzip_roundtrip_matches_uncompressed() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-gzip-csv", &as_refs(&lines)).with_rows(vec![0, 1]);
+        let plain = f.target("out.csv");
+        let job = f
+            .begin_opts(&plain, false, options(ExportFormat::Csv, None, false))
+            .unwrap();
+        wait_events(&job);
+        let compressed = f.target("out.csv.gz");
+        let job = f
+            .begin_opts(&compressed, false, options(ExportFormat::Csv, None, true))
+            .unwrap();
+        wait_events(&job);
+        assert_eq!(
+            gunzip(&compressed),
+            fs::read_to_string(&plain).unwrap()
+        );
+    }
+
+    #[test]
+    fn export_gzip_done_bytes_are_compressed() {
+        let lines = ten_lines();
+        let f = Fixture::new("export-gzip-bytes", &as_refs(&lines));
+        let target = f.target("out.log.gz");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Text, None, true))
+            .unwrap();
+        let events = wait_events(&job);
+        let done = terminal(&events);
+        let compressed = fs::metadata(&target).unwrap().len();
+        assert_eq!(done["bytes"], compressed);
+        assert!(compressed < joined(&lines).len() as u64, "压缩后应小于原文");
+    }
+
+    #[test]
+    fn export_gzip_warning_uses_compressed_bytes() {
+        let lines: Vec<String> = (0..5_000)
+            .map(|i| format!("11-14 12:00:00.000  100  200 I Tag: repeated {i}"))
+            .collect();
+        let f = Fixture::new("export-gzip-warning", &as_refs(&lines));
+        let target = f.target("out.log.gz");
+        let job = f
+            .begin_opts_threshold(
+                &target,
+                false,
+                50_000,
+                options(ExportFormat::Text, None, true),
+            )
+            .unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "done");
+        assert!(
+            events.iter().all(|event| event["type"] != "warning"),
+            "压缩后字节未过阈值：{events:?}"
+        );
+        assert!(fs::metadata(&target).unwrap().len() < 50_000);
+    }
+
+    #[test]
+    fn export_gzip_cancel_leaves_no_file() {
+        let _hooks = Hooks;
+        TEST_CHUNK_DELAY_MS.store(50, Ordering::SeqCst);
+        let lines: Vec<String> = (0..40_000)
+            .map(|i| format!("11-14 12:00:00.000  100  200 I Tag: line {i}"))
+            .collect();
+        let f = Fixture::new("export-gzip-cancel", &as_refs(&lines));
+        let target = f.target("out.log.gz");
+        let job = f
+            .begin_opts(&target, false, options(ExportFormat::Text, None, true))
+            .unwrap();
+        thread::sleep(Duration::from_millis(10));
+        job.cancel();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "cancelled");
+        assert!(!target.exists());
+        assert!(no_temp_files(&f.dir));
+    }
+
+    #[test]
+    fn export_gzip_failure_preserves_target() {
+        let _hooks = Hooks;
+        let lines = ten_lines();
+        let f = Fixture::new("export-gzip-fail", &as_refs(&lines));
+        let target = f.target("out.log.gz");
+        fs::write(&target, b"old").unwrap();
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&target, permissions).unwrap();
+        let job = f
+            .begin_opts(&target, true, options(ExportFormat::Text, None, true))
+            .unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "error");
+        assert_eq!(terminal(&events)["code"], IO_ERROR);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(no_temp_files(&f.dir));
+        let mut permissions = fs::metadata(&target).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&target, permissions).unwrap();
     }
 }
