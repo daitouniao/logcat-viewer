@@ -1030,6 +1030,20 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 > 基线树在同机同并发下可通过，重型用例单独跑亦通过）。判定为环境争用、非本 change 引入；
 > 本 change 新增的分析面用例自建 6 行小样本，不参与大样本装载。上面的数字取
 > `node --test --test-concurrency=4`（与 CI runner 的 2 核并发同量级）全绿口径。
+> 
+> 2026-12-06 **mcp-core-alignment**：MCP 全量实测 **286 条，286 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向主树 `cargo build --release` 产物 logcore.dll，引擎 e2e 启用）。
+> 较 `mcp-crash-stats` 合入后的基点 **270 条 +16**；无 dll 口径 274 条 / 208 通过 / 66 跳过（引擎 e2e
+> 门控跳过）。+16：条件判空与描述 6 条（`timeRange` 至少一端非空即有效、两端为空仍拒绝、时间区间与
+> 列条件相交、仅时间区间在 `search` / `rows` / `summarize` 三工具放行且不触碰引擎、两端全空单独提交
+> 以 `TOOL_FAILED` 拒绝、四工具描述披露 `timeRange` 端点格式/闭区间/至少一端口径）、编码与元信息契约 5 条
+> （UTF-16LE/BE 显式编码写入 plan 请求、能力不满足时 UTF-16 显式编码拒绝、logcat 六列 / DLT 十一列 /
+> 描述符缺字段回退不失败）、引擎端到端 5 条（仅时间区间计数与聚合放行且计数正确、非法时间区间映射
+> `TOOL_FAILED`、UTF-16LE/BE 显式打开返回对应编码、logcat 文档元信息含六列/装载模式/源路径）。
+> 实施面：共享判空模块 `src/tools/filter-condition.ts`（`search`/`rows`/`summarize` 共用，`export`
+> 不接入判空）、`list` 编码枚举扩为四值并透传、描述符 `format`/`columns`/`loadMode`/`sourcePath`
+> 驻留并随 `list` 透出、四个工具描述补 `timeRange` 口径。引擎 dll 为兼容主树当前源码重建（本 change
+> 不改 Rust/C# 侧）；本机口径 `node --test`（默认并发）全绿，无大样本争用。
 > 另注：worktree 未自带引擎产物时，`abi-info.e2e` 会因找不到本树 `logcore/target/debug/logcore.dll`
 > 而整条跳过（少 1 条），故引擎 dll 取 worktree 内 `cargo build` 自建产物。
 
