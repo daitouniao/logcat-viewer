@@ -125,13 +125,13 @@
 
 ### Requirement: 过滤行的位置、宽度与提示
 
-过滤行 SHALL 位于列标题上方，输入框 SHALL 与 Message 列同左：左端对齐 Message 列的文本起点；宽度 SHALL 为 Message 列宽减去正文左内边距。「仅看标记」复选框位于过滤行左端（行号列上方），不占用输入框宽度。输入框为空时 SHALL 显示本地化提示，说明空格分隔关键词与任一命中。窗口宽度变化或调整固定列宽时，输入框 SHALL 随 Message 列的位置与宽度变化。窗口窄于内容时 SHALL 从右侧裁剪，MUST NOT 崩溃或改写已保存列宽。
+过滤行 SHALL 位于列标题上方，输入框 SHALL 与 Message 列同左：左端对齐 Message 列的列起点（列边界，与列头分隔线上下连续）；宽度 SHALL 与 Message 列宽一致，右端到内容区右缘。「仅看标记」复选框位于过滤行左端（行号列上方），不占用输入框宽度。输入框为空时 SHALL 显示本地化提示，说明空格分隔关键词与任一命中。窗口宽度变化或调整固定列宽时，输入框 SHALL 随 Message 列的位置与宽度变化。窗口窄于内容时 SHALL 从右侧裁剪，MUST NOT 崩溃或改写已保存列宽。
 
 #### Scenario: 输入框与 Message 列对齐
 
 - **GIVEN** 已打开一个文件
 - **WHEN** 用户查看过滤输入框与列标题
-- **THEN** 输入框位于列标题上方，左端与 Message 列文本起点对齐，宽度覆盖 Message 列正文区
+- **THEN** 输入框位于列标题上方，左端与 Message 列列起点对齐（与该列列头分隔线上下连续），宽度覆盖 Message 列整列
 
 #### Scenario: 空输入显示用法提示
 
@@ -787,13 +787,13 @@ PID、TID 与分钟条件 SHALL 接受以 Unicode 空白分隔的十进制整数
 
 ### Requirement: 结构化条件控件布局与可用性
 
-结构化条件控件 SHALL 与正文过滤输入位于同一行并位于列标题上方：源格式列集声明的每个可过滤数据列 SHALL 各有一个对应控件并覆盖该列——分钟输入覆盖 Time 列、PID 输入覆盖 PID 列、TID 输入覆盖 TID 列、级别多选入口覆盖 Lv 列、Tag 输入覆盖 Tag 列；DLT 源的 ECU、会话标识、消息计数、Noar、Type、Subtype、APID 与 CTID SHALL 各覆盖对应列。过滤行高度 SHALL 保持 24 DIP，不因新增控件增高。每个控件的左端 SHALL 对齐对应列的文本起点，宽度 SHALL 与该列宽一致。窗口宽度变化或拖拽列宽时，各控件 SHALL 同步跟随；窗口窄于内容时 SHALL 从右侧裁剪，MUST NOT 崩溃或改写已保存列宽。未打开文档时全部条件控件 MUST 不可编辑、不可展开；过滤查询进行中全部文本输入 SHALL 保持可编辑，级别入口与「仅看标记」MUST NOT 可展开或切换；语言或主题切换后 SHALL 按当前选择与文案重绘。
+结构化条件控件 SHALL 与正文过滤输入位于同一行并位于列标题上方：源格式列集声明的每个可过滤数据列 SHALL 各有一个对应控件并覆盖该列——分钟输入覆盖 Time 列、PID 输入覆盖 PID 列、TID 输入覆盖 TID 列、级别多选入口覆盖 Lv 列、Tag 输入覆盖 Tag 列；DLT 源的 ECU、会话标识、消息计数、Noar、Type、Subtype、APID 与 CTID SHALL 各覆盖对应列。过滤行高度 SHALL 保持 24 DIP，不因新增控件增高。每个控件的左端 SHALL 对齐对应列的列起点（列边界，与列头分隔线上下连续），宽度 SHALL 与该列宽一致。窗口宽度变化或拖拽列宽时，各控件 SHALL 同步跟随；窗口窄于内容时 SHALL 从右侧裁剪，MUST NOT 崩溃或改写已保存列宽。未打开文档时全部条件控件 MUST 不可编辑、不可展开；过滤查询进行中全部文本输入 SHALL 保持可编辑，级别入口与「仅看标记」MUST NOT 可展开或切换；语言或主题切换后 SHALL 按当前选择与文案重绘。
 
 #### Scenario: 各控件与对应列对齐
 
 - **GIVEN** 已打开一个 logcat 文件
 - **WHEN** 用户查看过滤行与列标题
-- **THEN** 分钟、PID、TID、级别与 Tag 控件分别位于 Time、PID、TID、Lv、Tag 列上方，左端与宽度同对应列一致
+- **THEN** 分钟、PID、TID、级别与 Tag 控件分别位于 Time、PID、TID、Lv、Tag 列上方，左端与宽度同对应列一致，左缘与该列列头分隔线上下连续
 
 #### Scenario: DLT 头部字段控件与列对齐
 
