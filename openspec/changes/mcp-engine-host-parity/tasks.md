@@ -48,7 +48,8 @@
 
 - [x] 7.1 `npm --prefix mcp test` 全量通过并报告口径数字（对比基线，无新增失败）；确认 `git status` 显示 `crates/` 无改动
 - [x] 7.2 复核 `docs/TESTING.md` 的 MCP 口径记录：本次新增用例使用例数变化，须同批更新该文档的用例数与变更说明（不等到打 tag）；验证：文档数字与实测一致
-- [ ] 7.3 wt 合入目标分支：`git merge wt/mcp-engine-host-parity` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` 通过、合入提交在位
+- [x] 7.3 wt 合入目标分支：`git merge wt/mcp-engine-host-parity` 合入 `master`（合入前按 CI 口径跑 `cargo build` + `bash scripts/run-tests-en-us.sh`；本 change 未动 Rust 代码仍须全绿）；验证：master 上 `npm --prefix mcp test` 通过、合入提交在位
+  - 实施批注：合入前按 CI 口径实测 `cargo build -p logcore` 通过 + `bash scripts/run-tests-en-us.sh` **932/932 全绿**；合入提交 `e8e34e6`（来源分支提交 `f8d9552`），与同期并入的 `logcore-abi-introspection` 手工解了 `binding.ts` 与本文件的冲突（双方改动均保留）；master 上 MCP 全量实测 **249 条，249 通过 / 0 失败 / 0 跳过**（= 232 基线 + abi 8 + 本 change 9），合入提交在位。
 
 ## Workflow follow-up
 
