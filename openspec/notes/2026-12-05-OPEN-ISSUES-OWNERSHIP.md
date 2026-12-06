@@ -1,9 +1,25 @@
 # 开放问题的修改归属：core / mcp / 规范
 
-- 状态：已定稿（归属判定，不实施）
-- 日期：2026-12-05
-- 关联：笔记 `2026-12-04-MCP-BLACKBOX-COVERAGE.md`（黑盒复验报告）、`2026-12-04-CRASH-KIND-CONTRACT-ALIGNMENT.md`（崩溃类别契约对齐）；change `mcp-crash-kinds`（在途）、`logcore-crash-kind-inheritance`（在途）、`logcore-crash-filter`（在途）、`mcp-crash-stats`（在途）
+- 状态：已定稿（归属判定，不实施）；**2026-12-06 复核：O1/O2/O4/O5/O9 已关闭，O8 仍开放**
+- 日期：2026-12-05 起稿；2026-12-06 复核更新
+- 关联：笔记 `2026-12-04-MCP-BLACKBOX-COVERAGE.md`（黑盒复验报告）、`2026-12-04-CRASH-KIND-CONTRACT-ALIGNMENT.md`（崩溃类别契约对齐）；change `mcp-crash-kinds`（已归档）、`logcore-crash-kind-inheritance`（已归档）、`logcore-crash-filter`（已归档）、`logcore-crash-attribution`（已归档）、`mcp-cache-maintenance`（已归档）、`mcp-crash-stats`（已归档）
 - 验收结论：不适用（本文件只判定归属与落点，不含实现）
+
+## 0 复核状态（2026-12-06）
+
+| 编号 | 状态 | 落地证据 |
+| --- | --- | --- |
+| O1 `find_signal` 大小写 | ✅ 已关闭 | `cff40cb`（`eq_ignore_ascii_case`） |
+| O2 崩溃类别归属外溢 | ✅ 已关闭 | `cff40cb` + `logcore/paging` 规范 |
+| O3 首读缺崩溃字段 | 观察项（未复现） | 无改动 |
+| O4 越界标记错误未字段化 | ✅ 已关闭 | `c7d7870` |
+| O5 缓存泄漏 | ✅ 已关闭 | `mcp-cache-maintenance` 归档 + `50d6fb7` 次因修复 |
+| O6 导出统一 LF | 既定行为，不改 | 有测试守护 |
+| O7 单文档驻留 | 既定设计，不改 | — |
+| O8 崩溃类别枚举化 | **仍开放** | core 仍为裸 `u8`，对应 R7，依赖 ABI 版本握手 |
+| O9 宿主未跟进新类别 | ✅ 已关闭 | `logcore-crash-kind-inheritance` 归档 |
+
+> 下文为 2026-12-05 的原始归属判定，保留作决策依据；状态以上表为准。
 
 > 目的：把黑盒复验暴露的开放问题逐条落到**代码归属**上——改 `crates/`（core）、改 `mcp/src/`（mcp 对外行为）、还是改 `openspec/specs/`（规范）——避免「谁该改」在实现阶段才扯皮。
 > 证据均为本机代码事实（行号可点），非推测。
