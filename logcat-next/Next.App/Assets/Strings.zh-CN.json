@@ -166,6 +166,7 @@
   "Status.CaptureFailed": "采集失败：{0}",
   "Status.CaptureRecovered": "采集失败，已按副本打开已采集内容",
   "Status.CaptureFallbackFailed": "采集失败且无法恢复已采集内容：{0}",
+  "Status.CaptureFailedNoContent": "采集失败，未采集到可保存内容：{0}",
   "Status.ClearLogSucceeded": "设备日志缓冲区已清空",
   "Status.ClearLogFailed": "清空设备日志失败：{0}",
   "Status.ClearLogCaptureRestarted": "已清空并重新开始采集",

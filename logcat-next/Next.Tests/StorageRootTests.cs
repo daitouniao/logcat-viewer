@@ -29,7 +29,7 @@ public class StorageRootTests
         Assert.Equal(Path.Combine(exe, "next-settings.json"), roots.SettingsPath);
         Assert.Equal(Path.Combine(exe, "next-startup.log"), roots.LogPath);
         Assert.Equal(Path.Combine(exe, "cache", "core"), roots.CacheDir);
-        Assert.Equal(temp, roots.TempDir);
+        Assert.Equal(Path.Combine(exe, "temp"), roots.TempDir);
     }
 
     [Fact]
@@ -43,7 +43,7 @@ public class StorageRootTests
 
         Assert.Equal(user, roots.Root);
         Assert.Equal(Path.Combine(user, "cache", "core"), roots.CacheDir);
-        Assert.Equal(temp, roots.TempDir);
+        Assert.Equal(Path.Combine(user, "temp"), roots.TempDir);
     }
 
     [Fact]

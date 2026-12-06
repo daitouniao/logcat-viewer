@@ -57,15 +57,15 @@ public class CacheDirTests
     }
 
     [Fact]
-    public void TempDirStaysUnderSystemTemp()
+    public void TempDirSitsUnderPersistentRoot()
     {
-        var systemTemp = Path.GetTempPath();
         var root = TempRoot();
+        var systemTemp = Path.GetTempPath();
         var roots = StorageRootResolver.Resolve([root], new AlwaysProbe(), Path.Combine(systemTemp, "logcat-next"));
         try
         {
-            Assert.StartsWith(systemTemp, roots.TempDir, StringComparison.OrdinalIgnoreCase);
-            Assert.True(roots.TempDir == Path.Combine(systemTemp, "logcat-next"));
+            Assert.Equal(Path.Combine(root, "temp"), roots.TempDir);
+            Assert.False(roots.SessionOnly);
         }
         finally
         {

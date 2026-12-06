@@ -72,13 +72,14 @@ public class CaptureEventPollingTests
         var controller = new CaptureController(adb, "tmp", _ => session);
         await controller.StartAsync("S");
         await Task.Delay(20);
+        var baseline = session.PollCalls;   // 启动受理后已排一次事件（受理期错误检查）
 
         adb.Emit!("line");
         await controller.FlushAsync();
         adb.Emit!("line");
         await controller.FlushAsync();
 
-        Assert.Equal(2, session.PollCalls);
+        Assert.Equal(baseline + 2, session.PollCalls);
     }
 
     [Fact]
@@ -106,6 +107,7 @@ public class CaptureEventPollingTests
         var controller = new CaptureController(adb, "tmp", _ => session);
         await controller.StartAsync("S");
         await Task.Delay(20);
+        var baseline = session.PollCalls;   // 启动受理后已排一次事件（受理期错误检查）
         for (var i = 1; i <= 20; i++)
         {
             session.Queued.Add(FilterEvent(1, (ulong)i, (ulong)(i * 10)));
@@ -114,7 +116,7 @@ public class CaptureEventPollingTests
             Assert.Empty(session.Queued);
         }
 
-        Assert.Equal(20, session.PollCalls);
+        Assert.Equal(baseline + 20, session.PollCalls);
         Assert.Equal((1ul, 20ul, 200ul), controller.FilterCounts);
     }
 

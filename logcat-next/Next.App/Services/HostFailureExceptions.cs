@@ -23,3 +23,16 @@ public sealed class QueryHandleUnsupportedException : Exception
     {
     }
 }
+
+/// <summary>
+/// 采集引擎失败（启动受理失败或采集期终止错误）：<see cref="Detail"/> 为引擎给出的原始原因
+/// （错误码 + path/osError），呈现面用本地化引导语加原文，不翻译系统原因（spec next/adb-capture）。
+/// </summary>
+public sealed class CaptureEngineFailureException : Exception
+{
+    public CaptureEngineFailureException(string detail, Exception? inner = null)
+        : base(detail, inner) => Detail = detail;
+
+    /// <summary>可直接呈现的原始原因（引擎错误码与系统错误原文）。</summary>
+    public string Detail { get; }
+}

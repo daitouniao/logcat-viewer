@@ -166,6 +166,7 @@
   "Status.CaptureFailed": "Capture failed: {0}",
   "Status.CaptureRecovered": "Capture failed; opened the captured content from a copy",
   "Status.CaptureFallbackFailed": "Capture failed and the captured content could not be recovered: {0}",
+  "Status.CaptureFailedNoContent": "Capture failed; no content could be captured: {0}",
   "Status.ClearLogSucceeded": "Device log buffer cleared",
   "Status.ClearLogFailed": "Failed to clear the device log buffer: {0}",
   "Status.ClearLogCaptureRestarted": "Cleared and restarted capture",

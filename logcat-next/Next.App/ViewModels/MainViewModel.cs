@@ -1054,6 +1054,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             return;
         }
+        if (_capture is { } stale)
+        {
+            // 上次失败留下的控制器（失败态下仍可能持有采集句柄）：重新开始前释放，避免句柄与文件泄漏
+            UnhookCapture(stale);
+            stale.Dispose();
+            _capture = null;
+        }
         await Dispatcher.UIThread.InvokeAsync(() => ResetForCapture());
         _captureDeviceLost = false;
         SetCaptureState(CaptureState.Starting);
@@ -1071,8 +1078,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception error)
         {
-            // 未知异常（design D2）：通用文案，原始消息进诊断日志，不直达状态栏。
-            // 已知类别经专用异常类型接入本通道（如后续复活取流路径须走结构化类别）。
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 UnhookCapture(controller);
@@ -1080,7 +1085,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 _capture = null;
                 SetCaptureState(CaptureState.Idle);
                 StartupLog.Write("ERROR", $"采集启动失败：{error.Message}", error);
-                SetStatus("Status.CaptureFailedGeneric");
+                // 引擎失败带回原始原因（错误码 + path/osError）：引导语本地化、原因保持原文
+                if (EngineDetail(error) is { Length: > 0 } detail)
+                {
+                    SetStatus("Status.CaptureFailed", detail);
+                }
+                else
+                {
+                    // 未知异常（design D2）：通用文案，原始消息进诊断日志，不直达状态栏
+                    SetStatus("Status.CaptureFailedGeneric");
+                }
             });
         }
     }
@@ -1118,6 +1132,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     break;
                 case CaptureStopResult.Empty:
                     FinishStopEmpty(controller);
+                    break;
+                case CaptureStopResult.Aborted:
+                    FinishStopAborted(controller, outcome);
                     break;
                 default:
                     _ = FinishStopFailedAsync(controller, outcome);
@@ -1902,11 +1919,38 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     void FinishStopEmpty(CaptureController controller)
     {
+        ResetCaptureDocument(controller);
+        SetStatus("Status.CaptureEmpty");
+    }
+
+    /// <summary>
+    /// 失败且没有可恢复的采集文件（典型为启动受理失败）：关闭句柄回到未打开，
+    /// 提示本地化引导语 + 引擎原始原因；不复制不存在的文件、不保留伪视图。
+    /// </summary>
+    void FinishStopAborted(CaptureController controller, CaptureStopOutcome outcome)
+    {
+        var detail = EngineDetail(outcome.Error);
+        StartupLog.Write("ERROR", $"采集失败且无已落盘内容：{detail}", outcome.Error);
+        ResetCaptureDocument(controller);
+        if (detail.Length > 0)
+        {
+            SetStatus("Status.CaptureFailedNoContent", detail);
+        }
+        else
+        {
+            SetStatus("Status.CaptureFailedGeneric");
+        }
+    }
+
+    /// <summary>关闭采集源并清除采集视图（零行停止、失败无内容、失败重试前共用）。</summary>
+    void ResetCaptureDocument(CaptureController controller)
+    {
         _filter.LiveMode = false;
-        _filter.Reset();   // 零行停止：源关闭，过滤与命中视图一并清除
+        _filter.Reset();   // 源关闭：过滤与命中视图一并清除
         UnhookCapture(controller);
         controller.Dispose();
         _capture = null;
+        _captureFilePath = null;
         _liveProvider = null;
         _fullView = null;
         Provider = null;
@@ -1914,20 +1958,25 @@ public sealed class MainViewModel : INotifyPropertyChanged
         ViewRowCount = 0;
         SetMarks(null);
         SetCaptureState(CaptureState.Idle);
-        SetStatus("Status.CaptureEmpty");
     }
+
+    /// <summary>失败原因：仅引擎失败带原始原因（错误码 + path/osError）；其余异常走通用文案。</summary>
+    static string EngineDetail(Exception? error) =>
+        error is CaptureEngineFailureException failure ? failure.Detail : "";
 
     async Task FinishStopFailedAsync(CaptureController controller, CaptureStopOutcome outcome)
     {
         var capturePath = outcome.CapturePath;
-        if (string.IsNullOrWhiteSpace(capturePath))
+        if (string.IsNullOrWhiteSpace(capturePath) || !File.Exists(capturePath))
         {
-            SetCaptureState(CaptureState.Failed);
-            // 未知停止失败（design D2）：通用文案，原始消息进诊断日志
-            StartupLog.Write("ERROR", $"采集停止失败：{outcome.Error?.Message}", outcome.Error);
-            SetStatus("Status.CaptureStopFailed");
+            // 采集文件不存在（受理阶段就失败）：无可复制内容，不得报「无法复制」的文件错误
+            FinishStopAborted(controller, outcome);
             return;
         }
+        // 失败态保留源路径：用户仍可「另存为」落盘，或「重试恢复」再复制一次
+        _captureFilePath = capturePath;
+        Raise(nameof(CanSaveAs));
+        Raise(nameof(CaptureCanRetry));
         string? copy = null;
         try
         {
@@ -1959,6 +2008,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         catch (Exception error)
         {
             CaptureFallback.DeleteCopy(copy);
+            StartupLog.Write("ERROR", $"采集失败兜底复制失败：path={capturePath}，{error.Message}", error);
             SetCaptureState(CaptureState.Failed);
             SetStatus("Status.CaptureFallbackFailed", error.Message);
         }

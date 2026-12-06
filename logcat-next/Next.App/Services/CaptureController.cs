@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Text;
+using System.Text.Json;
 using Next.Interop;
 
 namespace Next.App.Services;
@@ -14,12 +16,15 @@ public enum CaptureState
     Failed,
 }
 
-/// <summary>停止收尾结果：已提升 / 零行回到空闲 / 失败（需复制兜底）。</summary>
+/// <summary>停止收尾结果：已提升 / 零行回到空闲 / 失败（有采集文件，需复制兜底）/ 失败且无内容可恢复。</summary>
 public enum CaptureStopResult
 {
     Promoted,
     Empty,
+    /// <summary>落盘失败但采集文件存在：宿主复制兜底，保留句柄供重试与另存为。</summary>
     Failed,
+    /// <summary>已失败且不存在可恢复的采集文件（典型为启动受理失败）：宿主提示原因并回到未打开。</summary>
+    Aborted,
 }
 
 /// <summary>停止收尾的产出：结果、行数、采集文件路径与失败原因。</summary>
@@ -189,8 +194,13 @@ public sealed class CaptureController : IDisposable
         try { _session?.PollEvents(); } catch (LogcoreException) { /* 排空失败不阻断切换 */ }
     }
 
-    void ApplyEvents(IReadOnlyList<LogcoreEvent> events)
+    /// <summary>
+    /// 应用事件批次：累计实时过滤计数；遇到引擎终止错误时返回可直接呈现的失败原因。
+    /// 事件里的原始原因（错误码 + path/osError）保持原文，呈现面只加本地化引导语。
+    /// </summary>
+    CaptureEngineFailureException? ApplyEvents(IReadOnlyList<LogcoreEvent> events)
     {
+        CaptureEngineFailureException? failure = null;
         lock (_pendingLock)
         {
             foreach (var item in events)
@@ -200,9 +210,38 @@ public sealed class CaptureController : IDisposable
                     _matchedRows = item.MatchedRows ?? 0;
                     _matchedTotalRows = item.MatchedTotalRows ?? _matchedTotalRows;
                     _docTotalRows = item.DocTotalRows ?? _docTotalRows;
+                    continue;
+                }
+                if (item.Type == "error" && failure is null)
+                {
+                    failure = DescribeEngineError(item);
                 }
             }
         }
+        return failure;
+    }
+
+    /// <summary>引擎错误事件 → 失败原因文本（码名 + path/osError 原文），呈现面不外译系统原因。</summary>
+    static CaptureEngineFailureException DescribeEngineError(LogcoreEvent item)
+    {
+        var code = item.Code ?? LogcoreErrorCodes.Internal;
+        var text = new StringBuilder($"logcore {LogcoreErrorCodes.Name(code)}（{code}）");
+        if (item.Params is { } parameters)
+        {
+            if (parameters.TryGetValue("path", out var path) && path.ValueKind == JsonValueKind.String)
+            {
+                text.Append($"；path={path.GetString()}");
+            }
+            if (parameters.TryGetValue("osError", out var osError) && osError.TryGetInt32(out var os))
+            {
+                text.Append($"；osError={os}（{new Win32Exception(os).Message}）");
+            }
+            if (parameters.TryGetValue("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+            {
+                text.Append($"；reason={reason.GetString()}");
+            }
+        }
+        return new CaptureEngineFailureException(text.ToString());
     }
 
     public string? CapturePath { get; private set; }
@@ -210,7 +249,11 @@ public sealed class CaptureController : IDisposable
     /// <summary>当前会话（提升后由宿主接管时置空）。</summary>
     public ICaptureSession? Session => _session;
 
-    /// <summary>启动采集：建 Device 源、开启取流与批次定时刷出。</summary>
+    /// <summary>
+    /// 启动采集：建 Device 源、开启取流与批次定时刷出。
+    /// 受理阶段即失败（如采集文件建不出来）时立即抛出
+    /// <see cref="CaptureEngineFailureException"/> 并关闭句柄，不进入采集态——避免「假采集中」。
+    /// </summary>
     public async Task StartAsync(string serial, CancellationToken token = default)
     {
         await _lifecycle.WaitAsync(token).ConfigureAwait(false);
@@ -230,6 +273,11 @@ public sealed class CaptureController : IDisposable
             _session = session;
             Rows = session.Rows;
             CapturePath = session.CapturePath;
+            if (ApplyEvents(PollEvents(session)) is { } engineFailure)
+            {
+                // 受理阶段错误（通常是临时目录不可写）：不进入采集态，按失败回到空闲
+                throw engineFailure;
+            }
             State = CaptureState.Capturing;
             Raise();
 
@@ -237,11 +285,23 @@ public sealed class CaptureController : IDisposable
             _streamTask = RunStreamAsync(serial, _streamCts.Token);
             _flushTask = RunFlushLoopAsync(_streamCts.Token);
         }
-        catch
+        catch (OperationCanceledException)
         {
             await CloseCoreAsync().ConfigureAwait(false);
             State = CaptureState.Idle;
             Raise();
+            throw;
+        }
+        catch (Exception error)
+        {
+            await CloseCoreAsync().ConfigureAwait(false);
+            State = CaptureState.Idle;
+            Raise();
+            // 引擎同步错误补上原始原因；其余（含受理期错误与宿主内部守卫）原样抛出
+            if (error is LogcoreException logcore)
+            {
+                throw new CaptureEngineFailureException(logcore.Message, logcore);
+            }
             throw;
         }
         finally
@@ -250,9 +310,23 @@ public sealed class CaptureController : IDisposable
         }
     }
 
+    static IReadOnlyList<LogcoreEvent> PollEvents(ICaptureSession session)
+    {
+        try
+        {
+            return session.PollEvents();
+        }
+        catch (LogcoreException)
+        {
+            return [];   // 事件队列不可读不阻断启动；后续 feed / stop 仍会暴露失败
+        }
+    }
+
     /// <summary>
     /// 停止收尾（design D2）：停取流 → 推残余 → 排空 → 原地提升；零行则关闭回到空闲。
-    /// 核心失败（落盘失败等）返回 <see cref="CaptureStopResult.Failed"/>，由宿主复制兜底。
+    /// 核心失败（落盘失败等）且采集文件存在时返回 <see cref="CaptureStopResult.Failed"/>，由宿主复制兜底；
+    /// 采集文件不存在（未产生任何内容）时返回 <see cref="CaptureStopResult.Aborted"/> 并关闭句柄回到空闲，
+    /// 宿主据此提示原始原因而不是复制不存在的文件。
     /// </summary>
     public async Task<CaptureStopOutcome> StopAsync(CancellationToken token = default)
     {
@@ -266,7 +340,8 @@ public sealed class CaptureController : IDisposable
                 case CaptureState.Idle:
                     return new CaptureStopOutcome(CaptureStopResult.Empty, 0, null, null);
                 case CaptureState.Failed:
-                    return new CaptureStopOutcome(CaptureStopResult.Failed, Rows, CapturePath, _feedError);
+                    // 已进入失败态（重复停止等）：按可恢复性收尾，不再尝试提升
+                    return await SettleFailureAsync(_feedError).ConfigureAwait(false);
             }
 
             var session = _session;
@@ -308,16 +383,40 @@ public sealed class CaptureController : IDisposable
             catch (Exception error)
             {
                 _feedError ??= error;
-                CapturePath = session.CapturePath ?? CapturePath;
-                State = CaptureState.Failed;
-                Raise();
-                return new CaptureStopOutcome(CaptureStopResult.Failed, Rows, CapturePath, error);
+                return await SettleFailureAsync(error).ConfigureAwait(false);
             }
         }
         finally
         {
             _lifecycle.Release();
         }
+    }
+
+    /// <summary>
+    /// 失败收尾：只有采集文件确实存在时才交回宿主复制兜底（保留句柄供重试/另存为）；
+    /// 文件不存在时关闭句柄、回到空闲并返回 <see cref="CaptureStopResult.Aborted"/>。
+    /// </summary>
+    async Task<CaptureStopOutcome> SettleFailureAsync(Exception? error)
+    {
+        await StopStreamAsync().ConfigureAwait(false);
+        if (_session is { } session)
+        {
+            Rows = session.Rows;                  // 引擎失败后读行数安全（实现内部吞错返回 0）
+            CapturePath = session.CapturePath ?? CapturePath;
+        }
+        var path = CapturePath;
+        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+        {
+            State = CaptureState.Failed;
+            Raise();
+            return new CaptureStopOutcome(CaptureStopResult.Failed, Rows, path, error);
+        }
+
+        await CloseCoreAsync().ConfigureAwait(false);
+        Rows = 0;
+        State = CaptureState.Idle;
+        Raise();
+        return new CaptureStopOutcome(CaptureStopResult.Aborted, 0, path, error);
     }
 
     /// <summary>接管提升后的 core 句柄（提升来源）；调用后控制器不再负责关闭它。</summary>
@@ -454,6 +553,10 @@ public sealed class CaptureController : IDisposable
 
     void Enqueue(string line)
     {
+        if (_feedError is not null)
+        {
+            return;   // 已失败：不再积压待推行（失败会在停止收尾统一呈现）
+        }
         var text = line.TrimEnd('\r');
         if (text.Length == 0)
         {
@@ -483,6 +586,11 @@ public sealed class CaptureController : IDisposable
         {
             while (true)
             {
+                if (_feedError is not null)
+                {
+                    DropPending();   // 已失败：丢弃待推行，停止收尾不再反复撞同一个错
+                    return;
+                }
                 byte[][] batch;
                 lock (_pendingLock)
                 {
@@ -505,7 +613,11 @@ public sealed class CaptureController : IDisposable
                     }
                     session.Feed(batch);
                     Rows = session.Rows;
-                    ApplyEvents(session.PollEvents());   // 每批排空事件队列，避免采集期无界积累
+                    // 每批排空事件队列，避免采集期无界积累；终止错误记入失败态，停止时按可恢复性收尾
+                    if (ApplyEvents(PollEvents(session)) is { } engineFailure)
+                    {
+                        _feedError ??= engineFailure;
+                    }
                 }
                 finally
                 {
@@ -514,13 +626,25 @@ public sealed class CaptureController : IDisposable
                 Raise();
             }
         }
-        catch (LogcoreException error)
+        catch (Exception error)
         {
-            _feedError = error;
+            _feedError ??= error is LogcoreException logcore
+                ? new CaptureEngineFailureException(logcore.Message, logcore)
+                : error;
+            DropPending();
         }
         finally
         {
             Interlocked.Exchange(ref _flushing, 0);
+        }
+    }
+
+    /// <summary>丢弃待推行（失败后不再积压，避免停止收尾推残余时重复失败）。</summary>
+    void DropPending()
+    {
+        lock (_pendingLock)
+        {
+            _pending.Clear();
         }
     }
 

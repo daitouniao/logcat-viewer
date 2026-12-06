@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Next.App.Services;
 using Next.Interop;
 using Xunit;
@@ -31,13 +32,21 @@ public class CaptureControllerTests
 
         public List<string> Lines { get; } = [];
 
+        /// <summary>下一次 PollEvents 返回的事件（用于模拟受理期/采集期引擎错误事件）。</summary>
+        public List<LogcoreEvent> Events { get; } = [];
+
         public int FeedCalls { get; private set; }
         public int StopCalls { get; private set; }
         public int PromoteCalls { get; private set; }
         public int CloseCalls { get; private set; }
         public TimeSpan StopDelay { get; init; } = TimeSpan.Zero;
 
+        /// <summary>非 null 时 Stop 抛该异常（模拟落盘失败 / 引擎已失败）。</summary>
+        public Exception? StopError { get; init; }
+
         public LogcorePageRow[] GetPage(long start, int count) => [];
+
+        public IReadOnlyList<LogcoreEvent> PollEvents() => [.. Events];
 
         public void Feed(IReadOnlyList<byte[]> lines)
         {
@@ -56,6 +65,10 @@ public class CaptureControllerTests
             {
                 Thread.Sleep(StopDelay);
             }
+            if (StopError is { } error)
+            {
+                throw error;
+            }
         }
 
         public void Promote() => PromoteCalls++;
@@ -64,6 +77,23 @@ public class CaptureControllerTests
 
         public void Dispose() { }
     }
+
+    static LogcoreEvent ErrorEvent(int code, string? path = null, int? osError = null)
+    {
+        var parameters = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (path is not null)
+        {
+            parameters["path"] = JsonSerializer.SerializeToElement(path);
+        }
+        if (osError is { } os)
+        {
+            parameters["osError"] = JsonSerializer.SerializeToElement(os);
+        }
+        return new LogcoreEvent { Type = "error", Code = code, Params = parameters };
+    }
+
+    static string MissingCapturePath() =>
+        Path.Combine(Path.GetTempPath(), $"next-capture-missing-{Guid.NewGuid():N}.log");
 
     static FakeAdb BlockingAdb()
     {
@@ -177,5 +207,91 @@ public class CaptureControllerTests
         Assert.Equal(CaptureState.Idle, controller.State);
         Assert.Null(controller.Session);
         controller.Dispose();
+    }
+
+    /// <summary>
+    /// 受理期引擎错误（典型：临时目录不可写 → IO_ERROR/osError=5）：启动即失败并关闭句柄，
+    /// 不进入「采集中」的假状态，也不再取流推入；原因文本保留错误码与系统错误原文。
+    /// </summary>
+    [Fact]
+    public async Task StartFailsFastWhenEngineRejectsCapture()
+    {
+        var session = new FakeSession { CapturePath = MissingCapturePath() };
+        session.Events.Add(ErrorEvent(LogcoreErrorCodes.IoError, path: @"C:\tmp", osError: 5));
+        var controller = new CaptureController(BlockingAdb(), @"C:\tmp", _ => session);
+
+        var error = await Assert.ThrowsAsync<CaptureEngineFailureException>(
+            () => controller.StartAsync("SER-1"));
+
+        Assert.Contains("IO_ERROR", error.Detail);
+        Assert.Contains("osError=5", error.Detail);
+        Assert.Equal(CaptureState.Idle, controller.State);
+        Assert.Null(controller.Session);
+        Assert.Equal(1, session.CloseCalls);
+        Assert.Equal(0, session.FeedCalls);
+        controller.Dispose();
+    }
+
+    /// <summary>
+    /// 失败但没有采集文件（受理失败 / 文件被删）：收尾返回 Aborted 并关闭句柄回到空闲，
+    /// 宿主不得再去复制不存在的文件；行数归零，不保留伪视图。
+    /// </summary>
+    [Fact]
+    public async Task StopWithoutCaptureFileAbortsInsteadOfRecovering()
+    {
+        var missing = MissingCapturePath();
+        var session = new FakeSession
+        {
+            CapturePath = missing,
+            Rows = 3,
+            StopError = new LogcoreException(LogcoreErrorCodes.Failed, new Dictionary<string, JsonElement>()),
+        };
+        var controller = new CaptureController(BlockingAdb(), @"C:\tmp", _ => session);
+        await controller.StartAsync("SER-1");
+        await controller.FlushAsync();
+
+        var outcome = await controller.StopAsync();
+
+        Assert.Equal(CaptureStopResult.Aborted, outcome.Result);
+        Assert.Equal(CaptureState.Idle, controller.State);
+        Assert.Null(controller.Session);
+        Assert.Equal(1, session.CloseCalls);
+        Assert.Equal(0, session.PromoteCalls);
+        Assert.IsType<LogcoreException>(outcome.Error);
+        Assert.False(File.Exists(missing));
+        controller.Dispose();
+    }
+
+    /// <summary>落盘失败但采集文件确实存在：交回 Failed 供宿主复制兜底，句柄保留（重试 / 另存为可用）。</summary>
+    [Fact]
+    public async Task StopFailureWithCaptureFileKeepsRecoverableFile()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"next-capture-{Guid.NewGuid():N}.log");
+        await File.WriteAllTextAsync(file, "line\n");
+        try
+        {
+            var session = new FakeSession
+            {
+                CapturePath = file,
+                Rows = 1,
+                StopError = new LogcoreException(LogcoreErrorCodes.IoError, new Dictionary<string, JsonElement>()),
+            };
+            var controller = new CaptureController(BlockingAdb(), @"C:\tmp", _ => session);
+            await controller.StartAsync("SER-1");
+            await controller.FlushAsync();
+
+            var outcome = await controller.StopAsync();
+
+            Assert.Equal(CaptureStopResult.Failed, outcome.Result);
+            Assert.Equal(file, outcome.CapturePath);
+            Assert.Equal(CaptureState.Failed, controller.State);
+            Assert.True(File.Exists(file));
+            Assert.Equal(0, session.CloseCalls);   // 句柄留给宿主兜底完成后释放
+            controller.Dispose();
+        }
+        finally
+        {
+            try { File.Delete(file); } catch (IOException) { }
+        }
     }
 }
