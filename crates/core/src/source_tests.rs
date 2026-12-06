@@ -4049,15 +4049,47 @@ fn live_filter_marked_only_false_absent() {
 }
 
 #[test]
-fn live_filter_rejects_crash_condition() {
+fn live_query_crash_kinds_accepted() {
     let dir = temp_dir("live-crash-kind");
     let h = device_plan(&dir);
     h.commit().unwrap();
     h.feed(batch("c", 2)).unwrap();
     wait_rows(&h, 2);
-    let err = crate::query::open(&h, r#"{"crashKinds":[0]}"#)
+    let q = crate::query::open(&h, r#"{"crashKinds":[0]}"#)
+        .expect("采集查询接受非空崩溃条件");
+    assert_eq!(q.row_count().unwrap(), 0, "无崩溃行的内容不命中");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_kinds_empty_identity() {
+    let dir = temp_dir("live-crash-kind-empty");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("e", 2)).unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(&h, r#"{"crashKinds":[]}"#)
+        .expect("空集合视同未携带");
+    assert_eq!(q.row_count().unwrap(), 2, "空集合为恒等视图");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_kinds_out_of_range_rejected() {
+    let dir = temp_dir("live-crash-kind-range");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("r", 2)).unwrap();
+    wait_rows(&h, 2);
+    let err = crate::query::open(&h, r#"{"crashKinds":[4]}"#)
         .err()
-        .expect("采集查询携带崩溃条件应被拒");
+        .expect("集合外取值应被拒");
     assert_eq!(err.code, INVALID_ARG);
     assert_eq!(
         err.params.get("field").and_then(|value| value.as_str()),
@@ -4911,6 +4943,520 @@ fn live_query_crash_summary_finalized_after_stop() {
     drop(q);
     h.close().unwrap();
     drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 采集期崩溃条件（延迟判定 + 定稿回补） ──
+
+/// 一条崩溃头 + 2 行前瞻：窗口（头 + 3 行）未满足，处于待定。
+fn crash_tail_batch() -> Vec<Vec<u8>> {
+    crash_feed_lines()
+}
+
+/// 一条崩溃头 + 3 行前瞻：窗口满足，崩溃头已定稿。
+fn crash_settled_batch() -> Vec<Vec<u8>> {
+    let mut lines = crash_feed_lines();
+    lines.push(b"11-14 12:00:00.003  100  200 I R: after".to_vec());
+    lines
+}
+
+fn crash_json() -> &'static str {
+    r#"{"crashKinds":[0]}"#
+}
+
+#[test]
+fn scan_live_crash_prescreen_hits() {
+    let dir = temp_dir("scan-live-crash-hits");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "崩溃表命中行进入结果集");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_live_crash_prescreen_all_kinds_not_identity() {
+    let dir = temp_dir("scan-live-crash-all-kinds");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let mut lines = crash_settled_batch();
+    lines.extend(batch("plain", 2));
+    h.feed(lines).unwrap();
+    wait_rows(&h, 6);
+    let q = crate::query::open(&h, r#"{"crashKinds":[0,1,2,3]}"#).unwrap();
+    assert_eq!(
+        q.live_rows_for_test(),
+        vec![0],
+        "全类别集合仍要求带崩溃摘要，不是恒等视图"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_live_crash_prescreen_combines_with_level_and_msg() {
+    let dir = temp_dir("scan-live-crash-combine");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(
+        &h,
+        r#"{"crashKinds":[0],"levels":[5],"msg":{"values":["FATAL"]}}"#,
+    )
+    .unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "崩溃条件与级别/正文同时满足");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_tail_deferred() {
+    let dir = temp_dir("live-crash-tail-defer");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.row_count().unwrap(), 0, "尾部未定稿窗口不判定");
+    assert!(q.live_rows_for_test().is_empty());
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_tail_advances_after_window() {
+    let dir = temp_dir("live-crash-tail-advance");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    assert!(q.live_rows_for_test().is_empty(), "窗口未满足不判定");
+    h.feed(vec![b"11-14 12:00:00.003  100  200 I R: after".to_vec()])
+        .unwrap();
+    wait_rows(&h, 4);
+    assert_eq!(q.live_rows_for_test(), vec![0], "窗口满足后补判追加");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_without_crash_kinds_has_no_delay() {
+    let dir = temp_dir("live-no-crash-no-delay");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, "{}").unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    assert_eq!(q.live_rows_for_test(), vec![0, 1, 2], "无条件查询全量判定");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_backfill_truncates_tail() {
+    let dir = temp_dir("live-crash-backfill-truncate");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.row_count().unwrap(), 0, "回填只判定已定稿前缀");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_backfill_finds_settled_crashes() {
+    let dir = temp_dir("live-crash-backfill-settled");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "已定稿崩溃头参与回填");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_open_after_stop_full_backfill() {
+    let dir = temp_dir("live-crash-open-after-stop");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "已定稿源回填全量判定");
+    assert_eq!(q.row_count().unwrap(), 1);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_open_after_finalize_race_full() {
+    let dir = temp_dir("live-crash-finalize-race");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert!(
+        h.shared.live.snapshot().finalized,
+        "定稿标记随定稿快照原子发布"
+    );
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "按快照定稿标记回填全量");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_tail_finalized_on_stop() {
+    let dir = temp_dir("live-crash-final-on-stop");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    assert!(q.live_rows_for_test().is_empty());
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert_eq!(q.live_rows_for_test(), vec![0], "停止定稿补判尾部");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_final_rows_terminal() {
+    let dir = temp_dir("live-crash-final-terminal");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let first = q.row_count().unwrap();
+    let second = q.row_count().unwrap();
+    assert_eq!(first, 1, "停止后结果为终值");
+    assert_eq!(first, second, "终值不再变化");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_finalize_no_duplicates() {
+    let dir = temp_dir("live-crash-final-no-dup");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    assert_eq!(q.live_rows_for_test(), vec![0], "批量判定命中");
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert_eq!(q.live_rows_for_test(), vec![0], "定稿补判不重复");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_write_failure_no_finalize() {
+    let dir = temp_dir("live-crash-write-failure");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    h.set_fail_writes(true);
+    h.feed(batch("z", 1)).unwrap();
+    wait_state(&h, State::Failed);
+    assert!(q.live_rows_for_test().is_empty(), "写失败路径不定稿、不补判");
+    assert_eq!(q.row_count().unwrap_err().code, FAILED);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_closed_no_finalize() {
+    let dir = temp_dir("live-crash-closed");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    h.close().unwrap();
+    assert!(q.live_rows_for_test().is_empty(), "关闭路径不定稿、不补判");
+    assert_eq!(q.row_count().unwrap_err().code, CLOSED);
+    drop(q);
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_results_ascending_only_append() {
+    let dir = temp_dir("live-crash-ascending");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 4);
+    assert_eq!(q.live_rows_for_test(), vec![0]);
+    h.feed(crash_settled_batch()).unwrap();
+    wait_rows(&h, 8);
+    let rows = q.live_rows_for_test();
+    assert_eq!(rows, vec![0, 4], "只追加、按文档行号升序");
+    assert!(rows.windows(2).all(|w| w[0] < w[1]));
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_non_crash_tail_not_included() {
+    let dir = temp_dir("live-crash-non-crash-tail");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(batch("n", 3)).unwrap();
+    wait_rows(&h, 3);
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert!(q.live_rows_for_test().is_empty(), "非崩溃尾部行不因延迟被纳入");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_appended_event_counts_backfill() {
+    let dir = temp_dir("live-crash-event-backfill");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    let _ = h.poll_events().unwrap();
+    let base = h.events_len();
+    h.feed(crash_settled_batch()).unwrap();
+    assert!(wait_until(|| h.events_len() >= base + 2), "补判命中应产生过滤事件");
+    let events = h.poll_events().unwrap();
+    assert_eq!(filter_events(&events), vec![(1, 1, 4)], "补判计入所在批次");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_no_event_when_tail_misses() {
+    let dir = temp_dir("live-crash-event-tail-miss");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, r#"{"crashKinds":[1]}"#).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    let _ = h.poll_events().unwrap();
+    h.feed(vec![b"11-14 12:00:00.003  100  200 I R: after".to_vec()])
+        .unwrap();
+    wait_rows(&h, 4);
+    let events = h.poll_events().unwrap();
+    assert!(filter_events(&events).is_empty(), "补判未命中不产生事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_finalize_emits_event() {
+    let dir = temp_dir("live-crash-event-finalize");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    let _ = h.poll_events().unwrap();
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let events = h.poll_events().unwrap();
+    assert_eq!(
+        filter_events(&events),
+        vec![(1, 1, 3)],
+        "停止定稿补判命中产生一条事件"
+    );
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_no_event_when_finalize_misses() {
+    let dir = temp_dir("live-crash-event-finalize-miss");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(batch("m", 3)).unwrap();
+    wait_rows(&h, 3);
+    let _ = h.poll_events().unwrap();
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let events = h.poll_events().unwrap();
+    assert!(filter_events(&events).is_empty(), "定稿补判未命中不产生事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_finalize_event_before_stopped() {
+    let dir = temp_dir("live-crash-event-order");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    h.feed(crash_tail_batch()).unwrap();
+    wait_rows(&h, 3);
+    let _ = h.poll_events().unwrap();
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    let events = h.poll_events().unwrap();
+    let filter_at = events
+        .iter()
+        .position(|event| matches!(event, Event::FilterAppended { .. }))
+        .expect("应有定稿补判事件");
+    let stopped_at = events
+        .iter()
+        .position(|event| matches!(event, Event::Stopped))
+        .expect("应有停止事件");
+    assert!(filter_at < stopped_at, "定稿补判事件先于 stopped 事件");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const CRASH_FILE_LINES: [&str; 4] = [
+    "11-14 12:00:00.000  100  200 E R: FATAL EXCEPTION: main",
+    "11-14 12:00:00.001  100  200 E R: Process: com.example.app, PID: 100",
+    "11-14 12:00:00.002  100  200 E R: java.lang.RuntimeException: boom",
+    "11-14 12:00:00.003  100  200 I R: after",
+];
+
+fn crash_file_live(dir: &Path) -> Vec<u32> {
+    let live_dir = dir.join("live");
+    fs::create_dir_all(&live_dir).unwrap();
+    let h = device_plan(&live_dir);
+    h.commit().unwrap();
+    let lines: Vec<Vec<u8>> = CRASH_FILE_LINES
+        .iter()
+        .map(|line| line.as_bytes().to_vec())
+        .collect();
+    h.feed(lines).unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    let rows = page_doc_rows(&q.page(0, 10).unwrap());
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    rows
+}
+
+fn crash_file_source(dir: &Path) -> Vec<u32> {
+    let file_dir = dir.join("file");
+    fs::create_dir_all(&file_dir).unwrap();
+    let (h, _) = local_plan(&file_dir, &CRASH_FILE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let q = crate::query::open(&h, crash_json()).unwrap();
+    let rows = page_doc_rows(&q.page(0, 10).unwrap());
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    rows
+}
+
+#[test]
+fn live_query_crash_matches_file_query_same_rows() {
+    let dir = temp_dir("live-crash-parity");
+    let live_rows = crash_file_live(&dir);
+    let file_rows = crash_file_source(&dir);
+    assert_eq!(live_rows, file_rows, "采集与文件源崩溃命中一致");
+    assert_eq!(live_rows, vec![0]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_query_crash_matches_file_query_with_other_conditions() {
+    let dir = temp_dir("live-crash-parity-combine");
+    let json = r#"{"crashKinds":[0],"levels":[5],"msg":{"values":["FATAL"]}}"#;
+
+    let live_dir = dir.join("live");
+    fs::create_dir_all(&live_dir).unwrap();
+    let lh = device_plan(&live_dir);
+    lh.commit().unwrap();
+    let lines: Vec<Vec<u8>> = CRASH_FILE_LINES
+        .iter()
+        .map(|line| line.as_bytes().to_vec())
+        .collect();
+    lh.feed(lines).unwrap();
+    wait_rows(&lh, 4);
+    let lq = crate::query::open(&lh, json).unwrap();
+    let live_rows = page_doc_rows(&lq.page(0, 10).unwrap());
+    drop(lq);
+    lh.close().unwrap();
+    drop(lh);
+
+    let file_dir = dir.join("file");
+    fs::create_dir_all(&file_dir).unwrap();
+    let (fh, _) = local_plan(&file_dir, &CRASH_FILE_LINES);
+    fh.commit().unwrap();
+    wait_state(&fh, State::Loaded);
+    let fq = crate::query::open(&fh, json).unwrap();
+    let file_rows = page_doc_rows(&fq.page(0, 10).unwrap());
+    drop(fq);
+    fh.close().unwrap();
+    drop(fh);
+
+    assert_eq!(live_rows, file_rows, "组合条件下采集与文件源同口径");
+    assert_eq!(live_rows, vec![0]);
     let _ = fs::remove_dir_all(&dir);
 }
 

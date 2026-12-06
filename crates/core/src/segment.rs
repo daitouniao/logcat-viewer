@@ -19,7 +19,7 @@ use crate::sidecar::{CrashEntry, DltMeta, Payload};
 pub const FIRST_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const STEADY_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
-const LOOKAHEAD: usize = 3;
+pub(crate) const LOOKAHEAD: usize = 3;
 
 /// 不可变列段：按行区间持有 8 列（含 DLT 头部字段时追加 9 列）。
 #[derive(Default)]
@@ -349,10 +349,12 @@ pub struct LiveMeta {
 }
 
 /// 一次原子发布的读侧快照：段与字典/崩溃表严格配对。
+/// `finalized` 为流结束定稿标记：定稿快照在发布锁内随快照一起可见，读取方据此判定尾部是否已定稿。
 #[derive(Default)]
 pub struct LiveSnapshot {
     pub segments: Vec<Arc<Segment>>,
     pub meta: Arc<LiveMeta>,
+    pub finalized: bool,
 }
 
 /// 追加发布的段快照：装载/消化线程持写端，读侧取快照按行号定位段。
@@ -370,7 +372,11 @@ impl LiveIndex {
     /// 整份替换为给定段与字典/崩溃快照并更新行数（调用方按行序传入）。
     /// 先发布快照、后发布行数：读侧按「行数 → 快照」读取时，绝不会看到行数超出可见段。
     pub fn publish(&self, segments: Vec<Arc<Segment>>, meta: Arc<LiveMeta>) {
-        self.publish_snapshot(Arc::new(LiveSnapshot { segments, meta }));
+        self.publish_snapshot(Arc::new(LiveSnapshot {
+            segments,
+            meta,
+            finalized: false,
+        }));
     }
 
     /// 发布已装配好的快照：采集查询与源读侧共享同一份段/字典引用。

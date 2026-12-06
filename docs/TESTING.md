@@ -15,6 +15,13 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **logcore-collect-crash-filter**：采集查询接受崩溃条件，尾部按前瞻窗口延迟判定、定稿（含已排空源）补判。
+> Rust UT 922 → **948**（+26，全在 core：`source_tests` 新增 27 条、删除 1 条旧的「拒绝崩溃条件」断言——3 条接受/空集/越界、
+> 3 条实时崩溃预筛、2 条水位延迟与窗口递增、4 条回填截断/已定稿源/停止后全量、2 条定稿与失败/关闭路径、2 条结果集升序与非崩溃尾部、
+> 5 条事件（含定稿事件先于 stopped）、2 条采集与文件源一致性；cabi 用例数不变，仍 58）。
+> 实测串行 `--workspace` **core 890 + cabi 58**（2 ignored）全绿；Next.Tests 复跑确认既有采集/文件查询未回归
+> （`ViewportTests.JumpToTailRendersTailRows` 并行跑出现一次抖动，单跑通过）；主仓 C# / MCP 未改动，沿用既有基线未复跑；覆盖率未重采。
+>
 > 2026-12-06 **logcore-encoding-detection**：编码判定由「仅头部窗口」改为「头/中/尾三窗口采样」并新增
 > 显式编码覆盖。Rust UT 907 → **922**（+15：core 13——`encoding` 6 条多窗口与边界截断、`request` 3 条
 > `options.encoding` 解析、`source_tests` 4 条覆盖与采集/DLT 不受影响；cabi 2 条——能力标识与描述符编码轴）。

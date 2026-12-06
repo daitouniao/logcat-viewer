@@ -50,6 +50,8 @@ struct LiveData {
     snapshot: Arc<LiveSnapshot>,
     chunks: Vec<Arc<[u32]>>,
     total: usize,
+    /// 已判定到的文档行（携带崩溃条件的查询用；其他查询恒为 0，不参与增量起点）。
+    judged_upto: u64,
 }
 
 impl LiveQuery {
@@ -60,6 +62,7 @@ impl LiveQuery {
         display: String,
         encoding: Encoding,
         backfill: Vec<u32>,
+        judged_upto: u64,
     ) -> Self {
         let total = backfill.len();
         let chunks = if backfill.is_empty() {
@@ -76,6 +79,7 @@ impl LiveQuery {
                 snapshot,
                 chunks,
                 total,
+                judged_upto,
             }),
         }
     }
@@ -141,27 +145,43 @@ impl LiveQuery {
         }
     }
 
-    /// 把一次新发布快照并入查询：只判定快照中尚未见过的文档行，命中追加为一块。
+    /// 把一次新发布快照并入查询：只判定尚未判定的文档行，命中追加为一块。
+    ///
+    /// 携带崩溃条件时按「已发布行数 − 前瞻窗口」保守截断，尾部未定稿行留待下一次或定稿快照补判；
+    /// 定稿快照（`finalized`）不截断，补判剩余尾部行。未携带崩溃条件时沿用上次快照行数作起点。
     pub(crate) fn append_snapshot(
         &self,
         snapshot: Arc<LiveSnapshot>,
     ) -> CoreResult<AppendOutcome> {
-        let from = {
+        let has_crash = self.filter.has_crash_kinds();
+        let (from, prev_rows) = {
             let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            doc_rows(&data.snapshot)
+            let prev_rows = doc_rows(&data.snapshot);
+            let from = if has_crash { data.judged_upto } else { prev_rows };
+            (from, prev_rows)
         };
-        let hits = filter::scan_live_from(
+        let doc_total = doc_rows(&snapshot);
+        let end = if has_crash && !snapshot.finalized {
+            doc_total.saturating_sub(crate::segment::LOOKAHEAD as u64)
+        } else {
+            doc_total
+        };
+        let end = if end < from { from } else { end }.min(doc_total);
+        let hits = filter::scan_live_between(
             &snapshot,
             from,
+            end,
             &self.file,
             &self.display,
             &self.filter,
             self.encoding,
         )?;
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let doc_total = doc_rows(&snapshot);
-        if doc_total >= from {
+        if doc_total >= prev_rows {
             data.snapshot = snapshot;
+        }
+        if has_crash {
+            data.judged_upto = end;
         }
         let matched = hits.len();
         if matched > 0 {
@@ -225,7 +245,7 @@ fn row_at(chunks: &[Arc<[u32]>], ord: usize) -> Option<u32> {
     None
 }
 
-fn doc_rows(snapshot: &LiveSnapshot) -> u64 {
+pub(crate) fn doc_rows(snapshot: &LiveSnapshot) -> u64 {
     snapshot
         .segments
         .iter()

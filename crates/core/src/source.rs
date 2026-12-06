@@ -1233,13 +1233,6 @@ impl SourceHandle {
         if expr.marked_only == Some(true) {
             return Err(CoreError::invalid_arg("markedOnly"));
         }
-        if expr
-            .crash_kinds
-            .as_ref()
-            .is_some_and(|kinds| !kinds.is_empty())
-        {
-            return Err(CoreError::invalid_arg("crashKinds"));
-        }
         if expr.time_range.is_some() {
             return Err(CoreError::invalid_arg("timeRange"));
         }
@@ -1259,7 +1252,22 @@ impl SourceHandle {
             #[cfg(any(test, feature = "test-support"))]
             self.shared.mark_backfill_started();
             self.shared.wait_backfill_gate();
-            let hits = crate::filter::scan_live(&snapshot, &file, &display, &compiled, encoding)?;
+            let rows = crate::query::doc_rows(&snapshot);
+            // 携带崩溃条件且尚未定稿时只判定已定稿前缀；定稿快照或无条件查询判定全部已发布行。
+            let judged_upto = if compiled.has_crash_kinds() && !snapshot.finalized {
+                rows.saturating_sub(crate::segment::LOOKAHEAD as u64)
+            } else {
+                rows
+            };
+            let hits = crate::filter::scan_live_between(
+                &snapshot,
+                0,
+                judged_upto,
+                &file,
+                &display,
+                &compiled,
+                encoding,
+            )?;
             if self.shared.cancelled.load(Ordering::SeqCst) {
                 return Err(CoreError::new(CLOSED));
             }
@@ -1271,7 +1279,13 @@ impl SourceHandle {
                 _ => return Err(CoreError::new(INVALID_STATE)),
             }
             let live = Arc::new(crate::query::LiveQuery::new(
-                compiled, snapshot, file, display, encoding, hits,
+                compiled,
+                snapshot,
+                file,
+                display,
+                encoding,
+                hits,
+                judged_upto,
             ));
             *slot = LiveQuerySlot::Active(token, Arc::clone(&live));
             let handle = crate::query::QueryHandle::live(
@@ -2636,6 +2650,7 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
         let snapshot = Arc::new(LiveSnapshot {
             segments: indexer.frozen().to_vec(),
             meta: indexer.live_meta(),
+            finalized: false,
         });
         shared.live.publish_snapshot(Arc::clone(&snapshot));
         let rows = indexer.row_count();
@@ -2684,13 +2699,24 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
         let snapshot = Arc::new(LiveSnapshot {
             segments: indexer.frozen().to_vec(),
             meta: indexer.live_meta(),
+            finalized: true,
         });
         shared.live.publish_snapshot(Arc::clone(&snapshot));
-        // 定稿快照同批同步到活动查询（崩溃摘要与采集页一致，D6）。
+        // 定稿快照同批同步到活动查询（崩溃摘要与采集页一致，D5/D6）：补判尾部并按需产生事件。
+        let mut filter_outcome = None;
         if let LiveQuerySlot::Active(_, query) = &*publish_gate {
-            let _ = query.append_snapshot(snapshot);
+            filter_outcome = query.append_snapshot(snapshot).ok();
         }
         drop(publish_gate);
+        if let Some(outcome) = filter_outcome {
+            if outcome.matched > 0 {
+                shared.events.push(Event::FilterAppended {
+                    matched_rows: outcome.matched as u64,
+                    matched_total_rows: outcome.matched_total,
+                    doc_total_rows: outcome.doc_total,
+                });
+            }
+        }
         // 停止后排空完成的定稿结果留给 promote 一次性结算；失败/丢弃不写。
         *tolerant_lock(&shared.settle) = Some(indexer);
     }

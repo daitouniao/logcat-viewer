@@ -473,6 +473,11 @@ impl FilterExpr {
 }
 
 impl CompiledFilter {
+    /// 是否携带非空崩溃类别集合（采集查询据此启用尾部延迟判定）。
+    pub(crate) fn has_crash_kinds(&self) -> bool {
+        self.crash_kinds.is_some()
+    }
+
     pub fn is_identity(&self) -> bool {
         self.levels.is_none()
             && self.minutes.is_none()
@@ -1042,7 +1047,7 @@ pub fn scan_live(
     filter: &CompiledFilter,
     encoding: Encoding,
 ) -> CoreResult<Vec<u32>> {
-    scan_live_from(snapshot, 0, file, display, filter, encoding)
+    scan_live_between(snapshot, 0, u64::MAX, file, display, filter, encoding)
 }
 
 /// 只判定文档行号不小于 `from_row` 的行（增量追加用）。
@@ -1054,12 +1059,29 @@ pub fn scan_live_from(
     filter: &CompiledFilter,
     encoding: Encoding,
 ) -> CoreResult<Vec<u32>> {
-    scan_live_from_with_threads(snapshot, from_row, file, display, filter, encoding, None)
+    scan_live_between(snapshot, from_row, u64::MAX, file, display, filter, encoding)
+}
+
+/// 判定 `[from_row, end_row)` 区间（`end_row` 取 `u64::MAX` 表示到快照末尾）。
+/// 崩溃条件按快照崩溃表构建类别命中行集合，与文件源同口径。
+pub fn scan_live_between(
+    snapshot: &crate::segment::LiveSnapshot,
+    from_row: u64,
+    end_row: u64,
+    file: &File,
+    display: &str,
+    filter: &CompiledFilter,
+    encoding: Encoding,
+) -> CoreResult<Vec<u32>> {
+    scan_live_from_with_threads(
+        snapshot, from_row, end_row, file, display, filter, encoding, None,
+    )
 }
 
 fn scan_live_from_with_threads(
     snapshot: &crate::segment::LiveSnapshot,
     from_row: u64,
+    end_row: u64,
     file: &File,
     display: &str,
     filter: &CompiledFilter,
@@ -1070,6 +1092,17 @@ fn scan_live_from_with_threads(
         .tags
         .as_ref()
         .map(|tag| tag.hit_ids(&snapshot.meta.tags));
+    let crash_hits: Option<HashSet<u32>> = filter.crash_kinds.as_ref().map(|kinds| {
+        snapshot
+            .meta
+            .crashes
+            .iter()
+            .filter(|entry| {
+                entry.row >= 0 && kinds.get(entry.kind as usize).copied().unwrap_or(false)
+            })
+            .map(|entry| entry.row as u32)
+            .collect()
+    });
     let doc_end = snapshot
         .segments
         .iter()
@@ -1087,6 +1120,7 @@ fn scan_live_from_with_threads(
         .max()
         .unwrap_or(0);
     let start = from_row.min(total_rows);
+    let end = end_row.min(total_rows).max(start);
     let context = LiveScanContext {
         snapshot,
         file,
@@ -1097,14 +1131,14 @@ fn scan_live_from_with_threads(
     let prescreen = Prescreen {
         tag_hits: tag_hits.as_ref(),
         marked: None,
-        crash: None,
+        crash: crash_hits.as_ref(),
         ecus: None,
         types: None,
         subtypes: None,
         apids: None,
         ctids: None,
     };
-    let thread_count = desired_threads(filter, (total_rows - start) as usize, threads);
+    let thread_count = desired_threads(filter, (end - start) as usize, threads);
     if thread_count <= 1 {
         let mut stats = ReadStats::default();
         scan_live_range(
@@ -1113,7 +1147,7 @@ fn scan_live_from_with_threads(
             filter,
             DEFAULT_CHUNK_BYTES,
             start,
-            total_rows,
+            end,
             &mut stats,
         )
     } else {
@@ -1123,7 +1157,7 @@ fn scan_live_from_with_threads(
             filter,
             DEFAULT_CHUNK_BYTES,
             start,
-            total_rows,
+            end,
             thread_count,
         )
     }
@@ -1708,7 +1742,7 @@ fn scan_live_with_threads(
     encoding: Encoding,
     threads: Option<usize>,
 ) -> CoreResult<Vec<u32>> {
-    scan_live_from_with_threads(snapshot, 0, file, display, filter, encoding, threads)
+    scan_live_from_with_threads(snapshot, 0, u64::MAX, file, display, filter, encoding, threads)
 }
 
 #[cfg(test)]
@@ -3369,6 +3403,7 @@ mod tests {
         crate::segment::LiveSnapshot {
             segments: indexer.frozen().to_vec(),
             meta: indexer.live_meta(),
+            finalized: false,
         }
     }
 
