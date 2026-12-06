@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::encoding::Encoding;
 use crate::error::{CoreError, CoreResult};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +42,8 @@ pub struct Options {
     pub probe_threshold: f64,
     pub temp_dir: PathBuf,
     pub sidecar: Option<SidecarCfg>,
+    /// 宿主显式编码；`None` 表示自动判定。
+    pub encoding: Option<Encoding>,
 }
 
 #[derive(Clone, Debug)]
@@ -228,11 +231,21 @@ fn parse_options(value: Option<&Value>) -> CoreResult<Options> {
         }
     };
 
+    let encoding = match obj.get("encoding") {
+        None => None,
+        Some(v) => match v.as_str() {
+            Some("Utf8") => Some(Encoding::Utf8),
+            Some("Gbk") => Some(Encoding::Gbk),
+            _ => return Err(CoreError::invalid_arg("options.encoding")),
+        },
+    };
+
     Ok(Options {
         probe_window_bytes,
         probe_threshold,
         temp_dir: PathBuf::from(temp_dir),
         sidecar,
+        encoding,
     })
 }
 
@@ -467,6 +480,34 @@ mod tests {
         assert_eq!(parse(&v.to_string()).unwrap().mode, Mode::Off);
         v["mode"] = Value::from("On");
         assert_eq!(parse(&v.to_string()).unwrap().mode, Mode::On);
+    }
+
+    #[test]
+    fn request_encoding_override_accepts_utf8_and_gbk() {
+        let mut v = base_file_request();
+        v["options"]["encoding"] = Value::from("Utf8");
+        assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Utf8));
+        v["options"]["encoding"] = Value::from("Gbk");
+        assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Gbk));
+    }
+
+    #[test]
+    fn request_encoding_override_invalid_rejected_with_field() {
+        for bad in [Value::from("gbk"), Value::from("UTF-8"), Value::from(1), Value::from("")] {
+            let mut v = base_file_request();
+            v["options"]["encoding"] = bad.clone();
+            assert_eq!(
+                request_error(&v).as_deref(),
+                Some("options.encoding"),
+                "{bad} 应被拒为非法编码"
+            );
+        }
+    }
+
+    #[test]
+    fn request_encoding_override_absent_stays_auto() {
+        let req = parse(&base_file_request().to_string()).unwrap();
+        assert_eq!(req.options.encoding, None);
     }
 
     #[test]

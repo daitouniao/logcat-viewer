@@ -270,6 +270,10 @@ describe('marks tool contract', () => {
       assert.match(list.description, /transcoded to UTF-8/i);
       assert.doesNotMatch(list.description, /Only UTF-8/i);
       assert.doesNotMatch(list.description, /mojibake/i);
+      // 显式编码口径：可显式指定；省略时自动判定。
+      assert.match(list.description, /pass "encoding"/i);
+      assert.match(list.description, /when omitted the engine detects the encoding automatically/i);
+      assert.match(list.description, /explicit encoding requires an engine that supports it/i);
       const rows = tools.find((tool) => tool.name === 'rows');
       assert.ok(rows, 'rows 工具必须已注册');
       assert.match(rows.description, /marks written via the "marks" tool/i);

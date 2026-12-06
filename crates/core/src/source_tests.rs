@@ -689,6 +689,126 @@ fn spool_gbk_detected_after_spool() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 在 plan 请求的 `options.encoding` 注入显式编码。
+fn with_encoding(req: &str, enc: &str) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(req).unwrap();
+    v["options"]["encoding"] = json!(enc);
+    v.to_string()
+}
+
+#[test]
+fn plan_encoding_override_skips_detection() {
+    let dir = temp_dir("enc-override-skip");
+    // 纯 ASCII 自动判定会是 Utf8；显式指定 Gbk 应直接采用、跳过自动判定。
+    let file = text_file(&dir, "o.log", &["11-14 12:00:01.123  1  2 I T: ascii only"]);
+    let req = with_encoding(
+        &file_request(
+            &file,
+            &dir,
+            &dir.join("cache"),
+            &unique_pipe("enc-override-skip"),
+            "",
+            &[],
+            500,
+            "Auto",
+        ),
+        "Gbk",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    assert_eq!(
+        h.inner.lock().unwrap().plan_encoding,
+        Some(Encoding::Gbk),
+        "显式指定应跳过自动判定"
+    );
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Gbk");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_keeps_override_after_identity_change() {
+    let dir = temp_dir("enc-override-changed");
+    let file = text_file(&dir, "c.log", &["11-14 12:00:01.123  1  2 I T: ascii only"]);
+    let req = with_encoding(
+        &file_request(
+            &file,
+            &dir,
+            &dir.join("cache"),
+            &unique_pipe("enc-override-changed"),
+            "",
+            &[],
+            500,
+            "Auto",
+        ),
+        "Gbk",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_loader();
+    h.commit().unwrap();
+    // 受理前外部改写为合法 UTF-8 文本：身份变化，但显式指定不得被重判推翻。
+    fs::write(&file, "11-14 12:00:01.123  1  2 I 标签: 中文\n").unwrap();
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    assert_eq!(
+        h.descriptor_json().unwrap()["encoding"],
+        "Gbk",
+        "身份变化后保持显式指定编码"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn device_source_ignores_encoding_override() {
+    let dir = temp_dir("enc-override-device");
+    let req = with_encoding(&device_request(&dir), "Gbk");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf8", "采集源恒为 Utf8");
+    h.feed(vec![b"11-14 12:00:01.123  1  2 I T: x".to_vec()])
+        .unwrap();
+    h.stop().unwrap();
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf8");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_source_encoding_stays_utf8() {
+    let dir = temp_dir("enc-override-dlt");
+    let file = dlt_write(&dir, "o.dlt", &dlt_one_record());
+    let req = with_encoding(
+        &file_request(
+            &file,
+            &dir,
+            &dir.join("cache"),
+            &unique_pipe("enc-override-dlt"),
+            "",
+            &[],
+            500,
+            "Auto",
+        ),
+        "Gbk",
+    );
+    let h = SourceHandle::plan(&req).unwrap();
+    assert_eq!(h.plan_json()["route"], "LocalDecode");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(
+        h.descriptor_json().unwrap()["encoding"],
+        "Utf8",
+        "本地解码源不执行编码判定、恒为 Utf8"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn capture_encoding_is_always_utf8() {
     let dir = temp_dir("enc-capture");

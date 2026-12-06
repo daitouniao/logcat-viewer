@@ -70,6 +70,12 @@ export interface AbiInfo {
   capabilities: string[];
 }
 
+/**
+ * 能力查询三态：`supported` 引擎声明支持；`unsupported` 能力集可用但缺少该标识；
+ * `unknown` 自省不可用（符号缺失、调用失败或负载无法解析）。
+ */
+export type CapabilityState = 'supported' | 'unsupported' | 'unknown';
+
 /** 绑定实例：持 dll 与句柄槽位表。单线程使用，不做内部加锁。 */
 export class LogcoreBinding {
   private readonly slots = new Map<SlotId, Slot>();
@@ -656,6 +662,18 @@ export class LogcoreBinding {
       engineVersion: value.engineVersion,
       capabilities: [...value.capabilities],
     };
+  }
+
+  /**
+   * 显式编码覆盖能力查询。
+   *
+   * 能力集可用且含 `encodingOverride` → `supported`；能力集可用但缺失该标识 →
+   * `unsupported`；自省不可用（符号缺失、调用失败、负载无法解析）→ `unknown`。
+   */
+  encodingOverrideCapability(): CapabilityState {
+    const info = this.abiInfo();
+    if (info === null) return 'unknown';
+    return info.capabilities.includes('encodingOverride') ? 'supported' : 'unsupported';
   }
 
   /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */

@@ -116,6 +116,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return null;
     case 'startupMaintain':
       return binding.startupMaintain(a['requestJson'] as string);
+    case 'encodingOverrideCapability':
+      return binding.encodingOverrideCapability();
     case 'shutdown':
       binding.shutdown();
       return null;

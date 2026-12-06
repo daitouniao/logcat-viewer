@@ -43,6 +43,8 @@ interface ResidentDoc {
   slot: number;
   rowCount: number;
   encoding: string;
+  /** 打开时显式指定的编码；`undefined` 表示自动判定。重建时沿用该值。 */
+  encodingOverride?: 'Utf8' | 'Gbk';
   /** 源格式（descriptor.format）：决定行记录对外形状（DLT 平铺十一列语义）。 */
   format: string;
   markedCount: number;
@@ -54,6 +56,8 @@ export interface OpenContext {
   progress?(stage: string, value: number, total: number | null): void;
   /** 取消信号：中止打开（或中止查询触发的重建）。 */
   signal?: AbortSignal;
+  /** 显式指定文件编码；省略时由引擎自动判定。 */
+  encoding?: 'Utf8' | 'Gbk';
 }
 
 /** rows 分页结果的统一形状（正向与反向共用）。 */
@@ -82,7 +86,12 @@ export interface ExportResult {
 
 const OPEN_TICK_MS = 25;
 /** plan 请求 JSON（design D2：形状镜像 C# LogFileLoader，proxy 为形状占位）。 */
-function buildRequestJson(path: string, tempDir: string, cacheDir: string): string {
+function buildRequestJson(
+  path: string,
+  tempDir: string,
+  cacheDir: string,
+  encoding?: 'Utf8' | 'Gbk',
+): string {
   return JSON.stringify({
     kind: 'File',
     path,
@@ -94,7 +103,11 @@ function buildRequestJson(path: string, tempDir: string, cacheDir: string): stri
       launchArgs: [],
       launchTimeoutMs: 3000,
     },
-    options: { tempDir, sidecar: { dir: cacheDir } },
+    options: {
+      tempDir,
+      sidecar: { dir: cacheDir },
+      ...(encoding !== undefined ? { encoding } : {}),
+    },
   });
 }
 
@@ -169,7 +182,12 @@ export class DocumentManager {
     const stat = await this.statFile(path, ctx);
     const doc = this.resident;
 
-    if (doc !== null && doc.path === path && this.sameIdentity(doc.identity, stat)) {
+    if (
+      doc !== null &&
+      doc.path === path &&
+      this.sameIdentity(doc.identity, stat) &&
+      doc.encodingOverride === ctx.encoding
+    ) {
       return this.metaOf(doc);
     }
 
@@ -196,7 +214,8 @@ export class DocumentManager {
     }
     const stat = await this.statFile(doc.path, ctx);
     if (!this.sameIdentity(doc.identity, stat)) {
-      await this.open(doc.path, ctx);
+      // 重建沿用原显式编码，避免身份变化后编码轴漂移。
+      await this.open(doc.path, { ...ctx, encoding: doc.encodingOverride });
     }
     const fresh = this.resident;
     if (fresh === null) {
@@ -265,7 +284,23 @@ export class DocumentManager {
     // 启动维护在打开动作之前完成（design D4）：避免维护与在用缓存条目重叠。
     await this.ensureMaintained();
 
-    const requestJson = buildRequestJson(path, this.tempDir, this.cacheDir);
+    const requestedEncoding = ctx.encoding;
+    if (requestedEncoding !== undefined) {
+      // 旧引擎会静默忽略新字段；显式编码必须前置探测能力，不得静默退化为自动判定。
+      const capability = await this.engine.call<'supported' | 'unsupported' | 'unknown'>(
+        'encodingOverrideCapability',
+      );
+      if (capability !== 'supported') {
+        throw new ToolError(
+          ToolErrorCode.EngineUnavailable,
+          capability === 'unsupported'
+            ? 'Logcore engine does not support explicit encoding selection; omit "encoding" or update the engine'
+            : 'Unable to confirm logcore engine support for explicit encoding selection; omit "encoding" or update the engine',
+        );
+      }
+    }
+
+    const requestJson = buildRequestJson(path, this.tempDir, this.cacheDir, requestedEncoding);
     const plan = await this.engine
       .call<{ slot: number; planJson: unknown }>('plan', { requestJson })
       .catch((error: unknown) => {
@@ -292,6 +327,7 @@ export class DocumentManager {
         slot,
         rowCount,
         encoding: typeof descriptor['encoding'] === 'string' ? descriptor['encoding'] : 'Utf8',
+        ...(requestedEncoding !== undefined ? { encodingOverride: requestedEncoding } : {}),
         format: typeof descriptor['format'] === 'string' ? descriptor['format'] : '',
         markedCount,
         identity: {

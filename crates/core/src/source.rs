@@ -715,11 +715,14 @@ impl SourceHandle {
                             if format::looks_like_dlt_export(&sample) {
                                 inner.format = Format::Dlt;
                             }
-                            inner.plan_encoding = Some(encoding_from_window(
-                                &sample,
-                                req.options.probe_window_bytes,
-                                &open_path,
-                            ));
+                            inner.plan_encoding = Some(match req.options.encoding {
+                                Some(enc) => enc,
+                                None => encoding_from_window(
+                                    &sample,
+                                    req.options.probe_window_bytes,
+                                    &open_path,
+                                ),
+                            });
                             looks_text = true;
                         }
                         // 读窗口失败不作为非文本证据：Auto 回退代理、Off 继续直读
@@ -1827,24 +1830,27 @@ fn check_cancel_hook(shared: &Shared) -> impl Fn() -> bool + '_ {
     move || shared.cancelled.load(Ordering::SeqCst)
 }
 
-/// 由 plan 嗅探样本判定编码（design D2）：样本已覆盖判定窗口或已到 EOF 时直接判定，
-/// 否则按固定窗口补读一次；补读失败按 `Utf8`。
+/// 由 plan 嗅探样本判定编码（design D1）：样本已到 EOF 时整份即一个窗口直接判定；
+/// 否则按固定窗口重新读取头/中/尾三窗口聚合判定；窗口读取失败按 `Utf8`。
 fn encoding_from_window(sample: &[u8], probe_window: usize, open_path: &str) -> Encoding {
-    if sample.len() >= encoding::SAMPLE_BYTES {
-        return encoding::detect(&sample[..encoding::SAMPLE_BYTES]);
-    }
+    // 样本长度不足嗅探窗口说明已读到 EOF（整份文件在样本内）。
     if sample.len() < probe_window {
         return encoding::detect(sample);
     }
     match File::open(open_path) {
         Ok(f) => match f.metadata() {
-            Ok(m) => encoding::read_sample(&f, m.len())
-                .map(|s| encoding::detect(&s))
-                .unwrap_or(Encoding::Utf8),
+            Ok(m) => detect_file_encoding(&f, m.len()),
             Err(_) => Encoding::Utf8,
         },
         Err(_) => Encoding::Utf8,
     }
+}
+
+/// 多窗口自动判定；窗口读取失败不使获取失败，按 `Utf8` 继续。
+fn detect_file_encoding(file: &File, size: u64) -> Encoding {
+    encoding::read_windows(file, size)
+        .map(|windows| encoding::detect_windows(&windows))
+        .unwrap_or(Encoding::Utf8)
 }
 
 fn load_local(
@@ -1852,7 +1858,7 @@ fn load_local(
     shared: &Arc<Shared>,
     marks: &Arc<Marks>,
 ) -> CoreResult<()> {
-    let (display, open_path, plan_identity, plan_encoding, cache, cache_hit) = {
+    let (display, open_path, plan_identity, plan_encoding, cache, cache_hit, override_encoding) = {
         let mut g = inner.lock().unwrap();
         let display = g.request.path.clone().unwrap();
         let open_path = open_path_for(&display);
@@ -1863,6 +1869,7 @@ fn load_local(
             g.plan_encoding,
             g.cache.clone(),
             g.cache_hit.take(),
+            g.request.options.encoding,
         )
     };
 
@@ -1871,12 +1878,14 @@ fn load_local(
     check_cancel(shared)?;
 
     let changed = plan_identity.as_ref() != Some(&identity);
-    // 身份不变时沿用 plan 判定；文件已变或 plan 窗口不可读时，装载开始按固定窗口补定一次。
-    let encoding = match plan_encoding {
-        Some(enc) if !changed => enc,
-        _ => encoding::read_sample(&file, identity.size)
-            .map(|s| encoding::detect(&s))
-            .unwrap_or(Encoding::Utf8),
+    // 显式指定编码时直接采用并跳过自动判定；身份变化后也保持指定值。
+    // 未指定时：身份不变沿用 plan 判定，文件已变或 plan 窗口不可读则装载开始重判一次。
+    let encoding = match override_encoding {
+        Some(enc) => enc,
+        None => match plan_encoding {
+            Some(enc) if !changed => enc,
+            _ => detect_file_encoding(&file, identity.size),
+        },
     };
     {
         let mut g = inner.lock().unwrap();
@@ -1998,11 +2007,12 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
     result?;
     check_cancel(shared)?;
 
-    let (probe_window, probe_threshold) = {
+    let (probe_window, probe_threshold, override_encoding) = {
         let g = inner.lock().unwrap();
         (
             g.request.options.probe_window_bytes,
             g.request.options.probe_threshold,
+            g.request.options.encoding,
         )
     };
     let dest_display = dest.to_string_lossy().to_string();
@@ -2022,10 +2032,11 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
         .metadata()
         .map_err(|e| io_error(dest_display.clone(), &e))?
         .len();
-    // 代理源在暂存完成后、建文档前判定编码。
-    let encoding = encoding::read_sample(&file, size)
-        .map(|s| encoding::detect(&s))
-        .unwrap_or(Encoding::Utf8);
+    // 代理源在暂存完成后、建文档前判定编码；显式指定时直接采用、跳过自动判定。
+    let encoding = match override_encoding {
+        Some(enc) => enc,
+        None => detect_file_encoding(&file, size),
+    };
     {
         let mut g = inner.lock().unwrap();
         g.encoding = encoding;
