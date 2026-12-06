@@ -232,10 +232,10 @@ public partial class MainWindow : Window
         MarkedOnlyCheck.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
 
         PlaceDimensionBox(MinuteBox, "time");
-        PlaceWithLeadingButton(PidBox, PidExcludeButton, "pid");
-        PlaceWithLeadingButton(TidBox, TidExcludeButton, "tid");
+        PlaceWithOverlayButton(PidBox, PidExcludeButton, "pid");
+        PlaceWithOverlayButton(TidBox, TidExcludeButton, "tid");
         PlaceDimensionBox(LevelButton, "level");
-        PlaceWithLeadingButton(TagBox, TagOptionsButton, "tag");
+        PlaceWithOverlayButton(TagBox, TagOptionsButton, "tag");
         PlaceDimensionBox(EcuBox, "ecu");
         PlaceDimensionBox(SessionBox, "session");
         PlaceDimensionBox(McntBox, "mcnt");
@@ -245,33 +245,40 @@ public partial class MainWindow : Window
         PlaceDimensionBox(ApidBox, "apid");
         PlaceDimensionBox(CtidBox, "ctid");
         var messageIndex = _layout.ColumnCount - 1;
-        // 正文选项钮（design D12）：占正文列首 22 DIP，输入框让位；窄窗钳制保持右侧裁剪
+        // 正文选项钮（design D12）：内嵌输入框右缘（方案甲），输入框占满正文列；窄窗钳制保持右侧裁剪
         var messageWidth = Math.Max(0, FilterRowLayout.ComputeInputWidth(
             available,
             _layout.FixedWidth,
-            LogCanvas.TextPadding) - OptionButtonWidth - 2);
+            LogCanvas.TextPadding));
         var messageLeft = LogCanvas.TextPadding + _layout.Start(messageIndex);
-        var messageBtnVisible = messageWidth > 0;
+        var messageBtnVisible = messageWidth >= OverlayButtonWidth;
         MessageOptionsButton.IsVisible = messageBtnVisible;
         if (messageBtnVisible)
         {
-            Avalonia.Controls.Canvas.SetLeft(MessageOptionsButton, messageLeft);
-            Avalonia.Controls.Canvas.SetTop(MessageOptionsButton, 0);
-            Avalonia.Controls.Canvas.SetLeft(FilterBox, messageLeft + OptionButtonWidth + 2);
+            Avalonia.Controls.Canvas.SetLeft(FilterBox, messageLeft);
             Avalonia.Controls.Canvas.SetTop(FilterBox, 0);
             FilterBox.Width = messageWidth;
+            PlaceOverlayButton(MessageOptionsButton, messageLeft + messageWidth);
         }
         UpdateFilterOptionVisuals();
     }
 
-    /// <summary>选项钮宽（过滤行内联钮统一 22 DIP）。</summary>
-    const double OptionButtonWidth = 22;
+    /// <summary>内嵌钮宽（过滤行 overlay 钮统一 18 DIP，悬浮于输入框右缘）。</summary>
+    const double OverlayButtonWidth = 18;
+
+    /// <summary>内嵌钮定位（方案甲）：右缘对齐 boxRight，纵向与输入框居中。</summary>
+    void PlaceOverlayButton(Button button, double boxRight)
+    {
+        Avalonia.Controls.Canvas.SetLeft(button, boxRight - OverlayButtonWidth - 1);
+        Avalonia.Controls.Canvas.SetTop(button, 2);
+        button.Width = OverlayButtonWidth;
+    }
 
     /// <summary>
-    /// 带前置选项钮的条件列（design D12）：钮占列首 22 DIP，输入框让位；
+    /// 带内嵌选项钮的条件列（design D12 方案甲）：输入框占满整列宽，钮悬浮框内右缘；
     /// 该维度列不存在时输入框与钮一并隐藏（spec 按列集推导的条件输入可用性）。
     /// </summary>
-    void PlaceWithLeadingButton(Control box, Button button, string columnId)
+    void PlaceWithOverlayButton(Control box, Button button, string columnId)
     {
         var placement = FilterRowLayout.PlaceFor(_layout, columnId, LogCanvas.TextPadding);
         box.IsVisible = placement.Visible;
@@ -280,12 +287,10 @@ public partial class MainWindow : Window
         {
             return;
         }
-        Avalonia.Controls.Canvas.SetLeft(button, placement.Left);
-        Avalonia.Controls.Canvas.SetTop(button, 0);
-        button.Width = OptionButtonWidth;
-        Avalonia.Controls.Canvas.SetLeft(box, placement.Left + OptionButtonWidth + 2);
+        Avalonia.Controls.Canvas.SetLeft(box, placement.Left);
         Avalonia.Controls.Canvas.SetTop(box, 0);
-        box.Width = Math.Max(0, placement.Width - OptionButtonWidth - 2);
+        box.Width = placement.Width;
+        PlaceOverlayButton(button, placement.Left + placement.Width);
     }
 
     /// <summary>按维度列 id 定位条件控件（决策在 FilterRowLayout.PlaceFor）；该维度未声明时不呈现。</summary>
@@ -437,7 +442,7 @@ public partial class MainWindow : Window
         _vm.TidExclude = !_vm.TidExclude;
     }
 
-    /// <summary>选项钮视觉：激活（非缺省口径）强调色边框，与级别按钮同风格。</summary>
+    /// <summary>内嵌选项钮视觉：激活（非缺省口径）前景转强调色（方案甲）。</summary>
     void UpdateFilterOptionVisuals()
     {
         SetActiveVisual(TagOptionsButton, !_vm.Filter.TagOptions.IsDefault);
@@ -452,8 +457,9 @@ public partial class MainWindow : Window
         {
             return;
         }
-        button.BorderBrush = ThemeBrush(active ? "Accent" : "Surface.Border");
-        button.BorderThickness = new Thickness(1);
+        // 内嵌钮（方案甲）：无边框，以前景色区分激活态
+        button.BorderThickness = new Thickness(0);
+        button.Foreground = ThemeBrush(active ? "Accent" : "Text.Muted");
     }
 
     /// <summary>级别多选面板（design D5）：固定英文全称，勾选只更新选择，关闭时批量生效。</summary>
