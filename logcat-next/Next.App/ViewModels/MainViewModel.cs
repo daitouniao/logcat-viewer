@@ -1373,8 +1373,149 @@ public sealed class MainViewModel : INotifyPropertyChanged
             null);
     }
 
-    /// <summary>取消进行中的导出（状态栏取消入口）。</summary>
+    /// <summary>取消进行中的导出（状态栏取消入口）：行集合导出走取消令牌，结果集导出由 runner 置位引擎取消。</summary>
     public void CancelExport() => _exportCts?.Cancel();
+
+    // ── 导出当前结果集（design D1–D8） ──
+
+    /// <summary>测试 seam：exportFormats 能力覆盖（null = 读引擎符号存在性）。</summary>
+    internal bool? SupportsExportFormatsOverride;
+
+    /// <summary>
+    /// exportFormats 能力（design D2/D8）：新导出符号存在即支持；引擎缺失或能力无法确认时
+    /// 为 false，选项面只呈现 Text（不静默按结构化选项导出）。
+    /// </summary>
+    public bool SupportsExportFormats
+    {
+        get
+        {
+            if (SupportsExportFormatsOverride is { } overridden)
+            {
+                return overridden;
+            }
+            try
+            {
+                return LogcoreLibrary.Load().SupportsExportFormats;
+            }
+            catch (LogcoreUnavailableException)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>测试 seam：结果集导出 runner 覆盖（真实实现走 core 作业事件轮询）。</summary>
+    internal IResultSetExportRunner ResultSetRunner { get; set; } = new ResultSetExportRunner();
+
+    /// <summary>「导出当前结果集」可用性（spec：文档装载完成且无导出进行中即可用，不依赖标记与选择）。</summary>
+    public bool CanExportResultSet =>
+        _openedFilePath is not null && !CaptureActive && !IsLoading && !ExportActive;
+
+    /// <summary>
+    /// 「导出当前结果集…」（design D1/D4）：门控 → 选项对话框 → 保存对话框 → 开临时查询
+    /// → core 带选项导出作业。取消任一对话框不产生文件；临时查询由 runner 受理后释放。
+    /// </summary>
+    internal async Task ExportResultSetAsync(
+        TopLevel topLevel,
+        Func<ExportOptionsRequest, Task<ExportOptionsResult?>> openOptions)
+    {
+        if (!CanExportResultSet)
+        {
+            return;
+        }
+        var columns = DescriptorExportColumns();
+        var request = new ExportOptionsRequest(SupportsExportFormats, columns);
+        var options = await openOptions(request);
+        if (options is null)
+        {
+            return;
+        }
+        var filtered = _filter.ScopePayload is not null;
+        var suggested = ResultSetExportName.Suggest(SourcePathForName, filtered, options);
+        var target = await PickExportTargetAsync(suggested, topLevel, options.Format, options.Gzip);
+        if (target is null)
+        {
+            return;
+        }
+        IQueryPageSource query;
+        try
+        {
+            query = _openQueryForExport(_filter.ScopePayload ?? FilterKeywords.BuildPayload([]));
+        }
+        catch (SourceNotLoadedException)
+        {
+            SetStatus("Export.NoSourceLoaded");
+            return;
+        }
+        catch (Exception error)
+        {
+            SetStatus("Export.OpenQueryFailed", error.Message);
+            return;
+        }
+        await RunResultSetExportAsync(
+            new ResultSetExportInvocation(query, target, Overwrite: true, options.ToInteropOptions()));
+    }
+
+    /// <summary>描述符声明列（design D5）；描述符缺列集或引擎不可用时为空（对话框不提供列选择）。</summary>
+    IReadOnlyList<LogcoreColumnDef> DescriptorExportColumns()
+    {
+        try
+        {
+            return _source?.GetDescriptor().Columns ?? [];
+        }
+        catch (LogcoreException)
+        {
+            return [];
+        }
+    }
+
+    internal async Task RunResultSetExportAsync(ResultSetExportInvocation invocation)
+    {
+        _exportActive = true;
+        _exportProgress = (0, (long)invocation.Query.RowCount);
+        _exportCts = new CancellationTokenSource();
+        RaiseExportGates();
+        var throttle = new ExportProgressThrottle(ExportProgressIntervalMilliseconds);
+        var cts = _exportCts;
+        var result = await ResultSetRunner.RunAsync(
+            invocation,
+            (written, total) =>
+            {
+                if (!throttle.TryNext(written, total, out _))
+                {
+                    return;
+                }
+                _exportProgress = (written, total);
+                Raise(nameof(StatusText));
+            },
+            cts.Token).ConfigureAwait(false);
+        _exportActive = false;
+        _exportProgress = null;
+        _exportCts.Dispose();
+        _exportCts = null;
+        RaiseExportGates();
+        switch (result.Outcome)
+        {
+            case ResultSetExportOutcome.Completed:
+                if (result.Warnings.Count > 0)
+                {
+                    SetStatus("Export.CompletedWithWarnings", result.Rows, result.TargetPath,
+                        result.Warnings.Sum(w => w.Count));
+                }
+                else
+                {
+                    SetStatus("Export.Completed", result.Rows, result.TargetPath);
+                }
+                break;
+            case ResultSetExportOutcome.Cancelled:
+                SetStatus("Export.Cancelled", result.WrittenRows);
+                break;
+            default:
+                SetStatus("Export.Failed", result.ReasonKey is not null ? _loc[result.ReasonKey] : result.Error ?? "");
+                break;
+        }
+    }
+
 
     internal async Task RunExportAsync(
         RowSetExporter exporter,
@@ -1436,20 +1577,49 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    internal async Task<string?> PickExportTargetAsync(string suggested, TopLevel topLevel)
+    internal async Task<string?> PickExportTargetAsync(string suggested, TopLevel topLevel) =>
+        await PickExportTargetAsync(suggested, topLevel, LogcoreExportFormat.Text, gzip: false);
+
+    /// <summary>
+    /// 保存对话框（design D4）：覆盖确认由系统对话框承担；文件类型随导出格式变化，
+    /// gzip 追加压缩扩展名。取消返回 null（不产生文件）。
+    /// </summary>
+    internal async Task<string?> PickExportTargetAsync(
+        string suggested, TopLevel topLevel, LogcoreExportFormat format, bool gzip)
     {
         if (ExportTargetOverride is { } overridePath)
         {
             return overridePath(suggested);
         }
+        string defaultExtension;
+        string[] patterns;
+        string typeKey;
+        switch (format)
+        {
+            case LogcoreExportFormat.Csv:
+                defaultExtension = "csv";
+                patterns = gzip ? ["*.csv.gz", "*.csv"] : ["*.csv"];
+                typeKey = "Export.FileTypeCsv";
+                break;
+            case LogcoreExportFormat.Json:
+                defaultExtension = "json";
+                patterns = gzip ? ["*.json.gz", "*.json"] : ["*.json"];
+                typeKey = "Export.FileTypeJson";
+                break;
+            default:
+                defaultExtension = "txt";
+                patterns = gzip ? ["*.txt.gz", "*.txt"] : ["*.log", "*.txt"];
+                typeKey = "Export.FileTypeText";
+                break;
+        }
         var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
         {
             Title = _loc["Export.SaveAsTitle"],
             SuggestedFileName = suggested,
-            DefaultExtension = "log",
+            DefaultExtension = defaultExtension,
             FileTypeChoices =
             [
-                new FilePickerFileType(_loc["Export.FileTypeLog"]) { Patterns = ["*.log", "*.txt"] },
+                new FilePickerFileType(_loc[typeKey]) { Patterns = patterns },
             ],
         });
         return file?.Path.LocalPath;
@@ -2193,6 +2363,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(ExportActive));
         Raise(nameof(CanExportMarked));
         Raise(nameof(CanExportSelection));
+        Raise(nameof(CanExportResultSet));
         Raise(nameof(OpenEnabled));
         Raise(nameof(OpenWithEncodingEnabled));
         Raise(nameof(FilterEnabled));

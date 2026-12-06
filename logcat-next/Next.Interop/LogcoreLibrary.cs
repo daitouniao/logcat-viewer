@@ -34,6 +34,7 @@ public static class LogcoreLibrary
     public delegate int QueryJsonFn(IntPtr query, IntPtr request, out IntPtr json);
     public delegate int FreeQueryFn(IntPtr query);
     public delegate int QueryExportFn(IntPtr query, IntPtr path, int overwrite, out IntPtr job);
+    public delegate int QueryExportOptionsFn(IntPtr query, IntPtr request, out IntPtr job);
     public delegate int ExportPollEventsFn(IntPtr job, out IntPtr json);
     public delegate int ExportCancelFn(IntPtr job);
     public delegate int ExportFreeFn(IntPtr job);
@@ -224,6 +225,15 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.ExportPollEventsFn ExportPollEvents { get; }
     public LogcoreLibrary.ExportCancelFn ExportCancel { get; }
     public LogcoreLibrary.ExportFreeFn ExportFree { get; }
+
+    /// <summary>
+    /// 带选项导出导出（design D2）：按可选方式解析，旧引擎缺失时为 null，
+    /// 不影响旧导出路径。<see cref="SupportsExportFormats"/> 为能力判定入口。
+    /// </summary>
+    public LogcoreLibrary.QueryExportOptionsFn? QueryExportWithOptions { get; }
+
+    /// <summary>引擎是否声明 exportFormats 能力（新导出符号存在即视为支持）。</summary>
+    public bool SupportsExportFormats => QueryExportWithOptions is not null;
     public LogcoreLibrary.FreePageFn FreePage { get; }
 
     /// <summary>ABI 自省（可选导出）：旧引擎缺符号时为 null，能力按未知处理（design D1）。</summary>
@@ -271,6 +281,7 @@ public sealed class Exports : IDisposable
             QueryCrashes = Bind<LogcoreLibrary.QueryJsonFn>("logcore_query_crashes");
             FreeQuery = Bind<LogcoreLibrary.FreeQueryFn>("logcore_free_query");
             QueryExport = Bind<LogcoreLibrary.QueryExportFn>("logcore_query_export");
+            QueryExportWithOptions = TryBind<LogcoreLibrary.QueryExportOptionsFn>("logcore_query_export_with_options");
             ExportPollEvents = Bind<LogcoreLibrary.ExportPollEventsFn>("logcore_export_poll_events");
             ExportCancel = Bind<LogcoreLibrary.ExportCancelFn>("logcore_export_cancel");
             ExportFree = Bind<LogcoreLibrary.ExportFreeFn>("logcore_export_free");

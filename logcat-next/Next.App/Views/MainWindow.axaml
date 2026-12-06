@@ -84,6 +84,7 @@
         <MenuItem Header="{loc:Loc Key=Capture.SaveAs}" Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportSelected}" Click="OnExportSelectedClick" IsEnabled="{Binding CanExportSelection}" />
+        <MenuItem Header="{loc:Loc Key=Menu.ExportResultSet}" Click="OnExportResultSetClick" IsEnabled="{Binding CanExportResultSet}" />
         <Separator />
         <MenuItem Header="{loc:Loc Key=Menu.ClearMarks}" Click="OnClearMarksClick" IsEnabled="{Binding CanClearMarks}" />
         <Separator />
