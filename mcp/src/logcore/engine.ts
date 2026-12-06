@@ -187,6 +187,22 @@ export class LogcoreEngine {
   }
 
   /**
+   * query_aggregate：查询结果集上的分布聚合（logcore/aggregation）。
+   *
+   * 引擎原语为一次性同步调用：只在调用发起前可取消，调用中不打断。
+   */
+  queryAggregate(querySlot: number, requestJson: string): Promise<unknown> {
+    return this.call('queryAggregate', { querySlot, requestJson });
+  }
+
+  /**
+   * query_crashes：查询结果集内的崩溃事件清单（logcore/aggregation）。
+   */
+  queryCrashes(querySlot: number, requestJson: string): Promise<unknown> {
+    return this.call('queryCrashes', { querySlot, requestJson });
+  }
+
+  /**
    * 启动维护（可选能力，design D3）。
    *
    * 引擎未提供维护原语时返回 null（调用方按「跳过」处理）；调用失败抛带码

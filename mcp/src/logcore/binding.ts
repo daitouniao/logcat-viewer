@@ -171,7 +171,7 @@ export class LogcoreBinding {
     };
 
     // 可选导出：缺失时只降级本项能力，不影响其它导出与整体可用性。
-    // 当前可选导出：startupMaintain、abiInfo、context。
+    // 当前可选导出：startupMaintain、abiInfo、context、queryAggregate、queryCrashes。
     this.optionalFns = {
       startupMaintain: this.tryBind(
         'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
@@ -179,6 +179,14 @@ export class LogcoreBinding {
       abiInfo: this.tryBind('int32_t logcore_abi_info(_Out_ LogcoreStr *out_json)'),
       context: this.tryBind(
         'int32_t logcore_context(SourceHandle *handle, int64_t anchor, int64_t before, int64_t after, _Out_ void **out_ptr, _Out_ size_t *out_len)',
+      ),
+      // 分析原语（logcore/aggregation）：JSON 入参 / JSON 出参，出参由引擎分配、
+      // 经 logcore_free_string 释放（沿 LogcoreStr 约定）。
+      queryAggregate: this.tryBind(
+        'int32_t logcore_query_aggregate(QueryHandle *query, const char *request, _Out_ LogcoreStr *out_json)',
+      ),
+      queryCrashes: this.tryBind(
+        'int32_t logcore_query_crashes(QueryHandle *query, const char *request, _Out_ LogcoreStr *out_json)',
       ),
     };
   }
@@ -653,6 +661,60 @@ export class LogcoreBinding {
       kept: num(parsed.kept),
       freedBytes: num(parsed.freedBytes),
     };
+  }
+
+  // ── 分析原语（可选能力，logcore/aggregation） ──
+
+  /**
+   * 分布聚合：请求 JSON 文本 → 响应 JSON 值。
+   *
+   * 引擎侧契约（logcore/aggregation）：请求 `{"dimension":"level|tag|pid|minute",
+   * "topN":N}`，响应 `{"items":[...],"totalDistinct":N,"truncated":bool}`。
+   * 仅文件源查询可用；符号缺失或调用失败按带码失败上抛。
+   */
+  queryAggregate(querySlot: SlotId, requestJson: string): unknown {
+    const fn = this.optionalFns['queryAggregate'];
+    if (fn === undefined) throw this.analysisUnavailable('distribution aggregation');
+    const out = [null];
+    const rc = fn(this.slotHandle(querySlot, 'query'), requestJson, out) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(
+        taken?.engineCode ?? rc,
+        taken?.mapped ?? mapEngineError(null),
+      );
+    }
+    return JSON.parse(String(out[0]));
+  }
+
+  /**
+   * 崩溃事件清单：请求 JSON 文本 → 响应 JSON 值。
+   *
+   * 引擎侧契约（logcore/aggregation）：请求 `{"crashKinds":[...],"limit":N}`，
+   * 响应 `{"items":[...],"total":N,"truncated":bool}`；项字段
+   * `row` / `kind` / `exceptionType` / `packageName` / `pid` / `tid`。
+   */
+  queryCrashes(querySlot: SlotId, requestJson: string): unknown {
+    const fn = this.optionalFns['queryCrashes'];
+    if (fn === undefined) throw this.analysisUnavailable('crash listing');
+    const out = [null];
+    const rc = fn(this.slotHandle(querySlot, 'query'), requestJson, out) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(
+        taken?.engineCode ?? rc,
+        taken?.mapped ?? mapEngineError(null),
+      );
+    }
+    return JSON.parse(String(out[0]));
+  }
+
+  /** 分析原语缺失的失败：明确指明缺哪个能力，不以空结果冒充。 */
+  private analysisUnavailable(capability: string): EngineOpError {
+    return new EngineOpError(-1, {
+      code: ToolErrorCode.Failed,
+      message: `The logcore engine artifact does not provide the analysis primitives (${capability})`,
+    });
   }
 
   // ── ABI 自省（可选能力） ──

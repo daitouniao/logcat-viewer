@@ -23,6 +23,8 @@ import { createRowsTool } from './tools/rows.js';
 import { createContextTool } from './tools/context.js';
 import { createExportTool } from './tools/export.js';
 import { createMarksTool } from './tools/marks.js';
+import { createCrashesTool } from './tools/crashes.js';
+import { createSummarizeTool } from './tools/summarize.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
 export const SERVER_NAME = 'logcat-mcp';
@@ -278,6 +280,8 @@ export function createAppServer(options: ServerOptions): AppServer {
         createContextTool(manager),
         createExportTool(manager),
         createMarksTool(manager),
+        createCrashesTool(manager),
+        createSummarizeTool(manager),
       );
     }
     return tools;
