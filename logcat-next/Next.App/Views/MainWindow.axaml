@@ -70,6 +70,13 @@
     <Menu DockPanel.Dock="Top">
       <MenuItem Header="{loc:Loc Key=Menu.File}">
         <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" IsEnabled="{Binding OpenEnabled}" />
+        <MenuItem Header="{loc:Loc Key=Menu.OpenWithEncoding}" IsEnabled="{Binding OpenWithEncodingEnabled}">
+          <MenuItem Header="{loc:Loc Key=Encoding.Auto}" Tag="Auto" Click="OnOpenWithEncodingClick" />
+          <MenuItem Header="{loc:Loc Key=Encoding.Utf8}" Tag="Utf8" Click="OnOpenWithEncodingClick" />
+          <MenuItem Header="{loc:Loc Key=Encoding.Gbk}" Tag="Gbk" Click="OnOpenWithEncodingClick" />
+          <MenuItem Header="{loc:Loc Key=Encoding.Utf16Le}" Tag="Utf16Le" Click="OnOpenWithEncodingClick" />
+          <MenuItem Header="{loc:Loc Key=Encoding.Utf16Be}" Tag="Utf16Be" Click="OnOpenWithEncodingClick" />
+        </MenuItem>
         <MenuItem Header="{loc:Loc Key=Menu.ReloadFile}" Click="OnReloadFileClick"
                   IsEnabled="{Binding CanReloadFile}" InputGesture="F5" />
         <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />

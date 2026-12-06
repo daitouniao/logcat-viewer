@@ -36,6 +36,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     readonly IAdbService _adb;
     readonly Func<string, ICaptureSession>? _openCaptureSession;
+    readonly Func<EngineCapabilities> _capabilitiesProvider;
+    EngineCapabilities? _capabilities;
+    string? _descriptorEncoding;
     CaptureController? _capture;
     LivePageProvider? _liveProvider;
     CaptureState _captureState = CaptureState.Idle;
@@ -99,9 +102,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         AppLifecycle? lifecycle = null,
         IAdbService? adb = null,
         Func<string, ICaptureSession>? openCaptureSession = null,
-        Func<string, FileChangeMonitor>? createFileMonitor = null)
+        Func<string, FileChangeMonitor>? createFileMonitor = null,
+        Func<EngineCapabilities>? capabilitiesProvider = null)
     {
         _loc = localization ?? LocalizationService.Instance;
+        _capabilitiesProvider = capabilitiesProvider ?? ProbeEngineCapabilities;
         _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
         _filter.Changed += OnFilterChanged;
         _scheduleAutoApply = scheduleAutoApply;
@@ -185,6 +190,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
             catch (FormatException)
             {
                 // 保留模板原文
+            }
+            // 装载完成且携带编码回执：追加当前文档编码段（design D7）；未知值不显示。
+            // 存线格式值不存译文，语言切换时随本属性重建。
+            if (_statusKey is "Status.Loaded" or "Status.Empty")
+            {
+                var encoding = EncodingLabels.StatusSuffix(_descriptorEncoding, _loc);
+                if (encoding is not null)
+                {
+                    text = string.Concat(text, encoding);
+                }
             }
             // 装载完成且携带解码警告：按当前语言在装载文案后追加各已知码的计数提示；
             // 存快照不存译文，语言切换时随本属性重建。未知码在装载收敛处记诊断日志并忽略。
@@ -351,6 +366,42 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>「打开文件」入口可用性：采集与导出期间禁用（spec 采集会话与文件视图互斥、导出入口与门控）。</summary>
     public bool OpenEnabled => !CaptureActive && !ExportActive;
+
+    /// <summary>引擎能力快照（design D5）：菜单与详情窗口共用同一份结果；探测失败按未知降级。</summary>
+    public EngineCapabilities Capabilities => _capabilities ??= _capabilitiesProvider();
+
+    /// <summary>
+    /// 「打开（指定编码）」入口可用性（spec encoding-override）：既有打开门控之上，
+    /// 还要求引擎明确支持编码覆盖；不支持或未知时不可用，Auto 打开不受影响。
+    /// </summary>
+    public bool OpenWithEncodingEnabled => OpenEnabled && Capabilities.EncodingOverride == CapabilitySupport.Supported;
+
+    /// <summary>
+    /// 详情窗口上下文读取器（spec 记录上下文窗口）：仅文档已装载且不在采集 / 装载中、
+    /// 引擎明确支持上下文窗口时可用；否则返回 null，窗口显示本地化不可用说明。
+    /// </summary>
+    public RecordContextReader? CreateRecordContext()
+    {
+        if (IsLoading || CaptureActive || Capabilities.ContextWindow != CapabilitySupport.Supported)
+        {
+            return null;
+        }
+        var source = _source;
+        return source is null ? null : new RecordContextReader(source);
+    }
+
+    /// <summary>进程级能力探测：dll 缺失或探测异常按未知降级，不阻断（design D1）。</summary>
+    static EngineCapabilities ProbeEngineCapabilities()
+    {
+        try
+        {
+            return EngineCapabilities.Probe(LogcoreLibrary.Load());
+        }
+        catch (Exception)
+        {
+            return EngineCapabilities.Unknown;
+        }
+    }
 
     /// <summary>采集跟随开关：上滚自动关闭，勾选后立即回到最新行并恢复跟随。</summary>
     public bool FollowEnabled
@@ -687,11 +738,47 @@ public sealed class MainViewModel : INotifyPropertyChanged
             SetStatus("Status.OpenDisabledWhileCapturing");
             return;
         }
+        var path = await PickLogFileAsync(topLevel, _loc["Menu.Open"]);
+        if (path is null)
+        {
+            return;
+        }
+        await LoadFileAsync(path);
+    }
+
+    /// <summary>
+    /// 「打开（指定编码）」：显式编码随本次打开写入 <c>options.encoding</c>，不持久化
+    /// （spec encoding-override）。能力不支持或未知时给出说明并保持当前文档；取消文件
+    /// 选择不发起装载、不改变当前文档、状态栏无错误提示。
+    /// </summary>
+    public async Task OpenFileWithEncodingAsync(TopLevel topLevel, OpenEncoding encoding)
+    {
+        if (!OpenEnabled)
+        {
+            SetStatus("Status.OpenDisabledWhileCapturing");
+            return;
+        }
+        if (Capabilities.EncodingOverride != CapabilitySupport.Supported)
+        {
+            SetStatus("Status.EncodingUnsupported");
+            return;
+        }
+        var path = await PickLogFileAsync(topLevel, _loc["Menu.OpenWithEncoding"]);
+        if (path is null)
+        {
+            return;
+        }
+        await LoadFileAsync(path, encoding);
+    }
+
+    /// <summary>文件选择对话框（打开与指定编码共用）；取消返回 null（design D2）。</summary>
+    async Task<string?> PickLogFileAsync(TopLevel topLevel, string title)
+    {
         var files = await topLevel.StorageProvider.OpenFilePickerAsync(
             new Avalonia.Platform.Storage.FilePickerOpenOptions
             {
                 AllowMultiple = false,
-                Title = _loc["Menu.Open"],
+                Title = title,
                 // 日志文件过滤项为引导增强；保留所有文件兜底，不改变可打开集合（本 change D6）
                 FileTypeFilter =
                 [
@@ -702,15 +789,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     new FilePickerFileType(_loc["Open.FileTypeAll"]) { Patterns = ["*.*"] },
                 ],
             });
-        if (files.Count == 0 || files[0].Path is not { } path)
-        {
-            return;
-        }
-        await LoadFileAsync(path.LocalPath);
+        return files.Count > 0 && files[0].Path is { } path ? path.LocalPath : null;
     }
 
     /// <summary>装载流程：plan → commit → 轮询事件至 done；错误落在状态栏（spec 数据来源不可用）。</summary>
-    public async Task LoadFileAsync(string path)
+    public async Task LoadFileAsync(string path, OpenEncoding encoding = OpenEncoding.Auto)
     {
         if (CaptureActive)
         {
@@ -735,7 +818,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             // 装载成功才回调记录最近文件（含 0 行文件）；失败 / 取消不记录（design D4）
             var outcome = await LogFileLoader.LoadAsync(
-                path, AppStorage.Roots, AppStorage.Settings.AddRecentFile, token, progress);
+                path, AppStorage.Roots, AppStorage.Settings.AddRecentFile, token, progress, encoding);
             var old = _source;
             _source = outcome.Source;
             _ = Task.Run(() => old?.Dispose());
@@ -745,6 +828,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 _openedFilePath = path;
                 _captureFilePath = null;
+                // 状态栏编码段随装载回执（design D7）；失败 / 取消不写入（ResetForLoad 已清）
+                _descriptorEncoding = outcome.Descriptor.Encoding;
                 ApplyColumnSet(outcome.Descriptor);
                 _decodeWarnings = outcome.Descriptor.Warnings;
                 TotalRows = rows;
@@ -1671,6 +1756,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(StatsEnabled));
         Raise(nameof(CanSaveAs));
         Raise(nameof(OpenEnabled));
+        Raise(nameof(OpenWithEncodingEnabled));
         Raise(nameof(MarksEnabled));
         Raise(nameof(MarkedOnlyEnabled));
         Raise(nameof(CaptureCanRetry));
@@ -1927,6 +2013,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>测试 seam：直接切换采集状态（可用性断言）。</summary>
     internal void SetCaptureStateForTest(CaptureState state) => SetCaptureState(state);
 
+    /// <summary>状态栏编码段测试接缝：直设回执线格式值与装载完成态（design D7）。</summary>
+    internal void SetDescriptorEncodingForTest(string? wire) => _descriptorEncoding = wire;
+
     /// <summary>测试 seam：设置状态栏消息键（模拟采集启动 / 刷新设定的消息，静默回落恢复断言）。</summary>
     internal void SetStatusForTest(string key, params object[] args) => SetStatus(key, args);
 
@@ -1982,6 +2071,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _fallbackCopyPath = null;
         _captureFilePath = null;
         _openedFilePath = null;
+        _descriptorEncoding = null;
         _liveProvider = null;
         SetCaptureState(CaptureState.Idle);
         var retired = _fullView as IDisposable;
@@ -2104,6 +2194,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(CanExportMarked));
         Raise(nameof(CanExportSelection));
         Raise(nameof(OpenEnabled));
+        Raise(nameof(OpenWithEncodingEnabled));
         Raise(nameof(FilterEnabled));
         Raise(nameof(TextFilterEnabled));
         Raise(nameof(MarkedOnlyEnabled));

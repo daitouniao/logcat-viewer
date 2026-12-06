@@ -71,6 +71,7 @@ public class MainViewModelReloadTests
             ["Status.Loading"] = "LOADING {0}",
             ["Status.Loaded"] = "LOADED {0}",
             ["Status.Empty"] = "EMPTY",
+            ["Encoding.Utf8"] = "UTF-8",
             ["Error.Load.NotFound"] = "NOTFOUND",
             ["Error.LoadFailed"] = "LOADFAILED",
             ["Error.OpenFailed"] = "OPENFAILED {0}",
@@ -403,7 +404,8 @@ public class MainViewModelReloadTests
         await PumpUntil(vm.ReloadCurrentFileAsync(), ReloadTimeout);
 
         Assert.Equal(1ul, vm.TotalRows);   // 文件无变化也整份重载
-        Assert.Equal("LOADED 1", vm.StatusText);
+        Assert.StartsWith("LOADED 1", vm.StatusText);
+        Assert.Contains("UTF-8", vm.StatusText);   // 状态栏编码段随装载回执（design D7）
         Assert.True(oldMonitor!.IsStopped);
         Assert.NotNull(vm.FileMonitorForTest);   // 重载成功以新基线重启监测
         Assert.Equal(path, vm.MonitoredPathForTest);

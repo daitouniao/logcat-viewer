@@ -37,6 +37,14 @@ public static class LogcoreLibrary
     public delegate int ExportPollEventsFn(IntPtr job, out IntPtr json);
     public delegate int ExportCancelFn(IntPtr job);
     public delegate int ExportFreeFn(IntPtr job);
+    public delegate int AbiInfoFn(out IntPtr json);
+    public delegate int ContextFn(
+        IntPtr handle,
+        long anchor,
+        long before,
+        long after,
+        out IntPtr buffer,
+        out UIntPtr length);
     public delegate void FreePageFn(IntPtr buffer, UIntPtr length);
     public delegate void FreeStringFn(IntPtr text);
     public delegate int TakeErrorFn(out IntPtr json);
@@ -217,6 +225,13 @@ public sealed class Exports : IDisposable
     public LogcoreLibrary.ExportCancelFn ExportCancel { get; }
     public LogcoreLibrary.ExportFreeFn ExportFree { get; }
     public LogcoreLibrary.FreePageFn FreePage { get; }
+
+    /// <summary>ABI 自省（可选导出）：旧引擎缺符号时为 null，能力按未知处理（design D1）。</summary>
+    public LogcoreLibrary.AbiInfoFn? AbiInfo { get; }
+
+    /// <summary>上下文窗口（可选导出）：旧引擎缺符号时为 null，上下文按不可用处理（design D1）。</summary>
+    public LogcoreLibrary.ContextFn? Context { get; }
+
     public LogcoreLibrary.HandleFn FreeHandle { get; }
     public LogcoreLibrary.FreeStringFn FreeString { get; }
     public LogcoreLibrary.TakeErrorFn TakeLastError { get; }
@@ -260,6 +275,8 @@ public sealed class Exports : IDisposable
             ExportCancel = Bind<LogcoreLibrary.ExportCancelFn>("logcore_export_cancel");
             ExportFree = Bind<LogcoreLibrary.ExportFreeFn>("logcore_export_free");
             FreePage = Bind<LogcoreLibrary.FreePageFn>("logcore_free_page");
+            AbiInfo = TryBind<LogcoreLibrary.AbiInfoFn>("logcore_abi_info");
+            Context = TryBind<LogcoreLibrary.ContextFn>("logcore_context");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");
             TakeLastError = Bind<LogcoreLibrary.TakeErrorFn>("logcore_take_last_error");
@@ -287,6 +304,19 @@ public sealed class Exports : IDisposable
         catch (EntryPointNotFoundException e)
         {
             throw new EntryPointNotFoundException($"导出 {name} 缺失：{e.Message}");
+        }
+    }
+
+    /// <summary>可选导出按名解析：缺符号返回 null 而不抛（design D1）。</summary>
+    T? TryBind<T>(string name) where T : Delegate
+    {
+        try
+        {
+            return Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(_library, name));
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return default;
         }
     }
 

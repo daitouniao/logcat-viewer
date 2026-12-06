@@ -19,9 +19,10 @@ public static class LogFileLoader
         StorageRoots roots,
         Action<string>? onLoaded,
         CancellationToken token,
-        IProgress<LogcoreProgress>? progress = null)
+        IProgress<LogcoreProgress>? progress = null,
+        OpenEncoding encoding = OpenEncoding.Auto)
     {
-        var source = LogcoreSource.Plan(BuildRequest(path, roots));
+        var source = LogcoreSource.Plan(BuildRequest(path, roots, encoding));
         try
         {
             source.Commit();
@@ -102,11 +103,22 @@ public static class LogFileLoader
     /// <summary>
     /// 组装 plan 请求：临时目录与索引缓存目录都由持久化根提供（design D8/D9）。
     /// 目录创建交给调用方尽力而为，失败只留日志——缓存不可用必须降级而不是阻断打开。
+    /// <paramref name="encoding"/> 非 Auto 时写入 <c>options.encoding</c>；Auto 省略字段
+    /// 沿用引擎自动判定（spec encoding-override）。仅作用于本地文件源。
     /// </summary>
-    public static string BuildRequest(string path, StorageRoots roots)
+    public static string BuildRequest(string path, StorageRoots roots, OpenEncoding encoding = OpenEncoding.Auto)
     {
         EnsureDirectory(roots.TempDir);
         EnsureDirectory(roots.CacheDir);
+        var options = new JsonObject
+        {
+            ["tempDir"] = roots.TempDir,
+            ["sidecar"] = new JsonObject { ["dir"] = roots.CacheDir },
+        };
+        if (encoding.ToWire() is { } wire)
+        {
+            options["encoding"] = wire;
+        }
         var root = new JsonObject
         {
             ["kind"] = "File",
@@ -120,11 +132,7 @@ public static class LogFileLoader
                 ["launchFile"] = "logcat-next-sidecar.exe",
                 ["launchTimeoutMs"] = 3000,
             },
-            ["options"] = new JsonObject
-            {
-                ["tempDir"] = roots.TempDir,
-                ["sidecar"] = new JsonObject { ["dir"] = roots.CacheDir },
-            },
+            ["options"] = options,
         };
         return root.ToJsonString();
     }

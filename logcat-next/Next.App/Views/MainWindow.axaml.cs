@@ -1221,7 +1221,10 @@ public partial class MainWindow : Window
         var crash = record.CrashKind is { } kind
             ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
             : null;
-        await new RecordDetailWindow(title, CopyTextBuilder.RowText(record), crash).ShowDialog(this);
+        // 上下文读取器（design D3）：装载中 / 采集中 / 能力不支持为 null，窗口内降级说明
+        await new RecordDetailWindow(
+            title, CopyTextBuilder.RowText(record), crash,
+            _vm.CreateRecordContext(), record.Ord).ShowDialog(this);
         Scroller.Focus();
     }
 
@@ -1416,6 +1419,22 @@ public partial class MainWindow : Window
     }
 
     async void OnOpenClick(object? sender, RoutedEventArgs e) => await _vm.OpenFileAsync(this);
+
+    /// <summary>「打开（指定编码）」子菜单（design D2）：Tag 携带线格式值；门控在 VM 内复检。</summary>
+    async void OnOpenWithEncodingClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem { Tag: { } tag }
+            && Enum.TryParse(tag.ToString(), ignoreCase: false, out OpenEncoding encoding)
+            && encoding != OpenEncoding.Auto)
+        {
+            await _vm.OpenFileWithEncodingAsync(this, encoding);
+        }
+        else if (sender is not null)
+        {
+            // Auto 项等同既有「打开」路径（design D2）：走同一选择与装载流程
+            await _vm.OpenFileAsync(this);
+        }
+    }
 
     /// <summary>拖入悬停（design D2）：只按「含有文件数据」给 Copy 光标，不预判可否打开；
     /// 采集 / 导出态下光标仍为 Copy，松手由门控拒绝（已定取舍）。</summary>

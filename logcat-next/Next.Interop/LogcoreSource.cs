@@ -10,6 +10,13 @@ public interface IPageFetcher
     LogcorePageRow[] GetPage(long start, int count);
 }
 
+/// <summary>上下文窗口抽象：真实源与测试假实现共用（design D3 的读取 seam）。</summary>
+public interface IContextFetcher
+{
+    /// <summary>按锚点读取前后若干行；越界按引擎收缩，失败抛 <see cref="LogcoreException"/>。</summary>
+    LogcorePageRow[] GetContext(long anchor, int before, int after);
+}
+
 /// <summary>feed 的行数组元素（与 core 的 <c>LogcoreLine</c> 布局一致）。</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct LogcoreLine
@@ -23,7 +30,7 @@ public struct LogcoreLine
 /// close 释放源资源、free 才释放句柄。页调用按调用方语义串行化（core 状态机
 /// 要求调用顺序合法，本壳一次只有一个装载中的源）。
 /// </summary>
-public sealed class LogcoreSource : IDisposable, IPageFetcher, IMarkStore
+public sealed class LogcoreSource : IDisposable, IPageFetcher, IContextFetcher, IMarkStore
 {
     readonly Exports _native;
     readonly SemaphoreSlim _gate = new(1, 1);
@@ -213,6 +220,29 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher, IMarkStore
         try
         {
             var code = _native.Page(Handle, start, count, out var buffer, out var length);
+            ThrowIfError(_native, code);
+            if (buffer == IntPtr.Zero)
+            {
+                return [];
+            }
+            return LogcorePageDecoder.DecodeAndRelease(buffer, length, _native.FreePage);
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// 上下文窗口：锚点 0 基，边界由引擎收缩；布局 v2 缓冲解码后立即释放（design D6）。
+    /// 引擎缺 <c>logcore_context</c> 导出时抛 <see cref="NotSupportedException"/>，
+    /// 调用方按能力门控先行，不应在未知态进入本方法。
+    /// </summary>
+    public LogcorePageRow[] GetContext(long anchor, int before, int after)
+    {
+        var context = _native.Context
+            ?? throw new NotSupportedException("logcore_context 导出缺失");
+        _gate.Wait();
+        try
+        {
+            var code = context(Handle, anchor, before, after, out var buffer, out var length);
             ThrowIfError(_native, code);
             if (buffer == IntPtr.Zero)
             {
