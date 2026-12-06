@@ -443,6 +443,74 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    /// <summary>正文语义选项（design D12）：变化即条件变化，走既有防抖与等价判定链路。</summary>
+    public FilterTextOptions MessageOptions
+    {
+        get => _filter.MessageOptions;
+        set
+        {
+            if (_filter.MessageOptions == value)
+            {
+                return;
+            }
+            _filter.MessageOptions = value;
+            _filter.ClearErrorOnInputChange();
+            Raise(nameof(MessageOptions));
+            ScheduleAutoApply();
+        }
+    }
+
+    /// <summary>Tag 语义选项（design D12）。</summary>
+    public FilterTextOptions TagOptions
+    {
+        get => _filter.TagOptions;
+        set
+        {
+            if (_filter.TagOptions == value)
+            {
+                return;
+            }
+            _filter.TagOptions = value;
+            _filter.ClearErrorOnInputChange();
+            Raise(nameof(TagOptions));
+            ScheduleAutoApply();
+        }
+    }
+
+    /// <summary>PID 排除开关（design D12）。</summary>
+    public bool PidExclude
+    {
+        get => _filter.PidExclude;
+        set
+        {
+            if (_filter.PidExclude == value)
+            {
+                return;
+            }
+            _filter.PidExclude = value;
+            _filter.ClearErrorOnInputChange();
+            Raise(nameof(PidExclude));
+            ScheduleAutoApply();
+        }
+    }
+
+    /// <summary>TID 排除开关（design D12）。</summary>
+    public bool TidExclude
+    {
+        get => _filter.TidExclude;
+        set
+        {
+            if (_filter.TidExclude == value)
+            {
+                return;
+            }
+            _filter.TidExclude = value;
+            _filter.ClearErrorOnInputChange();
+            Raise(nameof(TidExclude));
+            ScheduleAutoApply();
+        }
+    }
+
     /// <summary>TID 条件原文。</summary>
     public string TidText
     {
@@ -910,6 +978,38 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// </summary>
     public Func<Task<bool>>? ConfirmCaptureClear { get; set; }
 
+    /// <summary>清空全部标记确认对话框委托（窗口注入，测试可替换）；取消零副作用。</summary>
+    public Func<Task<bool>>? ConfirmClearMarks { get; set; }
+
+    /// <summary>「清空全部标记」入口可用性：标记入口可用且当前有标记（design D13）。</summary>
+    public bool CanClearMarks => MarksEnabled && MarkCount > 0;
+
+    /// <summary>
+    /// 清空当前源全部标记（design D13）：确认后作用于底层标记存储（含持久化），
+    /// 「仅看标记」结果集沿冻结口径不自动重建；失败走状态栏，标记与计数保持不变。
+    /// </summary>
+    public async Task ClearAllMarksAsync()
+    {
+        if (!CanClearMarks)
+        {
+            return;
+        }
+        var confirmed = ConfirmClearMarks is { } confirm ? await confirm() : true;
+        if (!confirmed)
+        {
+            return;
+        }
+        try
+        {
+            _marks!.Clear();
+            SetStatus("Mark.Cleared");
+        }
+        catch (Exception)
+        {
+            SetStatus("Mark.Failed");
+        }
+    }
+
     /// <summary>测试 seam：无窗口环境用假重开代替 StartCaptureAsync 的 UI 调度。</summary>
     internal Func<Task>? RestartCaptureForTest { get; set; }
 
@@ -921,6 +1021,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public string ClearConfirmText => _loc["Capture.ClearConfirmText"];
     public string ClearConfirmOk => _loc["Capture.ClearConfirmOk"];
     public string ClearConfirmCancel => _loc["Capture.ClearConfirmCancel"];
+
+    /// <summary>清空全部标记确认文案（design D13）：随语言切换即时刷新。</summary>
+    public string MarkClearConfirmTitle => _loc["Mark.ClearConfirmTitle"];
+    public string MarkClearConfirmText => _loc["Mark.ClearConfirmText"];
+    public string MarkClearConfirmOk => _loc["Capture.ClearConfirmOk"];
+    public string MarkClearConfirmCancel => _loc["Capture.ClearConfirmCancel"];
 
     public async Task ClearLogAsync()
     {
@@ -1827,6 +1933,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(MarkedOnlyText));
         Raise(nameof(MarkedOnlyCheckText));
         Raise(nameof(MarksEnabled));
+        Raise(nameof(CanClearMarks));
     }
 
     async Task SetErrorAsync(string key, params object?[] args)

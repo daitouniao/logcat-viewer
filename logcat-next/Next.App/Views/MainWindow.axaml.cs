@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -16,6 +16,7 @@ using Next.App.Selection;
 using Next.App.Services;
 using Next.App.Storage;
 using Next.App.ViewModels;
+using Next.Interop;
 
 namespace Next.App.Views;
 
@@ -38,6 +39,16 @@ public partial class MainWindow : Window
     bool _levelOpen;
     bool _levelCancel;
     bool _levelSuppress;
+    Flyout? _tagOptionsFlyout;
+    Flyout? _messageOptionsFlyout;
+    RadioButton? _tagOpAny;
+    RadioButton? _tagOpAll;
+    CheckBox? _tagCaseCheck;
+    CheckBox? _tagExcludeCheck;
+    RadioButton? _msgOpAny;
+    RadioButton? _msgOpAll;
+    CheckBox? _msgCaseCheck;
+    CheckBox? _msgExcludeCheck;
     bool _copying;
     int _dragColumn = -1;
     double _dragStartX;
@@ -84,6 +95,8 @@ public partial class MainWindow : Window
         _selection.Changed += () => _vm.SetSelectionState(!_selection.IsEmpty);
         Canvas.MarkView = _vm.MarkView;
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
+        _vm.ConfirmClearMarks = ConfirmClearMarksAsync;
+        BuildLogContextMenu();
         _vm.ColumnSetApplied += OnColumnSetApplied;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
@@ -219,10 +232,10 @@ public partial class MainWindow : Window
         MarkedOnlyCheck.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
 
         PlaceDimensionBox(MinuteBox, "time");
-        PlaceDimensionBox(PidBox, "pid");
-        PlaceDimensionBox(TidBox, "tid");
+        PlaceWithOverlayButton(PidBox, PidExcludeButton, "pid");
+        PlaceWithOverlayButton(TidBox, TidExcludeButton, "tid");
         PlaceDimensionBox(LevelButton, "level");
-        PlaceDimensionBox(TagBox, "tag");
+        PlaceWithOverlayButton(TagBox, TagOptionsButton, "tag");
         PlaceDimensionBox(EcuBox, "ecu");
         PlaceDimensionBox(SessionBox, "session");
         PlaceDimensionBox(McntBox, "mcnt");
@@ -232,10 +245,52 @@ public partial class MainWindow : Window
         PlaceDimensionBox(ApidBox, "apid");
         PlaceDimensionBox(CtidBox, "ctid");
         var messageIndex = _layout.ColumnCount - 1;
-        PlaceBox(FilterBox, messageIndex, FilterRowLayout.ComputeInputWidth(
+        // 正文选项钮（design D12）：内嵌输入框右缘（方案甲），输入框占满正文列；窄窗钳制保持右侧裁剪
+        var messageWidth = Math.Max(0, FilterRowLayout.ComputeInputWidth(
             available,
             _layout.FixedWidth,
             LogCanvas.TextPadding));
+        var messageLeft = LogCanvas.TextPadding + _layout.Start(messageIndex);
+        var messageBtnVisible = messageWidth >= OverlayButtonWidth;
+        MessageOptionsButton.IsVisible = messageBtnVisible;
+        if (messageBtnVisible)
+        {
+            Avalonia.Controls.Canvas.SetLeft(FilterBox, messageLeft);
+            Avalonia.Controls.Canvas.SetTop(FilterBox, 0);
+            FilterBox.Width = messageWidth;
+            PlaceOverlayButton(MessageOptionsButton, messageLeft + messageWidth);
+        }
+        UpdateFilterOptionVisuals();
+    }
+
+    /// <summary>内嵌钮宽（过滤行 overlay 钮统一 18 DIP，悬浮于输入框右缘）。</summary>
+    const double OverlayButtonWidth = 18;
+
+    /// <summary>内嵌钮定位（方案甲）：右缘对齐 boxRight，纵向与输入框居中。</summary>
+    void PlaceOverlayButton(Button button, double boxRight)
+    {
+        Avalonia.Controls.Canvas.SetLeft(button, boxRight - OverlayButtonWidth - 1);
+        Avalonia.Controls.Canvas.SetTop(button, 2);
+        button.Width = OverlayButtonWidth;
+    }
+
+    /// <summary>
+    /// 带内嵌选项钮的条件列（design D12 方案甲）：输入框占满整列宽，钮悬浮框内右缘；
+    /// 该维度列不存在时输入框与钮一并隐藏（spec 按列集推导的条件输入可用性）。
+    /// </summary>
+    void PlaceWithOverlayButton(Control box, Button button, string columnId)
+    {
+        var placement = FilterRowLayout.PlaceFor(_layout, columnId, LogCanvas.TextPadding);
+        box.IsVisible = placement.Visible;
+        button.IsVisible = placement.Visible;
+        if (!placement.Visible)
+        {
+            return;
+        }
+        Avalonia.Controls.Canvas.SetLeft(box, placement.Left);
+        Avalonia.Controls.Canvas.SetTop(box, 0);
+        box.Width = placement.Width;
+        PlaceOverlayButton(button, placement.Left + placement.Width);
     }
 
     /// <summary>按维度列 id 定位条件控件（决策在 FilterRowLayout.PlaceFor）；该维度未声明时不呈现。</summary>
@@ -257,6 +312,154 @@ public partial class MainWindow : Window
         Avalonia.Controls.Canvas.SetLeft(control, LogCanvas.TextPadding + _layout.Start(column));
         Avalonia.Controls.Canvas.SetTop(control, 0);
         control.Width = Math.Max(0, width ?? _layout.Widths[column]);
+    }
+
+    /// <summary>
+    /// 文本维度选项浮层（design D12）：组合方式（任一 / 全部）、区分大小写、排除。
+    /// 勾选即经视图模型生效（走防抖与等价判定链路），浮层常驻状态与输入解耦。
+    /// </summary>
+    void BuildTextOptionsFlyout(ref Flyout? flyout, string titleKey, ref RadioButton? opAny, ref RadioButton? opAll,
+        ref CheckBox? caseCheck, ref CheckBox? excludeCheck, Action onChanged)
+    {
+        var panel = new StackPanel { Spacing = 6, Margin = new Thickness(10) };
+        panel.Children.Add(new TextBlock
+        {
+            Text = LocalizationService.Instance[titleKey],
+            FontWeight = FontWeight.SemiBold,
+            Margin = new Thickness(0, 0, 0, 2),
+        });
+
+        opAny = new RadioButton
+        {
+            GroupName = "op",
+            Content = LocalizationService.Instance["Filter.Options.AnyValue"],
+        };
+        opAll = new RadioButton
+        {
+            GroupName = "op",
+            Content = LocalizationService.Instance["Filter.Options.AllValues"],
+        };
+        opAny.Checked += (_, _) => onChanged();
+        opAll.Checked += (_, _) => onChanged();
+        panel.Children.Add(opAny);
+        panel.Children.Add(opAll);
+
+        caseCheck = new CheckBox { Content = LocalizationService.Instance["Filter.Options.CaseSensitive"] };
+        excludeCheck = new CheckBox { Content = LocalizationService.Instance["Filter.Options.Exclude"] };
+        caseCheck.Checked += (_, _) => onChanged();
+        caseCheck.Unchecked += (_, _) => onChanged();
+        excludeCheck.Checked += (_, _) => onChanged();
+        excludeCheck.Unchecked += (_, _) => onChanged();
+        panel.Children.Add(caseCheck);
+        panel.Children.Add(excludeCheck);
+
+        flyout = new Flyout { Content = panel };
+    }
+
+    /// <summary>打开 Tag 选项浮层：先按当前选项同步勾选态。</summary>
+    void OnTagOptionsClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        _tagOptionsFlyout ??= BuildTagOptionsFlyout();
+        SyncTextOptionsFlyout(_vm.Filter.TagOptions, _tagOpAny, _tagOpAll, _tagCaseCheck, _tagExcludeCheck);
+        _tagOptionsFlyout.ShowAt(TagOptionsButton);
+    }
+
+    Flyout BuildTagOptionsFlyout()
+    {
+        BuildTextOptionsFlyout(ref _tagOptionsFlyout, "Filter.Options.TagTitle",
+            ref _tagOpAny, ref _tagOpAll, ref _tagCaseCheck, ref _tagExcludeCheck,
+            () =>
+            {
+                if (_tagOpAny is not { } any || _tagOpAll is not { } all || _tagCaseCheck is not { } c || _tagExcludeCheck is not { } x)
+                {
+                    return;
+                }
+                _vm.TagOptions = new FilterTextOptions(all.IsChecked == true, c.IsChecked == true, x.IsChecked == true);
+            });
+        return _tagOptionsFlyout!;
+    }
+
+    /// <summary>打开正文选项浮层。</summary>
+    void OnMessageOptionsClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        _messageOptionsFlyout ??= BuildMessageOptionsFlyout();
+        SyncTextOptionsFlyout(_vm.Filter.MessageOptions, _msgOpAny, _msgOpAll, _msgCaseCheck, _msgExcludeCheck);
+        _messageOptionsFlyout.ShowAt(MessageOptionsButton);
+    }
+
+    Flyout BuildMessageOptionsFlyout()
+    {
+        BuildTextOptionsFlyout(ref _messageOptionsFlyout, "Filter.Options.MessageTitle",
+            ref _msgOpAny, ref _msgOpAll, ref _msgCaseCheck, ref _msgExcludeCheck,
+            () =>
+            {
+                if (_msgOpAny is not { } any || _msgOpAll is not { } all || _msgCaseCheck is not { } c || _msgExcludeCheck is not { } x)
+                {
+                    return;
+                }
+                _vm.MessageOptions = new FilterTextOptions(all.IsChecked == true, c.IsChecked == true, x.IsChecked == true);
+            });
+        return _messageOptionsFlyout!;
+    }
+
+    static void SyncTextOptionsFlyout(FilterTextOptions options, RadioButton? opAny, RadioButton? opAll,
+        CheckBox? caseCheck, CheckBox? excludeCheck)
+    {
+        if (opAny is not null)
+        {
+            opAny.IsChecked = !options.AllValues;
+        }
+        if (opAll is not null)
+        {
+            opAll.IsChecked = options.AllValues;
+        }
+        if (caseCheck is not null)
+        {
+            caseCheck.IsChecked = options.CaseSensitive;
+        }
+        if (excludeCheck is not null)
+        {
+            excludeCheck.IsChecked = options.Exclude;
+        }
+    }
+
+    /// <summary>PID / TID 排除开关（design D12）：点击即切换，激活态以强调色边框呈现。</summary>
+    void OnPidExcludeClick(object? sender, RoutedEventArgs e)
+    {
+        _vm.PidExclude = !_vm.PidExclude;
+    }
+
+    void OnTidExcludeClick(object? sender, RoutedEventArgs e)
+    {
+        _vm.TidExclude = !_vm.TidExclude;
+    }
+
+    /// <summary>内嵌选项钮视觉：激活（非缺省口径）前景转强调色（方案甲）。</summary>
+    void UpdateFilterOptionVisuals()
+    {
+        SetActiveVisual(TagOptionsButton, !_vm.Filter.TagOptions.IsDefault);
+        SetActiveVisual(MessageOptionsButton, !_vm.Filter.MessageOptions.IsDefault);
+        SetActiveVisual(PidExcludeButton, _vm.Filter.PidExclude);
+        SetActiveVisual(TidExcludeButton, _vm.Filter.TidExclude);
+    }
+
+    void SetActiveVisual(Button? button, bool active)
+    {
+        if (button is null)
+        {
+            return;
+        }
+        // 内嵌钮（方案甲）：无边框，以前景色区分激活态
+        button.BorderThickness = new Thickness(0);
+        button.Foreground = ThemeBrush(active ? "Accent" : "Text.Muted");
     }
 
     /// <summary>级别多选面板（design D5）：固定英文全称，勾选只更新选择，关闭时批量生效。</summary>
@@ -693,6 +896,11 @@ public partial class MainWindow : Window
             SyncLevelChecks();
             UpdateLevelButtonVisual();
         }
+        if (e.PropertyName is nameof(MainViewModel.MessageOptions) or nameof(MainViewModel.TagOptions)
+            or nameof(MainViewModel.PidExclude) or nameof(MainViewModel.TidExclude))
+        {
+            UpdateFilterOptionVisuals();
+        }
         if (e.PropertyName == nameof(MainViewModel.FilterEnabled) && !_vm.FilterEnabled && _levelOpen)
         {
             _levelSuppress = true;
@@ -876,11 +1084,24 @@ public partial class MainWindow : Window
     /// <summary>Ctrl+C：无选中不消费按键；成功 / 取数失败 / 剪贴板失败各自落状态栏（design D6）。</summary>
     async Task CopySelectionAsync(KeyEventArgs e)
     {
-        if (_selection.IsEmpty || _vm.Provider is not { } provider)
+        if (_selection.IsEmpty || _vm.Provider is null)
         {
             return;
         }
         e.Handled = true;
+        await CopySelectionCoreAsync(asTable: false);
+    }
+
+    /// <summary>
+    /// 复制核心（design D14）：原文与表格行共用取行与反馈链路，仅拼装函数不同；
+    /// 无选中不执行复制（右键菜单入口同样如此），进行中重入忽略。
+    /// </summary>
+    async Task CopySelectionCoreAsync(bool asTable)
+    {
+        if (_selection.IsEmpty || _vm.Provider is not { } provider)
+        {
+            return;
+        }
         if (_copying)
         {
             return;
@@ -894,7 +1115,10 @@ public partial class MainWindow : Window
                 _vm.ShowCopyClipboardFailed();
                 return;
             }
-            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard));
+            Func<IReadOnlyList<LogcorePageRow>, string>? compose = asTable
+                ? rows => TableCopyBuilder.Build(rows, CopyDataColumns(), LogCanvas.IsDltLayout(_layout))
+                : null;
+            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
             switch (result.Outcome)
             {
                 case CopyOutcome.Success:
@@ -912,6 +1136,22 @@ public partial class MainWindow : Window
         {
             _copying = false;
         }
+    }
+
+    /// <summary>表格复制的数据列 id 序列（界面列序，不含行号列与正文列）。</summary>
+    string[] CopyDataColumns() => _layout.ColumnIds.Skip(1).ToArray();
+
+    /// <summary>
+    /// 日志区右键菜单最小集（design D14）：复制原始文本（与 Ctrl+C 同口径）+ 复制为表格行；
+    /// 无选中时两项都不执行复制。语言切换后由 OnLanguageChanged 重建刷新文案。
+    /// </summary>
+    void BuildLogContextMenu()
+    {
+        var copyOriginal = new MenuItem { Header = LocalizationService.Instance["Menu.CopyOriginal"] };
+        copyOriginal.Click += async (_, _) => await CopySelectionCoreAsync(asTable: false);
+        var copyTable = new MenuItem { Header = LocalizationService.Instance["Menu.CopyAsTable"] };
+        copyTable.Click += async (_, _) => await CopySelectionCoreAsync(asTable: true);
+        Scroller.ContextMenu = new ContextMenu { Items = { copyOriginal, copyTable } };
     }
 
     void OnLogPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -1267,6 +1507,42 @@ public partial class MainWindow : Window
         return await dialog.ShowDialog<bool>(this);
     }
 
+    async void OnClearMarksClick(object? sender, RoutedEventArgs e) =>
+        await _vm.ClearAllMarksAsync();
+
+    /// <summary>清空全部标记确认：文案与按钮随运行时语言切换即时刷新（design D13）。</summary>
+    async Task<bool> ConfirmClearMarksAsync()
+    {
+        var ok = new Button { Content = _vm.MarkClearConfirmOk, IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = _vm.MarkClearConfirmCancel, IsCancel = true };
+        var dialog = new Window
+        {
+            Title = _vm.MarkClearConfirmTitle,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(20),
+                Spacing = 16,
+                Children =
+                {
+                    new TextBlock { Text = _vm.MarkClearConfirmText, TextWrapping = TextWrapping.Wrap },
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { ok, cancel },
+                    },
+                },
+            },
+        };
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(this);
+    }
+
     async void OnSaveAsClick(object? sender, RoutedEventArgs e) =>
         await _vm.SaveAsAsync(this);
 
@@ -1308,6 +1584,7 @@ public partial class MainWindow : Window
 
     void OnLanguageChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        BuildLogContextMenu();
         // 索引器通知（"Item"）触发文案刷新；状态栏非绑定路径由 VM 自刷
         if (e.PropertyName == "Item")
         {

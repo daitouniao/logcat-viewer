@@ -258,8 +258,8 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher, IMarkStore
     /// <summary>取消一行标记：幂等；越界抛参数错误。</summary>
     public void Unmark(uint row) => ThrowIfError(_native, _native.Unmark(Handle, row));
 
-    /// <summary>清空全部标记：空集同样成功。</summary>
-    public void ClearMarks() => ThrowIfError(_native, _native.ClearMarks(Handle));
+    /// <summary>清空全部标记：空集同样成功（含持久化存储）。</summary>
+    public void Clear() => ThrowIfError(_native, _native.ClearMarks(Handle));
 
     /// <summary>当前标记总数。</summary>
     public ulong MarkCount()

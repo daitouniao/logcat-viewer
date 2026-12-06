@@ -76,6 +76,8 @@
         <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportSelected}" Click="OnExportSelectedClick" IsEnabled="{Binding CanExportSelection}" />
         <Separator />
+        <MenuItem Header="{loc:Loc Key=Menu.ClearMarks}" Click="OnClearMarksClick" IsEnabled="{Binding CanClearMarks}" />
+        <Separator />
         <MenuItem Header="{loc:Loc Key=Menu.StatsCrash}" Click="OnStatsClick" IsEnabled="{Binding StatsEnabled}" />
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Language}">
@@ -156,14 +158,30 @@
                  Watermark="{loc:Loc Key=Filter.Placeholder.Pid}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="PidExcludeButton" Canvas.Top="0" Content="≠"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding TextFilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Options.ExcludeTooltip}"
+                Click="OnPidExcludeClick" />
         <TextBox x:Name="TidBox" Canvas.Top="0"
                  Text="{Binding TidText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"
                  Watermark="{loc:Loc Key=Filter.Placeholder.Tid}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="TidExcludeButton" Canvas.Top="0" Content="≠"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding TextFilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Options.ExcludeTooltip}"
+                Click="OnTidExcludeClick" />
         <Button x:Name="LevelButton" AutomationProperties.AutomationId="LevelButton"
                 Canvas.Top="0" Content="Lv"
                 Height="24" MinHeight="0" Padding="0"
@@ -177,7 +195,15 @@
                  Watermark="{loc:Loc Key=Filter.Placeholder.Tag}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="TagOptionsButton" Canvas.Top="0" Content="aA"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding FilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Options.TextTooltip}"
+                Click="OnTagOptionsClick" />
         <TextBox x:Name="EcuBox" Canvas.Top="0"
                  Text="{Binding EcuText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"
@@ -240,7 +266,15 @@
                  Watermark="{loc:Loc Key=Filter.Placeholder}"
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="MessageOptionsButton" Canvas.Top="0" Content="aA"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding FilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Options.TextTooltip}"
+                Click="OnMessageOptionsClick" />
       </Canvas>
     </Border>
 
