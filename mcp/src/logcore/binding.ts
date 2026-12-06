@@ -171,12 +171,15 @@ export class LogcoreBinding {
     };
 
     // 可选导出：缺失时只降级本项能力，不影响其它导出与整体可用性。
-    // 当前可选导出：startupMaintain、abiInfo。
+    // 当前可选导出：startupMaintain、abiInfo、context。
     this.optionalFns = {
       startupMaintain: this.tryBind(
         'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
       ),
       abiInfo: this.tryBind('int32_t logcore_abi_info(_Out_ LogcoreStr *out_json)'),
+      context: this.tryBind(
+        'int32_t logcore_context(SourceHandle *handle, int64_t anchor, int64_t before, int64_t after, _Out_ void **out_ptr, _Out_ size_t *out_len)',
+      ),
     };
   }
 
@@ -438,6 +441,49 @@ export class LogcoreBinding {
     }
   }
 
+  /**
+   * 上下文窗口（可选符号 `logcore_context`）：锚点与前后窗为 0 基文档行号。
+   * 返回既有页布局解码后的行；符号缺失时抛引擎不可用（调用方应先按能力门控）。
+   */
+  context(
+    slot: SlotId,
+    anchor: number,
+    before: number,
+    after: number,
+  ): ReturnType<typeof decodePage> {
+    const fn = this.optionalFns['context'];
+    if (fn === undefined) {
+      throw new EngineOpError(-1, {
+        code: 'TOOL_ENGINE_UNAVAILABLE',
+        message: 'Engine context window symbol is not available',
+      });
+    }
+    const outPtr = [null];
+    const outLen = [0n];
+    const rc = fn(
+      this.slotHandle(slot, 'source'),
+      BigInt(anchor),
+      BigInt(before),
+      BigInt(after),
+      outPtr,
+      outLen,
+    ) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      const engineCode = taken?.engineCode ?? rc;
+      const mapped = taken?.mapped ?? mapEngineError(null);
+      throw new EngineOpError(engineCode, mapped);
+    }
+    const length = Number(outLen[0]);
+    try {
+      if (outPtr[0] === null || length === 0) return [];
+      const view = koffi.view(outPtr[0], length);
+      return this.decodePageBuffer(new Uint8Array(view));
+    } finally {
+      this.fn('freePage')(outPtr[0], BigInt(length));
+    }
+  }
+
   /** open_query：同步扫描完成后返回查询槽位。 */
   openQuery(slot: SlotId, filterJson: string): SlotId {
     const outQuery = [null];
@@ -674,6 +720,18 @@ export class LogcoreBinding {
     const info = this.abiInfo();
     if (info === null) return 'unknown';
     return info.capabilities.includes('encodingOverride') ? 'supported' : 'unsupported';
+  }
+
+  /**
+   * 上下文窗口能力查询。
+   *
+   * 能力集可用且含 `contextWindow` → `supported`；能力集可用但缺失该标识 →
+   * `unsupported`；自省不可用（符号缺失、调用失败、负载无法解析）→ `unknown`。
+   */
+  contextWindowCapability(): CapabilityState {
+    const info = this.abiInfo();
+    if (info === null) return 'unknown';
+    return info.capabilities.includes('contextWindow') ? 'supported' : 'unsupported';
   }
 
   /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */

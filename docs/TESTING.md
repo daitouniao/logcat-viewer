@@ -15,6 +15,14 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **logcore-crash-context**：上下文窗口一次读取原语。Rust UT 922 → **934**（+12：core 10——
+> `page` 7 条窗口区间/边界/参数/总行数上限/与分页逐字节一致与崩溃字段，`source_tests` 3 条仅 Loaded、
+> 采集三态拒绝、读失败不返回部分窗口；cabi 2 条——`logcore_context` 页布局与 `contextWindow` 能力标识）。
+> 串行实测 **core 873 passed + 1 failed + 2 ignored / cabi 60 passed**；失败项
+> `disk_failure_during_drain_is_terminal_error` 在未改动的主树同样失败（环境 PermissionDenied），属既有环境问题。
+> MCP 全量实测 **256/256**（引擎 e2e 启用，+3：能力可用走原语、不可用分批兜底、两路径对拍）。
+> 主仓 C# / Next 未改动，沿用既有基线未复跑；覆盖率未重采。
+>
 > 2026-12-06 **logcore-encoding-detection**：编码判定由「仅头部窗口」改为「头/中/尾三窗口采样」并新增
 > 显式编码覆盖。Rust UT 907 → **922**（+15：core 13——`encoding` 6 条多窗口与边界截断、`request` 3 条
 > `options.encoding` 解析、`source_tests` 4 条覆盖与采集/DLT 不受影响；cabi 2 条——能力标识与描述符编码轴）。

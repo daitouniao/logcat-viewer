@@ -3434,6 +3434,70 @@ fn page_closed_after_close() {
 }
 
 #[test]
+fn context_window_not_loaded_rejected() {
+    let dir = temp_dir("ctx-gate");
+    let (h, _file) = local_plan(&dir, &PAGE_LINES);
+    h.hold_loader();
+    h.commit().unwrap();
+    assert_eq!(h.context_window(0, 1, 1).unwrap_err().code, INVALID_STATE);
+    h.release_loader();
+    wait_state(&h, State::Loaded);
+    assert_eq!(
+        page_texts(&h.context_window(0, 0, 0).unwrap()),
+        vec![PAGE_LINES[0]]
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_window_capture_states_rejected() {
+    let dir = temp_dir("ctx-capture");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("a", 2)).unwrap();
+    wait_rows(&h, 2);
+    assert_eq!(
+        h.context_window(0, 1, 1).unwrap_err().code,
+        INVALID_STATE,
+        "运行中采集源拒绝上下文窗口"
+    );
+    h.stop().unwrap();
+    wait_state(&h, State::Stopped);
+    assert_eq!(
+        h.context_window(0, 1, 1).unwrap_err().code,
+        INVALID_STATE,
+        "已停止采集源拒绝上下文窗口"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn context_window_read_failure_no_partial() {
+    let dir = temp_dir("ctx-partial");
+    let (h, file) = local_plan(&dir, &PAGE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let total = fs::metadata(&file).unwrap().len();
+    // 截掉末行尾部：前两行可读、末行不足 → 整次窗口失败，不返回部分行。
+    OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(total - 4)
+        .unwrap();
+    let err = h.context_window(2, 2, 0).unwrap_err();
+    assert_eq!(err.code, IO_ERROR);
+    assert_eq!(h.state(), State::Loaded, "读失败不改状态");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn capture_running_row_count_and_page() {
     let dir = temp_dir("capture-read");
     let h = device_plan(&dir);

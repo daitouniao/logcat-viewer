@@ -8,7 +8,7 @@ use std::fs::File;
 use std::sync::Arc;
 
 use crate::encoding::Encoding;
-use crate::error::{io_error, CoreResult};
+use crate::error::{io_error, CoreError, CoreResult};
 use crate::marks::Marks;
 use crate::result::ResultSet;
 use crate::segment::{LiveMeta, Segment};
@@ -128,6 +128,73 @@ pub fn read_page_bytes(
         .map(|(row, text)| row.with_text(text))
         .collect();
     Ok(encode_page(&entries, ord_start as u32))
+}
+
+/// 上下文窗口区间计算：校验参数并返回含端点的 0 基区间 `[start, end]`。
+///
+/// 空文档或锚点不小于行数返回 `None`（按空窗口处理，不视为错误）。
+/// 参数校验顺序与分页一致；窗口总行数上限取 `MAX_PAGE_ROWS`。
+pub fn context_window_bounds(
+    anchor: i64,
+    before: i64,
+    after: i64,
+    row_count: usize,
+) -> CoreResult<Option<(usize, usize)>> {
+    if anchor < 0 {
+        return Err(CoreError::invalid_arg("anchor"));
+    }
+    if before < 0 {
+        return Err(CoreError::invalid_arg("before"));
+    }
+    if after < 0 {
+        return Err(CoreError::invalid_arg("after"));
+    }
+    if before > MAX_PAGE_ROWS as i64 {
+        return Err(CoreError::invalid_arg("before"));
+    }
+    if after > MAX_PAGE_ROWS as i64 {
+        return Err(CoreError::invalid_arg("after"));
+    }
+    // 先判锚点越界再做加减，避免 anchor + after 溢出。
+    if row_count == 0 || anchor as u64 >= row_count as u64 {
+        return Ok(None);
+    }
+    let start = anchor.saturating_sub(before).max(0) as usize;
+    let end = anchor
+        .saturating_add(after)
+        .min(row_count as i64 - 1) as usize;
+    if end - start + 1 > MAX_PAGE_ROWS {
+        return Err(CoreError::invalid_arg("count"));
+    }
+    Ok(Some((start, end)))
+}
+
+/// 上下文窗口一次读取并编码：与分页读取共用行装配、文本批量读与页布局。
+/// 空窗口产出 0 行页（页起始字段按既有 `encode_page` 口径写 0）。
+pub fn read_context_window_bytes(
+    result: &ResultSet,
+    payload: &Payload,
+    file: &File,
+    display: &str,
+    marks: &Marks,
+    encoding: Encoding,
+    anchor: i64,
+    before: i64,
+    after: i64,
+) -> CoreResult<Vec<u8>> {
+    match context_window_bounds(anchor, before, after, payload.row_count())? {
+        Some((start, end)) => read_page_bytes(
+            result,
+            payload,
+            file,
+            display,
+            marks,
+            encoding,
+            start,
+            end - start + 1,
+        ),
+        None => Ok(encode_page(&[], 0)),
+    }
 }
 
 /// 采集态：按段快照装配 `[ord_start, ord_start + count)` 页行。
@@ -579,6 +646,140 @@ mod tests {
         let set = ResultSet::identity(payload.row_count() as u32);
         assert!(page_rows_for(&set, &payload, None, payload.row_count(), 10).is_empty());
         assert!(page_rows_for(&set, &payload, None, payload.row_count() + 5, 10).is_empty());
+    }
+
+    #[test]
+    fn context_window_clips_head_and_tail() {
+        let payload = parse_bytes(&sample());
+        let rows = payload.row_count();
+        assert_eq!(context_window_bounds(5, 2, 3, rows).unwrap(), Some((3, 8)));
+        assert_eq!(context_window_bounds(0, 5, 2, rows).unwrap(), Some((0, 2)), "头部收缩");
+        assert_eq!(context_window_bounds(9, 5, 5, rows).unwrap(), Some((4, 9)), "尾部收缩");
+    }
+
+    #[test]
+    fn context_window_anchor_beyond_rows_empty() {
+        let payload = parse_bytes(&sample());
+        let rows = payload.row_count();
+        assert_eq!(context_window_bounds(rows as i64, 1, 1, rows).unwrap(), None);
+        assert_eq!(context_window_bounds(9999, 1, 1, rows).unwrap(), None);
+    }
+
+    #[test]
+    fn context_window_empty_document() {
+        let payload = parse_bytes(b"");
+        assert_eq!(payload.row_count(), 0);
+        assert_eq!(context_window_bounds(0, 5, 5, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn context_window_negative_args_rejected_with_field() {
+        for (anchor, before, after, field) in [
+            (-1, 0, 0, "anchor"),
+            (0, -1, 0, "before"),
+            (0, 0, -1, "after"),
+        ] {
+            let err = context_window_bounds(anchor, before, after, 10).unwrap_err();
+            assert_eq!(err.code, crate::error::INVALID_ARG);
+            assert_eq!(
+                err.params.get("field").and_then(|v| v.as_str()),
+                Some(field),
+                "负参数须指明字段"
+            );
+        }
+    }
+
+    #[test]
+    fn context_window_overflow_rejected() {
+        let over = MAX_PAGE_ROWS as i64 + 1;
+        let err = context_window_bounds(5000, over, 0, 10000).unwrap_err();
+        assert_eq!(err.code, crate::error::INVALID_ARG);
+        assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("before"));
+
+        let err = context_window_bounds(0, 0, over, 10000).unwrap_err();
+        assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("after"));
+
+        let err = context_window_bounds(5000, 3000, 3000, 10000).unwrap_err();
+        assert_eq!(
+            err.params.get("field").and_then(|v| v.as_str()),
+            Some("count"),
+            "总行数超限按 count 归因"
+        );
+    }
+
+    fn window_fixture(tag: &str, data: &[u8]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = crate::testutil::temp_dir(tag);
+        let path = dir.join("w.log");
+        std::fs::write(&path, data).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn context_window_rows_match_page_rows() {
+        let data = sample();
+        let payload = parse_bytes(&data);
+        let (dir, path) = window_fixture("ctx-window-match", &data);
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let window = read_context_window_bytes(
+            &set,
+            &payload,
+            &file,
+            "w",
+            &Marks::new(),
+            Encoding::Utf8,
+            5,
+            2,
+            3,
+        )
+        .unwrap();
+        let page = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "w",
+            &Marks::new(),
+            Encoding::Utf8,
+            3,
+            6,
+        )
+        .unwrap();
+        assert_eq!(window, page, "窗口行与同区间分页逐字节一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_window_crash_fields_match_page() {
+        let data = crash_sample();
+        let payload = parse_bytes(data);
+        let (dir, path) = window_fixture("ctx-window-crash", data);
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let window = read_context_window_bytes(
+            &set,
+            &payload,
+            &file,
+            "c",
+            &Marks::new(),
+            Encoding::Utf8,
+            3,
+            3,
+            4,
+        )
+        .unwrap();
+        let page = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "c",
+            &Marks::new(),
+            Encoding::Utf8,
+            0,
+            8,
+        )
+        .unwrap();
+        assert_eq!(window, page, "崩溃摘要与标记字段随窗口与分页一致");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

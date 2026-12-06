@@ -29,6 +29,7 @@ const ABI_VERSION: u32 = 1;
 
 /// 本构建支持的增量能力标识（字典序、无重复）。
 const ABI_CAPABILITIES: &[&str] = &[
+    "contextWindow",
     "crashKinds",
     "encodingOverride",
     "queryAggregate",
@@ -290,6 +291,34 @@ pub extern "C" fn logcore_page(
             return record(CoreError::invalid_arg("out"));
         }
         match h.page(start, count) {
+            Ok(bytes) => write_page_out(bytes, out_ptr, out_len),
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 上下文窗口：返回 core 分配的布局 v2 缓冲，宿主以 `logcore_free_page(ptr, len)` 释放。
+#[no_mangle]
+pub extern "C" fn logcore_context(
+    handle: *mut SourceHandle,
+    anchor: i64,
+    before: i64,
+    after: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guard(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::Page) {
+            return record(e);
+        }
+        clear_page_out(out_ptr, out_len);
+        if out_ptr.is_null() || out_len.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        match h.context_window(anchor, before, after) {
             Ok(bytes) => write_page_out(bytes, out_ptr, out_len),
             Err(e) => record(e),
         }
@@ -972,6 +1001,7 @@ mod tests {
         assert_eq!(
             caps,
             vec![
+                "contextWindow",
                 "crashKinds",
                 "encodingOverride",
                 "queryAggregate",
@@ -1001,6 +1031,24 @@ mod tests {
         assert!(
             caps.contains(&"encodingOverride"),
             "能力集须报告显式编码覆盖支持"
+        );
+    }
+
+    #[test]
+    fn abi_info_reports_context_window_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        assert_eq!(value["abiVersion"].as_u64(), Some(u64::from(ABI_VERSION)));
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            caps.contains(&"contextWindow"),
+            "能力集须报告上下文窗口支持"
         );
     }
 
@@ -1340,6 +1388,18 @@ mod tests {
         (code, ptr, len)
     }
 
+    fn context_call(
+        handle: *mut SourceHandle,
+        anchor: i64,
+        before: i64,
+        after: i64,
+    ) -> (i32, *mut u8, usize) {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0usize;
+        let code = logcore_context(handle, anchor, before, after, &mut ptr, &mut len);
+        (code, ptr, len)
+    }
+
     fn open_query(handle: *mut SourceHandle, filter: &str) -> (i32, *mut QueryHandle) {
         let text = CString::new(filter).unwrap();
         let mut query: *mut QueryHandle = std::ptr::null_mut();
@@ -1452,6 +1512,31 @@ mod tests {
         assert_eq!(len, 56);
         assert_eq!(header_rows(ptr), 0);
         logcore_free_page(ptr, len);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn logcore_context_returns_page_layout() {
+        let (dir, file) = paging_fixture("ffi-context");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ctx", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, ptr, len) = context_call(handle, 1, 1, 0);
+        assert_eq!(code, OK);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert_eq!(&bytes[..4], b"LPAG", "复用页布局");
+        assert_eq!(header_rows(ptr), 2);
+        assert_eq!(doc_row_at(ptr, len, 0), 0);
+        assert_eq!(doc_row_at(ptr, len, 1), 1);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        logcore_free_page(ptr, len);
+
+        let (code, ptr, len) = context_call(handle, 3, 1, 1);
+        assert_eq!(code, OK, "锚点越界合法");
+        assert_eq!(len, 56);
+        assert_eq!(header_rows(ptr), 0);
+        logcore_free_page(ptr, len);
+
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
     }
