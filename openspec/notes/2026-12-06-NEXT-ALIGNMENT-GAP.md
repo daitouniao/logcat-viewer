@@ -140,11 +140,11 @@
 | C1 | 文件源增量追加 / 自动重载 ABI | **core 未做**；next 已以「外部变更检测 + 整份重载」兜底（`next-file-change-reload` 归档） | 大 | 对应 core R10；增量重载按需求排期 |
 | ~~C2~~ | ~~采集期崩溃条件下推~~ | **core 已落地**（`logcore-collect-crash-filter` 2026-12-06 归档，延迟判定 + 定稿回补） | — | 残余 = A3 宿主入口 |
 | ~~C3~~ | ~~导出形态扩展~~ | **core 主体已落地**（`logcore-export-formats` 归档：CSV/JSON/gzip/列选择）；采集查询导出仍拒绝 | — | 残余 = A4 宿主接入（`export_with_options` Interop 未绑） |
-| ~~C4~~ | ~~UTF-16 编码探测与归一~~ | **core 已落地**（`logcore-encoding-detection` + `logcore-utf16-encoding` 归档：四轴 + 三窗口判定 + 显式覆盖） | — | next 打开走自动判定，无宿主阻塞；UTF-18 未做 |
+| ~~C4~~ | ~~UTF-16 编码探测与归一~~ | **core 已落地**（`logcore-encoding-detection` + `logcore-utf16-encoding` 归档：四轴 + 三窗口判定 + 显式覆盖） | — | 宿主接入已落地（`next-core-alignment`：打开指定编码 + 状态栏编码段）；UTF-18 未做 |
 | C5 | 目录 / 多文件时间覆盖扫描 API | core 未做 | 大 | 现仅单源 `plan`；R21，需产品立项 |
 | C6 | 错误聚类 / 指纹归并原语 | core 未做 | 中-大 | 与 `BACKLOG-ERROR-CLUSTERING.md` 同源；先发版可不做 |
 | ~~C7~~ | ~~性能：子串匹配提速、取页批量读~~ | **core 已落地**（`filter-scan-perf` + `page-batch-read-and-row-guard` 归档） | — | 宿主透明受益 |
-| ~~C8~~ | ~~崩溃上下文原语~~ | **core 已落地**（`logcore-crash-context` 归档，`logcore_context`） | — | MCP 已接；next 未绑，属可选优化 |
+| ~~C8~~ | ~~崩溃上下文原语~~ | **core 已落地**（`logcore-crash-context` 归档，`logcore_context`） | — | MCP 已接；宿主接入已落地（`next-core-alignment`：详情窗口上下文区） |
 
 ## 4 待拍板问题
 
