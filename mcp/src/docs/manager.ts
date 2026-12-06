@@ -12,6 +12,12 @@ import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS } from '../tools/rows.js';
 import { CRASH_KIND_UNKNOWN, crashKindName } from '../logcore/crash-kind.js';
+import {
+  presentCrashes,
+  presentDistribution,
+  type AnalysisDistribution,
+  type CrashListing,
+} from '../analysis.js';
 import { invalidArgumentMessage } from '../logcore/codes.js';
 import { maintainDiagnostic, runStartupMaintain } from '../logcore/maintain.js';
 import type { MaintainLimits } from '../logcore/maintain-request.js';
@@ -966,8 +972,89 @@ export class DocumentManager {
     return new ToolError(ToolErrorCode.Failed, `Export failed (engine code ${code})`);
   }
 
-  /** 会话收尾：关闭驻留文档并释放句柄（spec 生命周期语义）。 */
-  async dispose(): Promise<void> {
+  // ── 分析面（design D3/D4/D5/D6/D7：数据取自引擎分析原语） ──
+
+  /**
+   * 分布聚合（mcp/analysis）：在「先筛后聚合」的结果集上按维度计数。
+   *
+   * 编排：ensureFresh → 发起前检查取消（TOOL_CANCELLED）→ openQuery
+   * （filter 缺省传 `{}`，即恒等查询＝全文档行集）→ query_row_count 取命中
+   * 总数 → 引擎 `query_aggregate`（维度与 topN 原样透传）→ 释放查询句柄。
+   *
+   * 引擎原语为一次性同步调用：调用期间不产生中间进度、不可打断；返回时
+   * 以完整结果收口（design D7）。「元数据缺失」项原样透出，各维度计数之和
+   * （含缺失项）等于命中总数（design D6）。
+   */
+  async aggregate(
+    args: { dimension: string; topN?: number; filter?: Record<string, unknown> },
+    ctx: OpenContext = {},
+  ): Promise<AnalysisDistribution> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    this.throwIfCancelled(ctx);
+
+    const querySlot = await this.engine
+      .call<number>('openQuery', {
+        slot: doc.slot,
+        filterJson: JSON.stringify(args.filter ?? {}),
+      })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
+      const request: Record<string, unknown> = { dimension: args.dimension };
+      if (args.topN !== undefined) request['topN'] = args.topN;
+      const raw = await this.engine
+        .call<unknown>('queryAggregate', { querySlot, requestJson: JSON.stringify(request) })
+        .catch((error: unknown) => {
+          throw normalizeEngineError(error);
+        });
+      return presentDistribution(raw, hitCount, Date.now() - started);
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 崩溃事件清单（mcp/analysis）：结果集内崩溃事件清单 + 分组计数。
+   *
+   * 编排：ensureFresh → 发起前检查取消 → openQuery（恒等查询 `{}`，即全文档
+   * 行集）→ 引擎 `query_crashes`（**不传 limit、不下推类别**，取全量崩溃项）
+   * → 释放查询句柄。
+   *
+   * 宿主侧整形（design D4）：引擎原始类别编码经既有对照表翻译为对外命名
+   * 枚举；按对外类别名过滤（`'unknown'` 无对应引擎编码，只在宿主侧过滤，
+   * 等价于无命中）；按「类别 × 异常类型 × 包名」分组计数（分组建立在全量
+   * 崩溃项上，不随清单条数上限漂移）；清单按 limit 截断并显式标记。
+   */
+  async crashes(
+    args: { kind?: string; limit?: number },
+    ctx: OpenContext = {},
+  ): Promise<CrashListing> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(ctx);
+    this.throwIfCancelled(ctx);
+
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson: '{}' })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
+      const raw = await this.engine
+        .call<unknown>('queryCrashes', { querySlot, requestJson: '{}' })
+        .catch((error: unknown) => {
+          throw normalizeEngineError(error);
+        });
+      return presentCrashes(raw, args.kind, args.limit, hitCount, Date.now() - started);
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
+  /** 会话收尾：关闭驻留文档并释放句柄（spec 生命周期语义）。 */  async dispose(): Promise<void> {
     const doc = this.resident;
     this.resident = null;
     if (doc !== null) {

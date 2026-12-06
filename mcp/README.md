@@ -1,7 +1,8 @@
 # logcat-mcp
 
 logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `TOOL_` 错误码族）、
-自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export` / `marks`）。
+自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export` / `marks` /
+`crashes` / `summarize`）。
 
 ## 缓存与配置落位
 
@@ -80,6 +81,14 @@ dll 门控）。
 ```bash
 npm run build
 LOGCAT_LOGCORE_DLL=<dll 路径> node dev/probe-cancel.mjs <大于 100MB 的日志文件>
+```
+
+`dev/smoke-deploy.mjs`：部署副本冒烟——以子进程拉起**部署目录**的服务端，
+断言工具清单与关键描述在位，并用部署副本自带的引擎产物真实调用一次数据工具。
+用于「部署后必须显式断言而不只看进程能起」的收口：
+
+```bash
+node dev/smoke-deploy.mjs <部署目录>
 ```
 
 ## 结构

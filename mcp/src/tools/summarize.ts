@@ -1,0 +1,144 @@
+/**
+ * 统计分布聚合工具（mcp/analysis；design D2/D5/D8/D10/D11）。
+ *
+ * 答「什么分布」：返回当前驻留文档按指定维度的分布计数。数据取自引擎分析
+ * 原语（`query_aggregate`），宿主不做全量扫描（design D1）。
+ */
+import { z } from 'zod';
+
+import { ToolErrorCode } from '../contract.js';
+import { ToolError } from '../tool-error.js';
+import { isEmptyCondition } from './search.js';
+import type { DocumentManager, OpenContext } from '../docs/manager.js';
+import type { ToolContext } from '../tool-context.js';
+
+/** 分布取值上限（缺省 100、上限 1000，超限按参数错误拒绝）。 */
+export const MAX_DISTRIBUTION_ITEMS = 1000;
+
+/** 聚合维度（与引擎维度同名）：级别 / 标签 / 进程标识 / 分钟。 */
+export const AGGREGATE_DIMENSIONS = ['level', 'tag', 'pid', 'minute'] as const;
+
+export const summarizeOutputSchema = z.object({
+  /** 分布计数项（按计数降序；「元数据缺失」项独立保留在末位）。 */
+  items: z.array(
+    z.object({
+      /** 取值（级别 / 进程号为数字，标签为文本，分钟为小时内分钟 0–59）；缺失项为 null。 */
+      value: z.union([z.null(), z.string(), z.number()]),
+      /** 该取值的行数。 */
+      count: z.number().int().nonnegative(),
+      /** 该项是否「元数据缺失」项（该维度取值不可得）。 */
+      missing: z.boolean(),
+    }),
+  ),
+  /** 截断前的去重有效取值项数（不含缺失项）。 */
+  totalDistinct: z.number().int().nonnegative(),
+  /** 分布是否被取值上限截断。 */
+  truncated: z.boolean(),
+  /** 结果集行数（本次分析覆盖的文档行数）。 */
+  hitCount: z.number().int().nonnegative(),
+  elapsedMs: z.number().nonnegative(),
+});
+
+export type SummarizeOutput = z.infer<typeof summarizeOutputSchema>;
+
+export const summarizeInputSchema = z
+  .object({
+    /** 文档标识；缺省作用于当前驻留文档。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 聚合维度（必填）：级别 / 标签 / 进程标识 / 分钟。 */
+    groupBy: z
+      .enum(AGGREGATE_DIMENSIONS)
+      .describe(
+        '聚合维度（必填）：level 级别 / tag 标签 / pid 进程标识 / minute 分钟（小时内分钟 0–59）',
+      ),
+    /** 取值上限；缺省 100，上限 1000，超限按参数错误拒绝。 */
+    topN: z
+      .number()
+      .int()
+      .positive()
+      .max(MAX_DISTRIBUTION_ITEMS)
+      .optional()
+      .describe('取值上限；缺省 100，上限 1000，超限按参数错误拒绝'),
+    /**
+     * 过滤条件（形状同 "search" 的 query，按列分键、原样透传）。缺省对全
+     * 文档行聚合；携带时先筛后聚合——各维度计数之和等于该条件的命中总数。
+     */
+    filter: z
+      .record(z.string(), z.unknown())
+      .optional()
+      .describe(
+        '过滤条件：按列分键的对象，形状与 "search" 的 query 一致，原样透传引擎；缺省对全文档行聚合，携带时先筛后聚合',
+      ),
+  })
+  .strict();
+
+export const summarizeToolTitle = 'Summarize the open log by dimension';
+
+export const summarizeToolDescription =
+  'Summarize the open document by one dimension — "what the distribution is". ' +
+  'Returns the row counts per value of the requested dimension ("groupBy": ' +
+  '"level", "tag", "pid" or "minute" — minute is the minute within the hour, ' +
+  '0–59), sorted by count descending, together with "totalDistinct" (the ' +
+  'number of distinct values before truncation), a "truncated" flag, the ' +
+  'number of rows covered ("hitCount") and the elapsed time. Rows whose ' +
+  'value for that dimension is unavailable (unknown level or process id, ' +
+  'missing tag, unknown timestamp) are reported as a separate ' +
+  '"missing" item instead of being folded into any value, so the counts add ' +
+  'up to the number of covered rows. The optional "doc" names the document ' +
+  'to summarize — it defaults to the currently open document, and an ' +
+  'identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
+  'The optional "filter" takes the same column-keyed object as the "search" ' +
+  'tool\'s "query" and is applied before aggregating, so the counts then ' +
+  'describe the matching rows only; a filter with no valid condition is ' +
+  'rejected with TOOL_FAILED rather than silently meaning "no filter". ' +
+  '"topN" caps the number of reported values (default 100, max 1000); when ' +
+  'the distribution is truncated the result says so with "truncated": true. ' +
+  'The analysis runs inside the log engine in one pass, so the time it takes ' +
+  'grows with the document size — use "search" with a count first, or ' +
+  'narrow the scope with a filter, when the document is large.';
+
+export function createSummarizeTool(manager: DocumentManager): {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: z.ZodType;
+  outputSchema: z.ZodType;
+  handle(args: Record<string, unknown>, ctx: ToolContext): Promise<SummarizeOutput>;
+} {
+  return {
+    name: 'summarize',
+    title: summarizeToolTitle,
+    description: summarizeToolDescription,
+    inputSchema: summarizeInputSchema,
+    outputSchema: summarizeOutputSchema,
+    async handle(args, ctx) {
+      const filter = (args['filter'] ?? undefined) as Record<string, unknown> | undefined;
+      if (filter !== undefined && isEmptyCondition(filter)) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          'The filter contains no match condition; "summarize" aggregates filtered hits only ' +
+            '(omit "filter" to aggregate over all document rows)',
+        );
+      }
+
+      const resident = manager.current();
+      const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
+      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
+        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+      }
+
+      const dimension = args['groupBy'] as (typeof AGGREGATE_DIMENSIONS)[number];
+      const topN = typeof args['topN'] === 'number' ? args['topN'] : 100;
+      const openCtx: OpenContext = { signal: ctx.signal };
+
+      const result = await manager.aggregate({ dimension, topN, filter }, openCtx);
+      return {
+        items: result.items,
+        totalDistinct: result.totalDistinct,
+        truncated: result.truncated,
+        hitCount: result.hitCount,
+        elapsedMs: result.elapsedMs,
+      };
+    },
+  };
+}

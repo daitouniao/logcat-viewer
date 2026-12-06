@@ -36,7 +36,7 @@ describe('端到端链路', () => {
       const listed = (await server.waitForResponse(2)).result as { tools: Array<{ name: string }> };
       assert.deepEqual(
         listed.tools.map((tool) => tool.name).sort(),
-        ['context', 'export', 'info', 'list', 'marks', 'rows', 'search'],
+        ['context', 'crashes', 'export', 'info', 'list', 'marks', 'rows', 'search', 'summarize'],
       );
 
       server.send(request(3, 'tools/call', { name: 'info', arguments: {} }));
@@ -143,7 +143,7 @@ describe('引擎无关性', () => {
       server.send(request(2, 'tools/list'));
       const listed = (await server.waitForResponse(2)).result as { tools: unknown[] };
       assert.ok(Array.isArray(listed.tools));
-      assert.equal(listed.tools.length, 7);
+      assert.equal(listed.tools.length, 9);
     } finally {
       server.kill();
     }

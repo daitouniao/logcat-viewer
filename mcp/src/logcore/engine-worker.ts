@@ -97,6 +97,16 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
     case 'freeQuery':
       binding.freeQuery(a['querySlot'] as SlotId);
       return null;
+    case 'queryAggregate':
+      return binding.queryAggregate(
+        a['querySlot'] as SlotId,
+        a['requestJson'] as string,
+      );
+    case 'queryCrashes':
+      return binding.queryCrashes(
+        a['querySlot'] as SlotId,
+        a['requestJson'] as string,
+      );
     case 'queryExport':
       return binding.queryExport(
         a['querySlot'] as SlotId,

@@ -23,12 +23,14 @@ import { z } from 'zod';
 import { createServer, createServerWithTools } from '../src/server.js';
 import { contextInputSchema } from '../src/tools/context.js';
 import { contextOutputSchema } from '../src/tools/context.js';
+import { crashesInputSchema, crashesOutputSchema } from '../src/tools/crashes.js';
 import { exportInputSchema, exportOutputSchema } from '../src/tools/export.js';
 import { infoInputSchema, infoOutputSchema } from '../src/tools/info.js';
 import { listInputSchema, listOutputSchema } from '../src/tools/list.js';
 import { marksInputSchema, marksOutputSchema } from '../src/tools/marks.js';
 import { rowsInputSchema, rowsOutputSchema } from '../src/tools/rows.js';
 import { searchInputSchema, searchOutputSchema } from '../src/tools/search.js';
+import { summarizeInputSchema, summarizeOutputSchema } from '../src/tools/summarize.js';
 import { RawClient } from './helpers/raw-client.js';
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
 
@@ -57,28 +59,42 @@ const DLL_PATH = resolveDllForTests();
 const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e requires the library' } : {};
 
 /** 已注册工具名（按工具集合，不锁死顺序）。 */
-const REGISTERED_TOOLS = ['context', 'export', 'info', 'list', 'marks', 'rows', 'search'];
+const REGISTERED_TOOLS = [
+  'context',
+  'crashes',
+  'export',
+  'info',
+  'list',
+  'marks',
+  'rows',
+  'search',
+  'summarize',
+];
 
 /** 工具名 → 其声明的出参模式（用于「列举与声明同源」的核对）。 */
 const DECLARED_OUTPUT_SCHEMAS: Record<string, z.ZodType> = {
   context: contextOutputSchema,
+  crashes: crashesOutputSchema,
   export: exportOutputSchema,
   info: infoOutputSchema,
   list: listOutputSchema,
   marks: marksOutputSchema,
   rows: rowsOutputSchema,
   search: searchOutputSchema,
+  summarize: summarizeOutputSchema,
 };
 
 /** 工具名 → 其声明的入参模式（用于「属性都有描述」的核对）。 */
 const DECLARED_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   context: contextInputSchema,
+  crashes: crashesInputSchema,
   export: exportInputSchema,
   info: infoInputSchema,
   list: listInputSchema,
   marks: marksInputSchema,
   rows: rowsInputSchema,
   search: searchInputSchema,
+  summarize: summarizeInputSchema,
 };
 
 interface JsonSchema {
