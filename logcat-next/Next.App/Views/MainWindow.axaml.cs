@@ -39,6 +39,17 @@ public partial class MainWindow : Window
     bool _levelOpen;
     bool _levelCancel;
     bool _levelSuppress;
+
+    /// <summary>高级条件面板（design D8）：承载时间区间与崩溃类别，面板关闭统一生效。</summary>
+    Flyout? _advancedFlyout;
+    StackPanel? _advancedPanel;
+    TextBlock? _advancedTitle;
+    TextBox? _advancedFromBox;
+    TextBox? _advancedToBox;
+    readonly List<CheckBox> _advancedKindChecks = new();
+    bool _advancedOpen;
+    bool _advancedCancel;
+    bool _advancedSuppress;
     Flyout? _tagOptionsFlyout;
     Flyout? _messageOptionsFlyout;
     RadioButton? _tagOpAny;
@@ -130,6 +141,10 @@ public partial class MainWindow : Window
             if (_levelOpen)
             {
                 _levelFlyout?.Hide();   // 失焦收起按点击外部处理，应用本次勾选
+            }
+            if (_advancedOpen)
+            {
+                _advancedFlyout?.Hide();   // 失焦收起按点击外部处理，应用本次修改（design D8）
             }
         };
         if (OperatingSystem.IsWindows())
@@ -228,9 +243,9 @@ public partial class MainWindow : Window
     void LayoutFilterRow()
     {
         var available = FilterRow.Bounds.Width;
-        Avalonia.Controls.Canvas.SetLeft(MarkedOnlyCheck, LogCanvas.TextPadding);
-        Avalonia.Controls.Canvas.SetTop(MarkedOnlyCheck, 2);
-        MarkedOnlyCheck.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
+        Avalonia.Controls.Canvas.SetLeft(FilterStartPanel, LogCanvas.TextPadding);
+        Avalonia.Controls.Canvas.SetTop(FilterStartPanel, 2);
+        FilterStartPanel.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
 
         PlaceDimensionBox(MinuteBox, "time");
         PlaceWithOverlayButton(PidBox, PidExcludeButton, "pid");
@@ -447,6 +462,7 @@ public partial class MainWindow : Window
         SetActiveVisual(MessageOptionsButton, !_vm.Filter.MessageOptions.IsDefault);
         SetActiveVisual(PidExcludeButton, _vm.Filter.PidExclude);
         SetActiveVisual(TidExcludeButton, _vm.Filter.TidExclude);
+        UpdateAdvancedButtonVisual();
     }
 
     void SetActiveVisual(Button? button, bool active)
@@ -592,6 +608,200 @@ public partial class MainWindow : Window
             : LocalizationService.Instance["Filter.Level.Tooltip"]);
     }
 
+    /// <summary>高级类别编码到既有类别名资源键（复用 Crash.Kind.*，design D6）。</summary>
+    static string AdvancedKindKey(int kind) => kind switch
+    {
+        0 => "Crash.Kind.Java",
+        1 => "Crash.Kind.Native",
+        2 => "Crash.Kind.Anr",
+        _ => "Crash.Kind.Tombstone",
+    };
+
+    /// <summary>
+    /// 高级条件面板（design D8）：时间区间起止输入与四个崩溃类别复选框。
+    /// 复用级别面板口径——面板内勾选与输入只更新状态，面板关闭统一生效；
+    /// Esc 放弃本次修改，Enter 立即生效；采集态时间输入不可编辑、崩溃类别可用。
+    /// </summary>
+    void BuildAdvancedFlyout()
+    {
+        var loc = LocalizationService.Instance;
+        _advancedPanel = new StackPanel { Spacing = 6, Margin = new Thickness(10), MinWidth = 250 };
+        _advancedTitle = new TextBlock
+        {
+            Text = loc["Filter.Advanced.Title"],
+            FontWeight = FontWeight.SemiBold,
+            Margin = new Thickness(0, 0, 0, 2),
+        };
+        _advancedPanel.Children.Add(_advancedTitle);
+
+        _advancedFromBox = new TextBox { Watermark = loc["Filter.Advanced.TimeFrom"], Height = 26 };
+        _advancedToBox = new TextBox { Watermark = loc["Filter.Advanced.TimeTo"], Height = 26 };
+        _advancedFromBox.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == TextBox.TextProperty)
+            {
+                _vm.TimeFromText = _advancedFromBox.Text ?? "";
+            }
+        };
+        _advancedToBox.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == TextBox.TextProperty)
+            {
+                _vm.TimeToText = _advancedToBox.Text ?? "";
+            }
+        };
+        _advancedPanel.Children.Add(_advancedFromBox);
+        _advancedPanel.Children.Add(_advancedToBox);
+
+        for (var kind = 0; kind <= 3; kind++)
+        {
+            var check = new CheckBox
+            {
+                Content = loc[AdvancedKindKey(kind)],
+                Tag = kind,
+            };
+            check.PropertyChanged += (_, args) =>
+            {
+                if (args.Property == CheckBox.IsCheckedProperty)
+                {
+                    OnAdvancedKindChanged();
+                }
+            };
+            _advancedKindChecks.Add(check);
+            _advancedPanel.Children.Add(check);
+        }
+
+        _advancedPanel.AddHandler(KeyDownEvent, OnAdvancedPanelKeyDown, RoutingStrategies.Tunnel);
+        _advancedFlyout = new Flyout { Content = _advancedPanel };
+        _advancedFlyout.Closed += (_, _) => OnAdvancedFlyoutClosed();
+        UpdateAdvancedButtonVisual();
+    }
+
+    void OnAdvancedKindChanged()
+    {
+        if (_advancedSuppress)
+        {
+            return;
+        }
+        var kinds = new List<int>();
+        foreach (var check in _advancedKindChecks)
+        {
+            if (check.IsChecked == true && check.Tag is int kind)
+            {
+                kinds.Add(kind);
+            }
+        }
+        _vm.CrashKinds = kinds;
+        UpdateAdvancedButtonVisual();
+    }
+
+    void OnAdvancedFilterClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;   // 无文档 / 查询进行中 / 收尾中不可展开（spec 高级条件入口与面板）
+        }
+        if (_advancedFlyout is null)
+        {
+            BuildAdvancedFlyout();
+        }
+        if (_advancedOpen)
+        {
+            _advancedFlyout!.Hide();
+            return;
+        }
+        SyncAdvancedPanel();
+        _advancedCancel = false;
+        _vm.AutoApplySuspended = true;   // 面板展开期间文本条件不自动生效，关闭时统一提交（design D8）
+        _advancedFlyout!.ShowAt(AdvancedFilterButton);
+        _advancedOpen = true;
+        UpdateAdvancedButtonVisual();
+    }
+
+    void SyncAdvancedPanel()
+    {
+        var capturing = _vm.CaptureActive;
+        _advancedFromBox!.Text = _vm.TimeFromText;
+        _advancedToBox!.Text = _vm.TimeToText;
+        // 采集态时间区间输入不可编辑，崩溃类别保持可用（spec 时间区间条件 / 崩溃类别条件）
+        _advancedFromBox.IsEnabled = !capturing;
+        _advancedToBox.IsEnabled = !capturing;
+        _advancedSuppress = true;
+        foreach (var check in _advancedKindChecks)
+        {
+            check.IsChecked = check.Tag is int kind && _vm.CrashKinds.Contains(kind);
+        }
+        _advancedSuppress = false;
+    }
+
+    void OnAdvancedPanelKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            _advancedCancel = true;
+            _advancedFlyout?.Hide();   // Esc 放弃本次修改（spec 高级条件入口与面板）
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Enter)
+        {
+            _advancedFlyout?.Hide();   // Enter 立即生效，等同关闭面板统一提交
+            e.Handled = true;
+        }
+    }
+
+    void OnAdvancedFlyoutClosed()
+    {
+        _advancedOpen = false;
+        _vm.AutoApplySuspended = false;
+        var cancel = _advancedCancel;
+        _advancedCancel = false;
+        if (cancel)
+        {
+            _vm.RestoreAppliedAdvanced();
+            SyncAdvancedPanel();
+            UpdateAdvancedButtonVisual();
+            return;
+        }
+        UpdateAdvancedButtonVisual();
+        _ = ApplyFilterFromInputAsync();
+    }
+
+    void UpdateAdvancedButtonVisual()
+    {
+        var active = _vm.Filter.TimeFromInput.Length > 0
+            || _vm.Filter.TimeToInput.Length > 0
+            || _vm.Filter.CrashKinds.Count > 0;
+        AdvancedFilterButton.BorderBrush = ThemeBrush(active ? "Accent" : "Surface.Border");
+        AdvancedFilterButton.BorderThickness = new Thickness(1);
+    }
+
+    /// <summary>高级面板文案随语言刷新（标题、占位、类别名）。</summary>
+    void RefreshAdvancedTexts()
+    {
+        var loc = LocalizationService.Instance;
+        if (_advancedTitle is not null)
+        {
+            _advancedTitle.Text = loc["Filter.Advanced.Title"];
+        }
+        if (_advancedFromBox is not null)
+        {
+            _advancedFromBox.Watermark = loc["Filter.Advanced.TimeFrom"];
+        }
+        if (_advancedToBox is not null)
+        {
+            _advancedToBox.Watermark = loc["Filter.Advanced.TimeTo"];
+        }
+        foreach (var check in _advancedKindChecks)
+        {
+            if (check.Tag is int kind)
+            {
+                check.Content = loc[AdvancedKindKey(kind)];
+            }
+        }
+        UpdateAdvancedButtonVisual();
+    }
+
     void UpdateErrorBorders()
     {
         var field = _vm.FilterErrorField;
@@ -608,6 +818,14 @@ public partial class MainWindow : Window
         SetInvalid(SubtypeBox, field == FilterField.Subtype);
         SetInvalid(ApidBox, field == FilterField.Apid);
         SetInvalid(CtidBox, field == FilterField.Ctid);
+        if (_advancedFromBox is { } fromBox)
+        {
+            SetInvalid(fromBox, field is FilterField.TimeFrom or FilterField.TimeRange);
+        }
+        if (_advancedToBox is { } toBox)
+        {
+            SetInvalid(toBox, field is FilterField.TimeTo or FilterField.TimeRange);
+        }
     }
 
     static void SetInvalid(TextBox box, bool invalid)
@@ -629,7 +847,9 @@ public partial class MainWindow : Window
         || TidBox.IsKeyboardFocusWithin
         || TagBox.IsKeyboardFocusWithin
         || LevelButton.IsKeyboardFocusWithin
-        || _levelOpen;
+        || AdvancedFilterButton.IsKeyboardFocusWithin
+        || _levelOpen
+        || _advancedOpen;
 
     /// <summary>列边界透明命中区与 1 DIP 分隔线（design D5），数量随当前列集（本 change D1）。</summary>
     void BuildSeparators()
@@ -888,6 +1108,11 @@ public partial class MainWindow : Window
         if (e.PropertyName is nameof(MainViewModel.FilterErrorField) or nameof(MainViewModel.FilterErrorText))
         {
             UpdateErrorBorders();
+        }
+        if (e.PropertyName is nameof(MainViewModel.TimeFromText) or nameof(MainViewModel.TimeToText)
+            or nameof(MainViewModel.CrashKinds))
+        {
+            UpdateAdvancedButtonVisual();
         }
         if (e.PropertyName == nameof(MainViewModel.LevelMask))
         {
@@ -1676,6 +1901,7 @@ public partial class MainWindow : Window
                 _vm.RefreshStatusOnLanguageChanged();
                 RefreshHeaderTexts();
                 RefreshLevelTexts();
+                RefreshAdvancedTexts();
             });
         }
     }

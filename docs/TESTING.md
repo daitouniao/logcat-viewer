@@ -15,6 +15,15 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **next-filter-time-crash**：next 过滤行新增时间区间与崩溃类别条件（「仅看标记」同区高级条件入口 + 面板，
+> 面板关闭统一生效 / Esc 放弃 / 采集态时间输入禁用 / 清除过滤联动清空）。
+> Next.Tests 595 → **630**（+35，全在 `FilterAdvancedConditionsTests`：端点校验 11 条——双端 / 单端 / 两端空省略 /
+> 空白修剪 / 格式非法含年份与分隔符错（并标记出错端）/ 取值域含闰秒 60 接受与越界拒绝 / 倒置拒绝标记区间 / 等端点合法；
+> 崩溃类别 3 条——多选升序、空集与 null 不提交、越界去重归一；组合与等价 3 条——与正文 / PID 共存、IsEmpty 含新字段、
+> SameAs 逐字段；控制器 5 条——非法不发查询、合法随载荷提交并回填已生效值、清除联动清空、仅时间未空 Clear 非 Unchanged、
+> Reset（装载 / 采集清空路径）清空；视图模型 2 条——条件往返随载荷提交、RestoreAppliedAdvanced 放弃未生效修改）。
+> 实测 Next.Tests **630/630**（zh 区域，wt 内 cargo build debug dll；wt 初跑 52 条失败为缺引擎 dll 级联，
+> dll 就位后全绿，含 I18nLeakFixTests 与既有过滤 / 本地化 / 采集过滤全类）。Rust / MCP 未改动；覆盖率未重采。
 > 2026-12-06 **next-export-result-set**：Next UI「导出当前结果集」接入 core 带选项导出
 > （`logcore_query_export_with_options` 可选绑定 + `SupportsExportFormats` 能力标记；选项对话框
 > format/columns/gzip；结果集导出走 core 作业事件轮询）。Next.Tests 595 → **624**（+29：

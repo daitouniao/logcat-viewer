@@ -20,6 +20,11 @@ public enum FilterField
     Subtype,
     Apid,
     Ctid,
+    TimeFrom,
+    TimeTo,
+
+    /// <summary>起止倒置：起止两个输入同时标红。</summary>
+    TimeRange,
 }
 
 /// <summary>
@@ -58,7 +63,10 @@ public sealed record FilterInputs(
     FilterTextOptions? MessageOptions = null,
     FilterTextOptions? TagOptions = null,
     bool PidExclude = false,
-    bool TidExclude = false);
+    bool TidExclude = false,
+    string TimeFrom = "",
+    string TimeTo = "",
+    IReadOnlyList<int>? CrashKinds = null);
 
 /// <summary>归一化后的完整过滤条件；空集合表示该维度未启用。</summary>
 public sealed record FilterConditionSet(
@@ -80,7 +88,10 @@ public sealed record FilterConditionSet(
     FilterTextOptions? MessageOptions = null,
     FilterTextOptions? TagOptions = null,
     bool PidExclude = false,
-    bool TidExclude = false)
+    bool TidExclude = false,
+    string? TimeFrom = null,
+    string? TimeTo = null,
+    IReadOnlyList<int>? CrashKinds = null)
 {
     /// <summary>正文选项（null 视为缺省）。</summary>
     public FilterTextOptions MessageOpts => MessageOptions ?? FilterTextOptions.Default;
@@ -103,7 +114,10 @@ public sealed record FilterConditionSet(
         && Types.Count == 0
         && Subtypes.Count == 0
         && Apids.Count == 0
-        && Ctids.Count == 0;
+        && Ctids.Count == 0
+        && TimeFrom is null
+        && TimeTo is null
+        && (CrashKinds is null || CrashKinds.Count == 0);
 
     /// <summary>查询载荷（design D2/D5）：空维度省略键，DLT 字符串维度固定子串 / 任一 / 忽略大小写。</summary>
     public string BuildPayload()
@@ -172,6 +186,30 @@ public sealed record FilterConditionSet(
         {
             root["noars"] = ValuesObject(Noars);
         }
+        if (TimeFrom is not null || TimeTo is not null)
+        {
+            // timeRange（design D4）：仅至少一端有效才写入；core 端点为可选 from/to
+            var range = new JsonObject();
+            if (TimeFrom is not null)
+            {
+                range["from"] = TimeFrom;
+            }
+            if (TimeTo is not null)
+            {
+                range["to"] = TimeTo;
+            }
+            root["timeRange"] = range;
+        }
+        if (CrashKinds is { Count: > 0 })
+        {
+            // crashKinds（design D4）：非空才写入 0–3 数组，空集合视为未启用
+            var kinds = new JsonArray();
+            foreach (var kind in CrashKinds)
+            {
+                kinds.Add(kind);
+            }
+            root["crashKinds"] = kinds;
+        }
         if (Message.Count > 0)
         {
             var opts = MessageOpts;
@@ -215,6 +253,9 @@ public sealed record FilterConditionSet(
             && Sessions.SequenceEqual(other.Sessions)
             && MessageCounters.SequenceEqual(other.MessageCounters)
             && Noars.SequenceEqual(other.Noars)
+            && TimeFrom == other.TimeFrom
+            && TimeTo == other.TimeTo
+            && SameKinds(CrashKinds, other.CrashKinds)
             && FilterKeywords.SameValues(Message, other.Message)
             && FilterKeywords.SameValues(Tags, other.Tags)
             && FilterKeywords.SameValues(Ecus, other.Ecus)
@@ -222,6 +263,13 @@ public sealed record FilterConditionSet(
             && FilterKeywords.SameValues(Subtypes, other.Subtypes)
             && FilterKeywords.SameValues(Apids, other.Apids)
             && FilterKeywords.SameValues(Ctids, other.Ctids);
+    }
+
+    static bool SameKinds(IReadOnlyList<int>? left, IReadOnlyList<int>? right)
+    {
+        var a = left ?? [];
+        var b = right ?? [];
+        return a.Count == b.Count && a.SequenceEqual(b);
     }
 
     static JsonObject TagObject(IReadOnlyList<string> values, FilterTextOptions? options = null)
@@ -300,6 +348,8 @@ public static class FilterConditions
     public const string McntOutOfRange = "Filter.Reason.McntOutOfRange";
     public const string NoarInvalid = "Filter.Reason.NoarInvalid";
     public const string NoarOutOfRange = "Filter.Reason.NoarOutOfRange";
+    public const string TimeInvalid = "Filter.Reason.TimeInvalid";
+    public const string TimeRangeInverted = "Filter.Reason.TimeRangeInverted";
 
     public static readonly IReadOnlyList<FilterLevel> Levels =
     [
@@ -367,6 +417,25 @@ public static class FilterConditions
             return error!;
         }
 
+        // 时间区间（design D2/D8）：首尾空白修剪后为空视为未启用；非空须为 core 冻结格式。
+        // 校验在面板关闭统一生效时执行（本方法只在生效路径被调用）。
+        var timeFrom = NormalizeTimeEndpoint(inputs.TimeFrom);
+        if (timeFrom is { Invalid: true })
+        {
+            return FilterParseResult.Fail(TimeInvalid, FilterField.TimeFrom);
+        }
+        var timeTo = NormalizeTimeEndpoint(inputs.TimeTo);
+        if (timeTo is { Invalid: true })
+        {
+            return FilterParseResult.Fail(TimeInvalid, FilterField.TimeTo);
+        }
+        if (timeFrom.Value is { } from && timeTo.Value is { } to
+            && string.CompareOrdinal(from, to) > 0)
+        {
+            // 固定 14 字符格式下字典序等价于时间序（design D2）
+            return FilterParseResult.Fail(TimeRangeInverted, FilterField.TimeRange);
+        }
+
         var levels = inputs.LevelMask & AllLevelsMask;
         if (levels == AllLevelsMask)
         {
@@ -375,7 +444,70 @@ public static class FilterConditions
         return FilterParseResult.Ok(new FilterConditionSet(
             message.Values, pids, tids, minutes, tags.Values, levels, inputs.MarkedOnly,
             ecus, sessions, messageCounters, noars, types, subtypes, apids, ctids,
-            inputs.MessageOptions, inputs.TagOptions, inputs.PidExclude, inputs.TidExclude));
+            inputs.MessageOptions, inputs.TagOptions, inputs.PidExclude, inputs.TidExclude,
+            timeFrom.Value, timeTo.Value, NormalizeCrashKinds(inputs.CrashKinds)));
+    }
+
+    /// <summary>
+    /// 时间端点归一化：返回 (归一化值, 是否非法)。空白与 null 归一为 null（未启用）；
+    /// 非空须恰 14 字符 <c>MM-DD HH:MM:SS</c>，各字段两位数字，取值域与引擎一致
+    /// （月 1–12、日 1–31、时 0–23、分 0–59、秒 0–60 闰秒口径），不接受年份与小数秒。
+    /// </summary>
+    public static (string? Value, bool Invalid) NormalizeTimeEndpoint(string? text)
+    {
+        var trimmed = text?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return (null, false);
+        }
+        if (trimmed.Length != 14)
+        {
+            return (null, true);
+        }
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            var expected = i switch
+            {
+                2 => '-',
+                5 => ' ',
+                8 or 11 => ':',
+                _ => '\0',
+            };
+            if (expected != '\0')
+            {
+                if (trimmed[i] != expected)
+                {
+                    return (null, true);
+                }
+                continue;
+            }
+            if (trimmed[i] is < '0' or > '9')
+            {
+                return (null, true);
+            }
+        }
+        static int Field(string s, int index) => (s[index] - '0') * 10 + (s[index + 1] - '0');
+        var month = Field(trimmed, 0);
+        var day = Field(trimmed, 3);
+        var hour = Field(trimmed, 6);
+        var minute = Field(trimmed, 9);
+        var second = Field(trimmed, 12);
+        var valid = month is >= 1 and <= 12
+            && day is >= 1 and <= 31
+            && hour is <= 23
+            && minute is <= 59
+            && second is <= 60;
+        return valid ? (trimmed, false) : (null, true);
+    }
+
+    /// <summary>崩溃类别归一化：仅保留 0–3，去重升序；空集合视为未启用。</summary>
+    public static IReadOnlyList<int> NormalizeCrashKinds(IEnumerable<int>? kinds)
+    {
+        if (kinds is null)
+        {
+            return [];
+        }
+        return kinds.Where(kind => kind is >= 0 and <= 3).Distinct().Order().ToArray();
     }
 
     /// <summary>字符串维度归一化：空白分隔多值、任一命中；失败给该字段的解析错误。</summary>
