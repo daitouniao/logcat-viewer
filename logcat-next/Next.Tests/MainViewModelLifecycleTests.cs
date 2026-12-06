@@ -43,7 +43,8 @@ public class MainViewModelLifecycleTests
 
         Assert.True(load.IsCompletedSuccessfully);
         Assert.Null(vm.Provider);
-        Assert.Equal("EMPTY", vm.StatusText);
+        Assert.StartsWith("EMPTY", vm.StatusText);
+        Assert.Contains("UTF-8", vm.StatusText);   // 状态栏编码段随装载回执（design D7）
     }
 
     [Fact]
@@ -63,7 +64,8 @@ public class MainViewModelLifecycleTests
         await PumpUntil(load, TimeSpan.FromSeconds(10));
 
         Assert.True(load.IsCompletedSuccessfully);
-        Assert.Equal("EMPTY", vm.StatusText);
+        Assert.StartsWith("EMPTY", vm.StatusText);
+        Assert.Contains("UTF-8", vm.StatusText);   // 状态栏编码段随装载回执（design D7）
     }
 
     static LocalizationService MakeLocalization()
@@ -74,6 +76,7 @@ public class MainViewModelLifecycleTests
             ["Status.Loading"] = "LOADING {0}",
             ["Status.Empty"] = "EMPTY",
             ["Status.Loaded"] = "LOADED {0}",
+            ["Encoding.Utf8"] = "UTF-8",
             ["Error.LogcoreMissing"] = "MISSING {0}",
             ["Error.LoadFailed"] = "LOADFAILED {0} {1}",
             ["Error.OpenFailed"] = "OPENFAILED {0}",

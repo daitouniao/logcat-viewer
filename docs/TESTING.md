@@ -49,6 +49,17 @@
 > `PermissionDenied` 影响；显式指定可写 TEMP 后全绿）。
 > MCP 全量实测 **256/256**（引擎 e2e 启用，+3：能力可用走原语、不可用分批兜底、两路径对拍）。
 > 主仓 C# / Next 未改动，沿用既有基线未复跑；覆盖率未重采。
+> 2026-12-06 **next-core-alignment**：next 接入 core 能力自省、显式编码覆盖与记录上下文窗口。
+> Next.Tests 595 → **642**（+47：`EngineCapabilitiesTests` 8 条——能力齐全 / 缺 encodingOverride /
+> 缺 contextWindow / 形状不符四态解析 / Unknown 实例 / 真 dll 实测两能力支持；`OpenEncodingRequestTests`
+> 12 条——Auto 省略与缺省参数、四个显式编码写 `options.encoding`、options 形状、编码标签未知值不显示与
+> 双语后缀；`RecordContextReaderTests` 5 条——默认 10/10 窗口、行号升序 1 基、锚点高亮、空窗口可用、
+> 失败降级不可用；`EncodingGateTests` 10 条——编码入口三态门控、上下文读取器三态缺位、装载完成态状态栏
+> 编码段追加、非装载态不追加、语言切换键在位、编码键双语在位；`ExplicitEncodingOpenIT` 7 条——GBK /
+> UTF-16LE / UTF-16BE 显式装载与回执编码、Auto 装载、上下文 21 行锚点高亮、首末行收缩、越界空页；
+> 既有 3 条状态栏精确断言改 StartsWith + 含编码段）。实测 Next.Tests **642/642**（wt 内 release dll，
+> TMP 重定向）；主仓 C# / Rust / MCP 未改动。覆盖率未重采。
+>
 > 2026-12-06 **next-filter-boundary-align**：过滤行输入框左端由「列文本起点」改对齐「列起点（列边界）」，
 > 与列头分隔线上下连续（分隔线在列边界，旧口径错开 8px 显形）。`FilterRowLayout.PlaceFor` 去内边距参数、
 > 正文框宽度改用 `ColumnLayout.MessageWidth`；删除 `ComputeInputWidth` 及 `FilterRowLayoutTests`（-3），

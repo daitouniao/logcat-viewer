@@ -31,6 +31,37 @@
       </Grid>
     </Border>
 
+    <!-- 只读上下文区（design D3/D4）：默认锚点前后各 10 行，行号升序、锚点高亮；
+         装载中 / 采集中 / 接口不可用时显示本地化说明，行内容与锚点在语言切换后保持 -->
+    <Border x:Name="ContextSection" DockPanel.Dock="Top" IsVisible="False"
+            Background="{DynamicResource Surface.Panel}"
+            BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,0,0,1"
+            MaxHeight="260">
+      <DockPanel Margin="12,6,12,6">
+        <TextBlock DockPanel.Dock="Top" Text="{loc:Loc Key=Detail.Context.Title}"
+                   Foreground="{DynamicResource Text.Muted}" Margin="0,0,0,4" />
+        <TextBlock x:Name="ContextUnavailable" DockPanel.Dock="Top"
+                   Text="{loc:Loc Key=Detail.Context.Unavailable}"
+                   Foreground="{DynamicResource Text.Muted}" TextWrapping="Wrap"
+                   IsVisible="False" Margin="0,0,0,4" />
+        <Grid DockPanel.Dock="Top" ColumnDefinitions="72,*" Margin="0,0,0,2"
+              IsVisible="{Binding #ContextScroll.IsVisible}">
+          <TextBlock Text="{loc:Loc Key=Detail.Context.LineNumber}" TextAlignment="Right"
+                     FontFamily="Consolas, Cascadia Mono, monospace"
+                     Foreground="{DynamicResource Text.Muted}" />
+          <TextBlock Grid.Column="1" Margin="8,0,0,0"
+                     Text="{loc:Loc Key=Detail.Context.Text}"
+                     FontFamily="Consolas, Cascadia Mono, monospace"
+                     Foreground="{DynamicResource Text.Muted}" />
+        </Grid>
+        <ScrollViewer x:Name="ContextScroll" IsVisible="False"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+          <StackPanel x:Name="ContextList" />
+        </ScrollViewer>
+      </DockPanel>
+    </Border>
+
     <Border DockPanel.Dock="Bottom" Background="{DynamicResource Surface.Panel}"
             BorderBrush="{DynamicResource Surface.Border}" BorderThickness="0,1,0,0">
       <Button Content="{loc:Loc Key=Detail.Close}" Click="OnCloseClick"
