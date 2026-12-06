@@ -77,6 +77,16 @@ public sealed class MarkController : IMarkView
         return marked;
     }
 
+    /// <summary>
+    /// 清空全部标记并刷新计数（design D13）：底层失败时异常不吞、会话内标记与计数保持不变。
+    /// </summary>
+    public void Clear()
+    {
+        _store.Clear();
+        Count = _store.MarkCount();
+        Changed?.Invoke();
+    }
+
     /// <summary>下一条标记（源文件行号）；没有返回 -1。异常不吞。</summary>
     public long TryNext(long anchor) => _store.TryNextMark(anchor, out var row) ? row : -1;
 

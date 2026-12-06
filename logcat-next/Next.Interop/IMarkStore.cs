@@ -21,6 +21,9 @@ public interface IMarkStore
     /// <summary>取消一行标记：幂等。</summary>
     void Unmark(uint row);
 
+    /// <summary>清空全部标记（含持久化存储）；空集合时幂等无副作用。</summary>
+    void Clear();
+
     /// <summary>
     /// 批量读取逐行标记状态：一字节一行（0/1），返回实际写入行数。
     /// </summary>

@@ -92,6 +92,24 @@ public sealed class FilterController
     /// <summary>「仅看标记」开关状态：与正文关键词按 AND 组合（design D6）。</summary>
     public bool MarkedOnly { get; set; }
 
+    /// <summary>正文语义选项（design D12）：组合方式 / 区分大小写 / 排除；会话内保持。</summary>
+    public FilterTextOptions MessageOptions { get; set; } = FilterTextOptions.Default;
+
+    /// <summary>Tag 语义选项（design D12）：会话内保持。</summary>
+    public FilterTextOptions TagOptions { get; set; } = FilterTextOptions.Default;
+
+    /// <summary>PID 排除开关（design D12）：开启后命中值被剔除。</summary>
+    public bool PidExclude { get; set; }
+
+    /// <summary>TID 排除开关（design D12）。</summary>
+    public bool TidExclude { get; set; }
+
+    /// <summary>已生效的正文选项（视觉态用；未生效时为缺省）。</summary>
+    public FilterTextOptions AppliedMessageOptions => _appliedConditions?.MessageOpts ?? FilterTextOptions.Default;
+
+    /// <summary>已生效的 Tag 选项。</summary>
+    public FilterTextOptions AppliedTagOptions => _appliedConditions?.TagOpts ?? FilterTextOptions.Default;
+
     public bool IsFiltering { get; private set; }
 
     public ulong HitCount { get; private set; }
@@ -137,7 +155,8 @@ public sealed class FilterController
         }
         var parsed = FilterConditions.Parse(new FilterInputs(
             Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly,
-            EcuInput, SessionInput, McntInput, NoarInput, TypeInput, SubtypeInput, ApidInput, CtidInput));
+            EcuInput, SessionInput, McntInput, NoarInput, TypeInput, SubtypeInput, ApidInput, CtidInput,
+            MessageOptions, TagOptions, PidExclude, TidExclude));
         if (parsed.ErrorKey is not null)
         {
             SetError(parsed.ErrorKey, parsed.ErrorField);
@@ -266,6 +285,10 @@ public sealed class FilterController
         CtidInput = "";
         LevelMask = 0;
         MarkedOnly = false;
+        MessageOptions = FilterTextOptions.Default;
+        TagOptions = FilterTextOptions.Default;
+        PidExclude = false;
+        TidExclude = false;
         _appliedConditions = null;
         var retired = View;
         View = null;
@@ -292,6 +315,10 @@ public sealed class FilterController
         IsActive = false;
         MarkedOnly = false;
         _appliedConditions = null;
+        MessageOptions = FilterTextOptions.Default;
+        TagOptions = FilterTextOptions.Default;
+        PidExclude = false;
+        TidExclude = false;
         Input = "";
         PidInput = "";
         TidInput = "";

@@ -19,6 +19,7 @@ internal static class MarkTestSupport
         ["Mark.NoPrev"] = "没有更早的标记",
         ["Mark.NavDisabledInFilter"] = "过滤视图中不可用",
         ["Mark.Failed"] = "标记失败",
+        ["Mark.Cleared"] = "已清除全部标记",
         ["Export.SaveAsTitle"] = "导出",
         ["Export.FileTypeLog"] = "日志文件 (*.log *.txt)",
         ["Export.Progress"] = "正在导出 {0:N0} / {1:N0} 行",
@@ -57,6 +58,7 @@ internal static class MarkTestSupport
         ["Mark.NoPrev"] = "No earlier marks",
         ["Mark.NavDisabledInFilter"] = "Unavailable in filtered view",
         ["Mark.Failed"] = "Mark operation failed",
+        ["Mark.Cleared"] = "All marks cleared",
         ["Export.SaveAsTitle"] = "Export",
         ["Export.FileTypeLog"] = "Log files (*.log *.txt)",
         ["Export.Progress"] = "Exporting {0:N0} / {1:N0} rows",
@@ -125,6 +127,15 @@ internal static class MarkTestSupport
             LastAnchor = anchor;
             row = PrevResult;
             return row >= 0;
+        }
+
+        public void Clear()
+        {
+            if (ThrowOnWrite)
+            {
+                throw new InvalidOperationException("fake clear failure");
+            }
+            Marked.Clear();
         }
 
         public void Mark(uint row)

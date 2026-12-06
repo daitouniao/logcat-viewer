@@ -22,6 +22,22 @@ public enum FilterField
     Ctid,
 }
 
+/// <summary>
+/// 文本维度（Tag / 正文）的语义选项（design D12）：组合方式、区分大小写、排除。
+/// 缺省与旧壳对齐：任一命中（or）、忽略大小写、不排除；应用重启后回缺省。
+/// </summary>
+public sealed record FilterTextOptions(bool AllValues = false, bool CaseSensitive = false, bool Exclude = false)
+{
+    /// <summary>缺省口径：与旧壳一致的 or / 忽略大小写 / 不排除。</summary>
+    public static readonly FilterTextOptions Default = new();
+
+    /// <summary>是否为缺省口径（视觉态与「未变化不重建」判定用）。</summary>
+    public bool IsDefault => !AllValues && !CaseSensitive && !Exclude;
+
+    /// <summary>core 载荷的 op 取值：任一命中 or / 全部命中 and。</summary>
+    public string Op => AllValues ? "and" : "or";
+}
+
 /// <summary>过滤行的原始输入（design D2/D3）：保留用户原文，归一化在 <see cref="FilterConditions.Parse"/> 完成。</summary>
 public sealed record FilterInputs(
     string Message,
@@ -38,7 +54,11 @@ public sealed record FilterInputs(
     string Type = "",
     string Subtype = "",
     string Apid = "",
-    string Ctid = "");
+    string Ctid = "",
+    FilterTextOptions? MessageOptions = null,
+    FilterTextOptions? TagOptions = null,
+    bool PidExclude = false,
+    bool TidExclude = false);
 
 /// <summary>归一化后的完整过滤条件；空集合表示该维度未启用。</summary>
 public sealed record FilterConditionSet(
@@ -56,8 +76,18 @@ public sealed record FilterConditionSet(
     IReadOnlyList<string> Types,
     IReadOnlyList<string> Subtypes,
     IReadOnlyList<string> Apids,
-    IReadOnlyList<string> Ctids)
+    IReadOnlyList<string> Ctids,
+    FilterTextOptions? MessageOptions = null,
+    FilterTextOptions? TagOptions = null,
+    bool PidExclude = false,
+    bool TidExclude = false)
 {
+    /// <summary>正文选项（null 视为缺省）。</summary>
+    public FilterTextOptions MessageOpts => MessageOptions ?? FilterTextOptions.Default;
+
+    /// <summary>Tag 选项（null 视为缺省）。</summary>
+    public FilterTextOptions TagOpts => TagOptions ?? FilterTextOptions.Default;
+
     public bool IsEmpty =>
         Message.Count == 0
         && Pids.Count == 0
@@ -91,11 +121,11 @@ public sealed record FilterConditionSet(
         }
         if (Pids.Count > 0)
         {
-            root["pids"] = ValuesObject(Pids);
+            root["pids"] = ValuesObject(Pids, PidExclude);
         }
         if (Tids.Count > 0)
         {
-            root["tids"] = ValuesObject(Tids);
+            root["tids"] = ValuesObject(Tids, TidExclude);
         }
         if (Minutes.Count > 0)
         {
@@ -108,7 +138,7 @@ public sealed record FilterConditionSet(
         }
         if (Tags.Count > 0)
         {
-            root["tags"] = TagObject(Tags);
+            root["tags"] = TagObject(Tags, TagOpts);
         }
         if (Ecus.Count > 0)
         {
@@ -144,11 +174,21 @@ public sealed record FilterConditionSet(
         }
         if (Message.Count > 0)
         {
-            root["msg"] = new JsonObject
+            var opts = MessageOpts;
+            var msg = new JsonObject
             {
                 ["values"] = StringArray(Message),
-                ["op"] = "or",
+                ["op"] = opts.Op,
             };
+            if (opts.CaseSensitive)
+            {
+                msg["case"] = true;
+            }
+            if (opts.Exclude)
+            {
+                msg["exclude"] = true;
+            }
+            root["msg"] = msg;
         }
         if (MarkedOnly)
         {
@@ -161,6 +201,11 @@ public sealed record FilterConditionSet(
     public bool SameAs(FilterConditionSet other)
     {
         if (LevelMask != other.LevelMask || MarkedOnly != other.MarkedOnly)
+        {
+            return false;
+        }
+        if (MessageOpts != other.MessageOpts || TagOpts != other.TagOpts
+            || PidExclude != other.PidExclude || TidExclude != other.TidExclude)
         {
             return false;
         }
@@ -179,21 +224,38 @@ public sealed record FilterConditionSet(
             && FilterKeywords.SameValues(Ctids, other.Ctids);
     }
 
-    static JsonObject TagObject(IReadOnlyList<string> values) => new()
+    static JsonObject TagObject(IReadOnlyList<string> values, FilterTextOptions? options = null)
     {
-        ["values"] = StringArray(values),
-        ["match"] = "substring",
-        ["op"] = "or",
-    };
+        var obj = new JsonObject
+        {
+            ["values"] = StringArray(values),
+            ["match"] = "substring",
+            ["op"] = options?.Op ?? "or",
+        };
+        if (options is { CaseSensitive: true })
+        {
+            obj["case"] = true;
+        }
+        if (options is { Exclude: true })
+        {
+            obj["exclude"] = true;
+        }
+        return obj;
+    }
 
-    static JsonObject ValuesObject(IReadOnlyList<int> values)
+    static JsonObject ValuesObject(IReadOnlyList<int> values, bool exclude = false)
     {
         var array = new JsonArray();
         foreach (var value in values)
         {
             array.Add(value);
         }
-        return new JsonObject { ["values"] = array };
+        var obj = new JsonObject { ["values"] = array };
+        if (exclude)
+        {
+            obj["exclude"] = true;
+        }
+        return obj;
     }
 
     static JsonArray StringArray(IReadOnlyList<string> values)
@@ -312,7 +374,8 @@ public static class FilterConditions
         }
         return FilterParseResult.Ok(new FilterConditionSet(
             message.Values, pids, tids, minutes, tags.Values, levels, inputs.MarkedOnly,
-            ecus, sessions, messageCounters, noars, types, subtypes, apids, ctids));
+            ecus, sessions, messageCounters, noars, types, subtypes, apids, ctids,
+            inputs.MessageOptions, inputs.TagOptions, inputs.PidExclude, inputs.TidExclude));
     }
 
     /// <summary>字符串维度归一化：空白分隔多值、任一命中；失败给该字段的解析错误。</summary>

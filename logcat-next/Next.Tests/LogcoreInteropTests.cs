@@ -21,7 +21,7 @@ public class LogcoreInteropTests
         Assert.Equal(2ul, ctx.Source.MarkCount());
         ctx.Source.Unmark(1);
         Assert.Equal(1ul, ctx.Source.MarkCount());
-        ctx.Source.ClearMarks();
+        ctx.Source.Clear();
         Assert.Equal(0ul, ctx.Source.MarkCount());
     }
 
