@@ -1,4 +1,7 @@
 {
+  "Status.CaptureFailedGeneric": "Failed to start capture",
+  "Status.CaptureStopFailed": "Failed to stop capture",
+  "Status.CaptureSessionUnavailable": "Capture session unavailable",
   "App.Title": "logcat Next",
   "column.time": "Time",
   "column.pid": "PID",
@@ -49,6 +52,8 @@
   "Export.Failed": "Export failed: {0}",
   "Export.OpenQueryFailed": "Export failed: could not open marked query ({0})",
   "Export.NothingToExport": "No marked rows to export",
+  "Export.NoSourceLoaded": "No log source loaded; export unavailable",
+  "Export.Reason.IncompleteFetch": "incomplete row range read",
   "Status.ExportCancel": "Cancel export",
   "Detail.Title": "Record #{0}",
   "Detail.Close": "Close",
@@ -101,7 +106,7 @@
   "Filter.Reason.TooManyKeywords": "too many keywords (max 16)",
   "Filter.Reason.KeywordTooLong": "keyword too long (max 2000 characters)",
   "Error.OpenFailed": "Open failed: {0}",
-  "Error.LoadFailed": "Load failed ({0}): {1}",
+  "Error.LoadFailed": "Load failed",
   "Error.LogcoreMissing": "Log data component unavailable: {0}",
   "Mark.Marked": "Marked row {0:N0}",
   "Mark.Unmarked": "Unmarked row {0:N0}",
@@ -149,6 +154,10 @@
   "Warn.DltRecordSkipped": "Skipped {0:N0} undecodable damaged record(s)",
   "Warn.DltTruncated": "{0:N0} record(s) truncated",
   "Error.Load.DltDecodeFailed": "DLT decode failed: damaged or unsupported record (offset {0})",
+  "Error.Load.NotFound": "File not found or unreadable",
+  "Error.Load.UnsupportedFormat": "Unrecognized log format",
+  "Error.Load.IoError": "Failed to read file (I/O error)",
+  "Error.Load.ProxyUnavailable": "File proxy unavailable; load failed",
   "Open.FileTypeLog": "Log files (*.log *.txt *.dlt)",
   "Open.FileTypeAll": "All files (*.*)",
   "Menu.StatsCrash": "Statistics & Crashes…",
@@ -172,5 +181,6 @@
   "Stats.CrashTotal": "{0} crashes",
   "Stats.CrashTruncated": "Truncated: {0} crashes in total, showing first {1} by document row",
   "Stats.KindUnknownCode": "{0} (code {1})",
-  "Stats.TargetNotInScope": "Row is not in the current result set"
+  "Stats.TargetNotInScope": "Row is not in the current result set",
+  "Stats.QueryHandleUnsupported": "Statistics unsupported for this source (aggregation handle required)"
 }

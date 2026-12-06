@@ -1,4 +1,7 @@
 {
+  "Status.CaptureFailedGeneric": "采集启动失败",
+  "Status.CaptureStopFailed": "采集停止失败",
+  "Status.CaptureSessionUnavailable": "采集会话不可用",
   "App.Title": "logcat Next",
   "column.time": "时间",
   "column.pid": "进程",
@@ -49,6 +52,8 @@
   "Export.Failed": "导出失败：{0}",
   "Export.OpenQueryFailed": "导出失败：开启标记查询失败（{0}）",
   "Export.NothingToExport": "没有可导出的标记行",
+  "Export.NoSourceLoaded": "尚未装载日志源，无法导出",
+  "Export.Reason.IncompleteFetch": "行区间取行不完整",
   "Status.ExportCancel": "取消导出",
   "Detail.Title": "记录 #{0}",
   "Detail.Close": "关闭",
@@ -101,7 +106,7 @@
   "Filter.Reason.TooManyKeywords": "关键词过多（最多 16 个）",
   "Filter.Reason.KeywordTooLong": "关键词过长（最多 2000 个字符）",
   "Error.OpenFailed": "打开失败：{0}",
-  "Error.LoadFailed": "加载失败（{0}）：{1}",
+  "Error.LoadFailed": "加载失败",
   "Error.LogcoreMissing": "日志数据组件不可用：{0}",
   "Mark.Marked": "已标记第 {0:N0} 行",
   "Mark.Unmarked": "已取消标记第 {0:N0} 行",
@@ -149,6 +154,10 @@
   "Warn.DltRecordSkipped": "已跳过 {0:N0} 条无法解码的损坏记录",
   "Warn.DltTruncated": "{0:N0} 条记录被截断",
   "Error.Load.DltDecodeFailed": "DLT 解码失败：记录损坏或不受支持（偏移 {0}）",
+  "Error.Load.NotFound": "文件不存在或不可读",
+  "Error.Load.UnsupportedFormat": "无法识别的日志格式",
+  "Error.Load.IoError": "读取文件失败（I/O 错误）",
+  "Error.Load.ProxyUnavailable": "文件代理不可用，无法装载",
   "Open.FileTypeLog": "日志文件 (*.log *.txt *.dlt)",
   "Open.FileTypeAll": "所有文件 (*.*)",
   "Menu.StatsCrash": "统计与崩溃…",
@@ -172,5 +181,6 @@
   "Stats.CrashTotal": "共 {0} 起崩溃",
   "Stats.CrashTruncated": "已截断：共 {0} 起崩溃，仅展示按文档行号升序的前 {1} 起",
   "Stats.KindUnknownCode": "{0}（编码 {1}）",
-  "Stats.TargetNotInScope": "该行不在当前结果集中"
+  "Stats.TargetNotInScope": "该行不在当前结果集中",
+  "Stats.QueryHandleUnsupported": "当前源不支持统计（需要聚合句柄）"
 }

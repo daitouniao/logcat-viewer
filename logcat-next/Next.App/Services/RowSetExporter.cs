@@ -105,7 +105,15 @@ internal sealed record RowExportResult(
     RowExportOutcome Outcome,
     long WrittenRows,
     string TargetPath,
-    string? Error = null);
+    string? Error = null,
+    string? ReasonKey = null);
+
+/// <summary>宿主可判定的导出失败原因键（呈现面用）：状态栏按键取本地化文案。</summary>
+internal static class ExportReasonKeys
+{
+    /// <summary>行区间取行不完整（源行数不足或取数中断）。</summary>
+    public const string IncompleteFetch = "Export.Reason.IncompleteFetch";
+}
 
 /// <summary>
 /// 行集合导出脚手架（design D1/D4）：输入升序不重叠行区间 + 逐段取行源 + 目标路径，
@@ -163,7 +171,8 @@ internal sealed class RowSetExporter(IExportFileGateway gateway)
                             .ConfigureAwait(false);
                         if (rows is null || rows.Length != count)
                         {
-                            failReason = "取数失败：行区间取行不完整";
+                            // 原因键化（design D2）：中文文案由呈现面按键取，导出器只携带键
+                            failReason = ExportReasonKeys.IncompleteFetch;
                             break;
                         }
                         foreach (var row in rows)
@@ -183,7 +192,7 @@ internal sealed class RowSetExporter(IExportFileGateway gateway)
             if (failReason is not null)
             {
                 // 流已释放再清理：Windows 上打开中的文件无法删除，临时文件清理须在 using 之后
-                return Fail(RowExportOutcome.Failed, written, targetPath, tempPath, failReason);
+                return Fail(RowExportOutcome.Failed, written, targetPath, tempPath, null, failReason);
             }
             // 提交：此后到达的取消不检查、不回退（完成判据 = 目标完成替换）
             gateway.Commit(tempPath, targetPath);
@@ -199,7 +208,7 @@ internal sealed class RowSetExporter(IExportFileGateway gateway)
         }
     }
 
-    RowExportResult Fail(RowExportOutcome outcome, long written, string targetPath, string tempPath, string? error)
+    RowExportResult Fail(RowExportOutcome outcome, long written, string targetPath, string tempPath, string? error, string? reasonKey = null)
     {
         try
         {
@@ -212,7 +221,7 @@ internal sealed class RowSetExporter(IExportFileGateway gateway)
         {
             // 清理失败不改变终态与错误口径
         }
-        return new RowExportResult(outcome, written, targetPath, error);
+        return new RowExportResult(outcome, written, targetPath, error, reasonKey);
     }
 }
 

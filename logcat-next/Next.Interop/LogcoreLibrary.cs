@@ -58,7 +58,7 @@ public static class LogcoreLibrary
         var full = Path.GetFullPath(path);
         if (!File.Exists(full))
         {
-            throw new LogcoreUnavailableException(MissingMessage(full));
+            throw new LogcoreUnavailableException(MissingMessage(full), full, LogcoreMissingReason.NotFound);
         }
         lock (Gate)
         {
@@ -82,7 +82,7 @@ public static class LogcoreLibrary
             var path = _explicitPath ?? ResolveDefault();
             if (!File.Exists(path))
             {
-                throw new LogcoreUnavailableException(MissingMessage(path));
+                throw new LogcoreUnavailableException(MissingMessage(path), path, LogcoreMissingReason.NotFound);
             }
             try
             {
@@ -90,11 +90,11 @@ public static class LogcoreLibrary
             }
             catch (BadImageFormatException e)
             {
-                throw new LogcoreUnavailableException($"logcore 原生库不是有效的 x64 DLL：{path}（{e.Message}）");
+                throw new LogcoreUnavailableException($"logcore 原生库不是有效的 x64 DLL：{path}（{e.Message}）", path, LogcoreMissingReason.InvalidFormat);
             }
             catch (DllNotFoundException e)
             {
-                throw new LogcoreUnavailableException($"logcore 原生库依赖缺失，无法装载：{path}（{e.Message}）");
+                throw new LogcoreUnavailableException($"logcore 原生库依赖缺失，无法装载：{path}（{e.Message}）", path, LogcoreMissingReason.DependencyMissing);
             }
             return _cache;
         }
@@ -143,10 +143,40 @@ public static class LogcoreLibrary
         $"（产物位于 logcore/target/<配置>/logcore.dll），或设置环境变量 LOGCORE_DLL 指向该文件。";
 }
 
-/// <summary>原生库缺失或导出不完整时抛出；消息含探测路径与缺失导出名。</summary>
+/// <summary>原生库缺失原因类别（呈现面用）：宿主按键取本地化文案，详情进诊断日志。</summary>
+public enum LogcoreMissingReason
+{
+    /// <summary>探测路径下没有原生库。</summary>
+    NotFound,
+
+    /// <summary>文件存在但不是有效的 x64 DLL。</summary>
+    InvalidFormat,
+
+    /// <summary>原生库依赖缺失，无法装载。</summary>
+    DependencyMissing,
+
+    /// <summary>必需导出缺失，原生库与绑定层版本不匹配。</summary>
+    ExportMismatch,
+}
+
+/// <summary>
+/// 原生库缺失或导出不完整时抛出；消息含探测路径与缺失导出名（供诊断日志），
+/// 呈现面使用 <see cref="ProbePath"/> 与 <see cref="Reason"/>，不直接呈现消息原文。
+/// </summary>
 public sealed class LogcoreUnavailableException : Exception
 {
-    public LogcoreUnavailableException(string message) : base(message) { }
+    public LogcoreUnavailableException(string message, string probePath, LogcoreMissingReason reason)
+        : base(message)
+    {
+        ProbePath = probePath;
+        Reason = reason;
+    }
+
+    /// <summary>探测的原生库路径（用户数据，可作呈现参数）。</summary>
+    public string ProbePath { get; }
+
+    /// <summary>缺失原因类别。</summary>
+    public LogcoreMissingReason Reason { get; }
 }
 
 /// <summary>进程级导出表。任一必需导出缺失即抛 <see cref="LogcoreUnavailableException"/>。</summary>
@@ -239,7 +269,7 @@ public sealed class Exports : IDisposable
         catch (EntryPointNotFoundException e)
         {
             NativeLibrary.Free(_library);
-            throw new LogcoreUnavailableException($"logcore.dll 缺少必需导出，原生库与绑定层版本不匹配：{e.Message}");
+            throw new LogcoreUnavailableException($"logcore.dll 缺少必需导出，原生库与绑定层版本不匹配：{e.Message}", path, LogcoreMissingReason.ExportMismatch);
         }
         catch
         {

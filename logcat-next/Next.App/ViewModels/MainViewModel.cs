@@ -698,7 +698,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (LogcoreUnavailableException e)
         {
-            await SetErrorAsync("Error.LogcoreMissing", e.Message);
+            // 组件缺失（design D2）：呈现面只带探测路径，开发者指引进诊断日志
+            StartupLog.Write("ERROR", $"logcore 原生库不可用：{e.Message}", e);
+            await SetErrorAsync("Error.LogcoreMissing", e.ProbePath);
         }
         catch (LogcoreException e)
         {
@@ -716,7 +718,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             else
             {
-                await SetErrorAsync("Error.LoadFailed", e.CodeName, e.Message);
+                // 已知码映射本地化说明（design D3）；未知码回退通用文案，码名与消息进诊断日志
+                var key = LoadFailureStatusKey(e.Code);
+                if (key == "Error.LoadFailed")
+                {
+                    StartupLog.Write("ERROR", $"装载失败：{e.CodeName} {e.Message}", e);
+                }
+                await SetErrorAsync(key);
             }
         }
         catch (Exception e)
@@ -841,13 +849,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception error)
         {
+            // 未知异常（design D2）：通用文案，原始消息进诊断日志，不直达状态栏。
+            // 已知类别经专用异常类型接入本通道（如后续复活取流路径须走结构化类别）。
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 UnhookCapture(controller);
                 controller.Dispose();
                 _capture = null;
                 SetCaptureState(CaptureState.Idle);
-                SetStatus("Status.CaptureFailed", error.Message);
+                StartupLog.Write("ERROR", $"采集启动失败：{error.Message}", error);
+                SetStatus("Status.CaptureFailedGeneric");
             });
         }
     }
@@ -1088,6 +1099,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             query = _openQueryForExport(FilterKeywords.BuildPayload([], markedOnly: true));
         }
+        catch (SourceNotLoadedException)
+        {
+            // 专属文案（design D4）：不透传内部异常消息
+            SetStatus("Export.NoSourceLoaded");
+            return;
+        }
         catch (Exception error)
         {
             SetStatus("Export.OpenQueryFailed", error.Message);
@@ -1204,7 +1221,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 SetStatus("Export.Cancelled", result.WrittenRows);
                 break;
             default:
-                SetStatus("Export.Failed", result.Error ?? "");
+                // 已登记原因按键取本地化说明（design D2）；环境类消息（I/O 等）原样作参数
+                SetStatus("Export.Failed", result.ReasonKey is not null ? _loc[result.ReasonKey] : result.Error ?? "");
                 break;
         }
     }
@@ -1269,7 +1287,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (session is null)
         {
             SetCaptureState(CaptureState.Idle);
-            SetStatus("Status.CaptureFailed", "采集会话不可用");
+            SetStatus("Status.CaptureSessionUnavailable");
             return;
         }
         var live = new LivePageProvider(session, controller.Rows);
@@ -1383,7 +1401,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         if (string.IsNullOrWhiteSpace(capturePath))
         {
             SetCaptureState(CaptureState.Failed);
-            SetStatus("Status.CaptureFailed", outcome.Error?.Message ?? "");
+            // 未知停止失败（design D2）：通用文案，原始消息进诊断日志
+            StartupLog.Write("ERROR", $"采集停止失败：{outcome.Error?.Message}", outcome.Error);
+            SetStatus("Status.CaptureStopFailed");
             return;
         }
         string? copy = null;
@@ -1682,7 +1702,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var query = (_openQueryForStats ?? OpenQueryFromSource)(json);
             return query is IQueryStatsSource stats
                 ? stats
-                : throw new InvalidOperationException("统计功能需要支持聚合的查询句柄");
+                : throw new QueryHandleUnsupportedException();
         });
         return new StatsPanelViewModel(
             _loc,
@@ -1813,6 +1833,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         await Dispatcher.UIThread.InvokeAsync(() => SetStatus(key, args));
     }
+
+    /// <summary>
+    /// 装载失败已知码 → 本地化键（design D3）；未登记码回退通用键（状态栏不呈现码名）。
+    /// 代理三码同组（文件代理不可用）；DLT 解码失败在调用点单独处理，不进此表。
+    /// </summary>
+    internal static string LoadFailureStatusKey(int code) => code switch
+    {
+        LogcoreErrorCodes.NotFound => "Error.Load.NotFound",
+        LogcoreErrorCodes.UnsupportedFormat => "Error.Load.UnsupportedFormat",
+        LogcoreErrorCodes.IoError => "Error.Load.IoError",
+        LogcoreErrorCodes.ProxyLaunchFailed
+            or LogcoreErrorCodes.ProxyDisconnect
+            or LogcoreErrorCodes.ProxyLaunchTimeout => "Error.Load.ProxyUnavailable",
+        _ => "Error.LoadFailed",
+    };
 
     /// <summary>装载开始：递增代次、清空进度并回到通用加载文案（design D8/D9）。</summary>
     internal long BeginLoad(string path)
@@ -1964,7 +1999,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             return captureSource.OpenQuery(filterJson);
         }
-        throw new InvalidOperationException("未装载日志源");
+        throw new SourceNotLoadedException();
     }
 
     void Raise([CallerMemberName] string? name = null) =>
