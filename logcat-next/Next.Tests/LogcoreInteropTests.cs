@@ -98,8 +98,8 @@ public class LogcoreInteropTests
     {
         var plain = PageDecodeTests.BuildPage(rowCount: 3);
         var marked = (byte[])plain.Clone();
-        marked[36 + 52 + 5] = 0x02;
-        marked[36 + 104 + 5] = 0x03;
+        marked[56 + 80 + 5] = 0x02;
+        marked[56 + 160 + 5] = 0x03;
         var rows = LogcorePageDecoder.Decode(marked);
         Assert.False(rows[0].IsMarked);
         Assert.True(rows[1].IsMarked);

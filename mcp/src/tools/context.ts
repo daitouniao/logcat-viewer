@@ -46,7 +46,9 @@ export const contextToolDescription =
   'near the first or last row the returned range shrinks instead of erroring. Returns rows in ' +
   'ascending line order (same row shape as "rows" except without the "marked" field; ' +
   'crash fields "crash" / "crashKind" / "exception" / "pkg" appear on crash rows only, ' +
-  'and a field that is not available is absent rather than null; message ' +
+  'and a field that is not available is absent rather than null; DLT documents omit ' +
+  '"pid"/"tid"/"tag" and carry "ecu" / "session" / "mcnt" / "noar" / "type" / "subtype" / ' +
+  '"apid" / "ctid" instead (null / 0 when a segment is missing); message ' +
   'text longer than the server limit is truncated and flagged) plus "anchor", the actual ' +
   '"windowStart"/"windowEnd" after ' +
   'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +

@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **dlt-full-columns**：DLT 十一列全链路。Rust UT 807 → **842**（+35，全在 core：DLT 规范行/元数据、页布局 v2、十一列列集与八个过滤维度；cabi 用例数不变，仅按 v2 页头/行宽更新断言）；Next.Tests 479 → **500**（+21：页 v2 解码、DLT 列渲染与双语列名、DLT 过滤条件/过滤行对齐、DLT 装载十一列）；MCP 184 → **221**（+37：页解码 v2、行记录 DLT 形状、描述面断言）。实测串行 Rust **core 842 / cabi 52**（2 ignored）、Next **500/500**、MCP **221/221**（引擎 e2e 启用）、主仓 en-US **932/932** 全绿；覆盖率未重采。
+>
 > 2026-12-05 **logcore-capture-marks**：Rust UT 807 → **817**（+10：`state` 1 条——采集三态七种标记操作逐态放行；`source_tests` 9 条——启动集合为空、已发布行数越界与未发布行拒绝、追加不改已标记行号、批量位读反映实时、采集查询页标记恒未标记、清空重开 / 失败丢弃、提升保留且不写 `.lcm`；同时把采集态「标记仍拒」的既有断言改为放行）。Next.Tests 474 → **479**（+5：`CaptureAvailabilityTests` 采集期标记可切换、仅看标记仍禁用、按实时标记位渲染、全量视图导航可用 / 过滤视图拒绝、提升后标记保留）。实测 Rust **817 passed**（2 ignored，已知跳过类别）、Next.Tests **479/479**、主仓 en-US **932/932** 全绿；MCP 未改动；覆盖率未重采。
 >
 > 2026-12-05 **next-ui-polish**：Next.Tests 457 → **474**（+17：`LogRowLevelColorTests` 3 条整行级别色决策与双主题 token；`CaptureSelectionPaintTests` 4 条页未就绪选中绘制决策；`RecentFilesMenuTests` 2 条显示上限 120 与规模上限不变；`SaveAsMenuPlacementTests` 3 条另存为 File 菜单绑定与工具栏零入口；`DevicePickerLayoutTests` 1 条设备列表宽度与右对齐；`CaptureFilterCountTests` 4 条采集切过滤计数复位、只增不减、Applied 不回写与文件视图边界）。实测 Next.Tests **474/474**、主仓 en-US **932/932** 全绿；覆盖率未重采。
@@ -782,8 +784,8 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **807/807**（串行，2026-12-05；`--workspace` 口径：core 761 + cabi 46，
-另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-05
+「串行口径 N 条」。本机实测：Rust UT **894/894**（串行，2026-12-06；`--workspace` 口径：core 842 + cabi 52，
+另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
 随主仓 en-US 全量复跑通过）。
 
 > 2026-12-05 **filter-scan-perf**：Rust UT 801 → **807**（+6，全在 core 的 `filter::tests`：

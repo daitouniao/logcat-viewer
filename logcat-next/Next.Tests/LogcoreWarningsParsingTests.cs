@@ -45,8 +45,15 @@ public class LogcoreWarningsParsingTests
     const string DltColumnsJson = """
         [
           {"id":"time","labelKey":"column.time","width":150},
+          {"id":"ecu","labelKey":"column.ecu","width":70},
+          {"id":"session","labelKey":"column.session","width":70},
+          {"id":"mcnt","labelKey":"column.mcnt","width":60},
+          {"id":"noar","labelKey":"column.noar","width":60},
+          {"id":"type","labelKey":"column.type","width":80},
+          {"id":"subtype","labelKey":"column.subtype","width":90},
+          {"id":"apid","labelKey":"column.apid","width":70},
+          {"id":"ctid","labelKey":"column.ctid","width":70},
           {"id":"level","labelKey":"column.level","width":90},
-          {"id":"tag","labelKey":"column.tag","width":160},
           {"id":"message","labelKey":"column.message","width":600}
         ]
         """;
@@ -57,8 +64,10 @@ public class LogcoreWarningsParsingTests
         var descriptor = Parse(DescriptorJson(DltColumnsJson, "[]"));
 
         Assert.Equal("Dlt", descriptor.Format);
-        Assert.Equal(4, descriptor.Columns.Count);
-        Assert.Equal(["time", "level", "tag", "message"], descriptor.Columns.Select(c => c.Id).ToArray());
+        Assert.Equal(11, descriptor.Columns.Count);
+        Assert.Equal(
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"],
+            descriptor.Columns.Select(c => c.Id).ToArray());
     }
 
     [Fact]

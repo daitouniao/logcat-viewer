@@ -166,14 +166,28 @@ fn decode_record(rec: &[u8]) -> Option<String> {
     let msbf = htyp & 0x02 != 0;
     let seconds = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
     let micros = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+    let ecu = trim_name(&rec[12..16]);
+    let mcnt = rec[17];
 
-    let mut pos = STORAGE_HEADER_BYTES + STD_HEADER_BYTES;
-    pos += extra_bytes(htyp);
+    let extra_start = STORAGE_HEADER_BYTES + STD_HEADER_BYTES;
+    let pos = extra_start + extra_bytes(htyp);
     let has_ueh = htyp & 0x01 != 0;
     let ueh_end = pos + if has_ueh { UEH_BYTES } else { 0 };
     if ueh_end > rec.len() {
         return None;
     }
+    // Session（SEID）取 WSID extra：WEID 存在时后移 4 字节；extra 字段为大端。
+    let session = if htyp & 0x08 != 0 {
+        let off = extra_start + if htyp & 0x04 != 0 { 4 } else { 0 };
+        Some(u32::from_be_bytes([
+            rec[off],
+            rec[off + 1],
+            rec[off + 2],
+            rec[off + 3],
+        ]))
+    } else {
+        None
+    };
     let payload = &rec[ueh_end..];
 
     let (verb, mstp, mtin, noar, apid, ctid) = if has_ueh {
@@ -216,7 +230,7 @@ fn decode_record(rec: &[u8]) -> Option<String> {
     };
 
     Some(format_line(
-        seconds, micros, &apid, &ctid, mstp, mtin, &message, has_ueh,
+        seconds, micros, &ecu, session, mcnt, noar, &apid, &ctid, mstp, mtin, &message, has_ueh,
     ))
 }
 
@@ -517,12 +531,17 @@ pub fn is_type_name(name: &str) -> bool {
     matches!(name, "log" | "app-trace" | "nw-trace" | "control")
 }
 
-/// 规范文本行组装：连字符日期 + 固定六位小数秒 + 方括号字段段 + 消息正文。
-/// 无扩展头时无 Tag 段与类型段（级别、Tag 列为空，正文即 payload hex）。
+/// 规范文本行组装：连字符日期 + 固定六位小数秒 + 八段固定前缀 + 消息正文。
+/// 八段顺序：ECU、Session、消息计数、Noar、APID、CTID、类型、子类型；缺失字段用 `-`，
+/// 无扩展头时 APID/CTID/类型/子类型均为 `-`、Noar 为 0。
 #[allow(clippy::too_many_arguments)]
 fn format_line(
     seconds: u32,
     micros: i32,
+    ecu: &str,
+    session: Option<u32>,
+    mcnt: u8,
+    noar: u8,
     apid: &str,
     ctid: &str,
     mstp: u8,
@@ -543,15 +562,22 @@ fn format_line(
         rem % 60,
         micros.max(0)
     );
-    if has_ueh {
-        // Tag 段（APID/CTID，缺省省略）+ 类型段 + 子类型段
-        if !apid.is_empty() || !ctid.is_empty() {
-            line.push_str(&format!(" [{}]", composite_tag(apid, ctid)));
-        }
-        line.push_str(&format!(" [{}] [{}] ", mstp_name(mstp), mtin_name(mstp, mtin)));
+    let dash = "-";
+    let ecu_seg = if ecu.is_empty() { dash } else { ecu };
+    let session_seg = session.map(|v| v.to_string()).unwrap_or_else(|| dash.to_string());
+    let noar = if has_ueh { noar } else { 0 };
+    let apid_seg = if apid.is_empty() { dash } else { apid };
+    let ctid_seg = if ctid.is_empty() { dash } else { ctid };
+    let type_seg = if has_ueh { mstp_name(mstp) } else { dash.to_string() };
+    let subtype_seg = if has_ueh {
+        mtin_name(mstp, mtin)
     } else {
-        line.push(' ');
-    }
+        dash.to_string()
+    };
+    line.push_str(&format!(
+        " [{}] [{}] [{}] [{}] [{}] [{}] [{}] [{}] ",
+        ecu_seg, session_seg, mcnt, noar, apid_seg, ctid_seg, type_seg, subtype_seg
+    ));
     line.push_str(&escape_newlines(message));
     line
 }

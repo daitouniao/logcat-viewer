@@ -53,6 +53,22 @@ pub struct FilterExpr {
     #[serde(default)]
     pub tags: Option<TagFilter>,
     #[serde(default)]
+    pub ecus: Option<TagFilter>,
+    #[serde(default)]
+    pub types: Option<TagFilter>,
+    #[serde(default)]
+    pub subtypes: Option<TagFilter>,
+    #[serde(default)]
+    pub apids: Option<TagFilter>,
+    #[serde(default)]
+    pub ctids: Option<TagFilter>,
+    #[serde(default)]
+    pub sessions: Option<NumFilter>,
+    #[serde(default)]
+    pub message_counters: Option<NumFilter>,
+    #[serde(default)]
+    pub noars: Option<NumFilter>,
+    #[serde(default)]
     pub msg: Option<MsgFilter>,
     #[serde(default)]
     pub marked_only: Option<bool>,
@@ -97,6 +113,15 @@ pub struct TagFilter {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NumFilter {
+    #[serde(default)]
+    pub values: Vec<i64>,
+    #[serde(default)]
+    pub exclude: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MsgFilter {
     #[serde(default)]
     pub values: Vec<String>,
@@ -129,6 +154,14 @@ pub struct CompiledFilter {
     pids: Option<(HashSet<i32>, bool)>,
     tids: Option<(HashSet<i32>, bool)>,
     tags: Option<CompiledTag>,
+    ecus: Option<CompiledTag>,
+    types: Option<CompiledTag>,
+    subtypes: Option<CompiledTag>,
+    apids: Option<CompiledTag>,
+    ctids: Option<CompiledTag>,
+    sessions: Option<(HashSet<i64>, bool)>,
+    message_counters: Option<(HashSet<i64>, bool)>,
+    noars: Option<(HashSet<i64>, bool)>,
     msg: Option<CompiledMsg>,
     marked_only: bool,
     crash_kinds: Option<[bool; 4]>,
@@ -273,6 +306,29 @@ impl FilterExpr {
                 return Err(CoreError::invalid_arg("tags.values"));
             }
         }
+        for (name, dim) in [
+            ("ecus", &self.ecus),
+            ("types", &self.types),
+            ("subtypes", &self.subtypes),
+            ("apids", &self.apids),
+            ("ctids", &self.ctids),
+        ] {
+            if let Some(filter) = dim {
+                validate_string_dim(name, filter)?;
+            }
+        }
+        for (name, dim) in [
+            ("sessions", &self.sessions),
+            ("messageCounters", &self.message_counters),
+            ("noars", &self.noars),
+        ] {
+            if let Some(filter) = dim {
+                let upper: i64 = if name == "sessions" { u32::MAX as i64 } else { 255 };
+                if filter.values.iter().any(|&v| v < 0 || v > upper) {
+                    return Err(CoreError::invalid_arg(&format!("{name}.values")));
+                }
+            }
+        }
         if let Some(msg) = &self.msg {
             if let Some(mode) = msg.mode.as_deref() {
                 if mode != "substring" && mode != "regex" {
@@ -310,6 +366,14 @@ impl FilterExpr {
             && self.pids.as_ref().map_or(true, |pids| pids.values.is_empty())
             && self.tids.as_ref().map_or(true, |tids| tids.values.is_empty())
             && self.tags.as_ref().map_or(true, |tags| tags.values.is_empty())
+            && self.ecus.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.types.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.subtypes.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.apids.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.ctids.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.sessions.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.message_counters.as_ref().map_or(true, |f| f.values.is_empty())
+            && self.noars.as_ref().map_or(true, |f| f.values.is_empty())
             && self.msg.as_ref().map_or(true, |msg| msg.values.is_empty())
             && self.marked_only != Some(true)
             && self.crash_kinds.as_ref().map_or(true, Vec::is_empty)
@@ -362,23 +426,15 @@ impl FilterExpr {
                 ))
             }
         });
-        let tags = self.tags.as_ref().and_then(|tags| {
-            if tags.values.is_empty() {
-                return None;
-            }
-            let values = if tags.case {
-                tags.values.clone()
-            } else {
-                tags.values.iter().map(|value| value.to_lowercase()).collect()
-            };
-            Some(CompiledTag {
-                values,
-                match_mode: parse_match_mode(tags.match_mode.as_deref()),
-                op: parse_bool_op(tags.op.as_deref(), BoolOp::Or),
-                case: tags.case,
-                exclude: tags.exclude,
-            })
-        });
+        let tags = compile_string_dim(self.tags.as_ref());
+        let ecus = compile_string_dim(self.ecus.as_ref());
+        let types = compile_string_dim(self.types.as_ref());
+        let subtypes = compile_string_dim(self.subtypes.as_ref());
+        let apids = compile_string_dim(self.apids.as_ref());
+        let ctids = compile_string_dim(self.ctids.as_ref());
+        let sessions = compile_num_dim(self.sessions.as_ref());
+        let message_counters = compile_num_dim(self.message_counters.as_ref());
+        let noars = compile_num_dim(self.noars.as_ref());
         let msg = match &self.msg {
             Some(msg) if !msg.values.is_empty() => Some(compile_msg(msg)?),
             _ => None,
@@ -400,6 +456,14 @@ impl FilterExpr {
             pids,
             tids,
             tags,
+            ecus,
+            types,
+            subtypes,
+            apids,
+            ctids,
+            sessions,
+            message_counters,
+            noars,
             msg,
             marked_only: self.marked_only == Some(true),
             crash_kinds,
@@ -415,6 +479,14 @@ impl CompiledFilter {
             && self.pids.is_none()
             && self.tids.is_none()
             && self.tags.is_none()
+            && self.ecus.is_none()
+            && self.types.is_none()
+            && self.subtypes.is_none()
+            && self.apids.is_none()
+            && self.ctids.is_none()
+            && self.sessions.is_none()
+            && self.message_counters.is_none()
+            && self.noars.is_none()
             && self.msg.is_none()
             && !self.marked_only
             && self.crash_kinds.is_none()
@@ -720,6 +792,51 @@ fn substr_invalid(reason: &str, index: Option<usize>) -> CoreError {
     }
 }
 
+/// 字符串维度校验（与 tags 同口径：match 仅 exact/substring，op 仅 and/or，值非空）。
+fn validate_string_dim(name: &str, filter: &TagFilter) -> CoreResult<()> {
+    if let Some(mode) = filter.match_mode.as_deref() {
+        if mode != "substring" && mode != "exact" {
+            return Err(CoreError::invalid_arg(&format!("{name}.match")));
+        }
+    }
+    if let Some(op) = filter.op.as_deref() {
+        if op != "and" && op != "or" {
+            return Err(CoreError::invalid_arg(&format!("{name}.op")));
+        }
+    }
+    if filter.values.iter().any(String::is_empty) {
+        return Err(CoreError::invalid_arg(&format!("{name}.values")));
+    }
+    Ok(())
+}
+
+fn compile_string_dim(filter: Option<&TagFilter>) -> Option<CompiledTag> {
+    let filter = filter?;
+    if filter.values.is_empty() {
+        return None;
+    }
+    let values = if filter.case {
+        filter.values.clone()
+    } else {
+        filter.values.iter().map(|value| value.to_lowercase()).collect()
+    };
+    Some(CompiledTag {
+        values,
+        match_mode: parse_match_mode(filter.match_mode.as_deref()),
+        op: parse_bool_op(filter.op.as_deref(), BoolOp::Or),
+        case: filter.case,
+        exclude: filter.exclude,
+    })
+}
+
+fn compile_num_dim(filter: Option<&NumFilter>) -> Option<(HashSet<i64>, bool)> {
+    let filter = filter?;
+    if filter.values.is_empty() {
+        return None;
+    }
+    Some((filter.values.iter().copied().collect(), filter.exclude))
+}
+
 fn parse_match_mode(value: Option<&str>) -> MatchMode {
     match value {
         Some("exact") => MatchMode::Exact,
@@ -785,8 +902,7 @@ fn contains_folded(body: &[u8], needle: &[u8]) -> bool {
     contains_bytes(folded.as_bytes(), needle)
 }
 
-/// 结构化条件预筛：类别、排除、tag、标记；正文条件由调用方按各自路径回读。
-#[allow(clippy::too_many_arguments)]
+/// 结构化条件预筛：类别、排除、tag、标记、DLT 头部字段；正文条件由调用方按各自路径回读。
 fn precheck(
     filter: &CompiledFilter,
     doc_row: u32,
@@ -795,21 +911,20 @@ fn precheck(
     pid: i32,
     tid: i32,
     tag_id: i32,
-    tag_hits: Option<&HashSet<i32>>,
-    marked_snapshot: Option<&HashSet<u32>>,
-    crash_hits: Option<&HashSet<u32>>,
+    prescreen: &Prescreen,
+    dlt: Option<(&crate::sidecar::DltMeta, usize)>,
 ) -> bool {
     if let Some(levels) = &filter.levels {
         if !levels.get(level as usize).copied().unwrap_or(false) {
             return false;
         }
     }
-    if let Some(marked) = marked_snapshot {
+    if let Some(marked) = prescreen.marked {
         if !marked.contains(&doc_row) {
             return false;
         }
     }
-    if let Some(hits) = crash_hits {
+    if let Some(hits) = prescreen.crash {
         if !hits.contains(&doc_row) {
             return false;
         }
@@ -829,13 +944,86 @@ fn precheck(
             return false;
         }
     }
-    if let (Some(tag), Some(hits)) = (&filter.tags, tag_hits) {
+    if let (Some(tag), Some(hits)) = (&filter.tags, prescreen.tag_hits) {
         let hit = tag_id >= 0 && hits.contains(&tag_id);
         if hit == tag.exclude {
             return false;
         }
     }
+    // DLT 字符串维度：非 DLT 行视为无值（exclude 时通过）
+    if let Some(dim) = &filter.ecus {
+        let hit = dlt_row_id(dlt, |m, i| m.ecu_ids.get(i).copied())
+            .zip(prescreen.ecus)
+            .is_some_and(|(id, hits)| id >= 0 && hits.contains(&id));
+        if hit == dim.exclude {
+            return false;
+        }
+    }
+    if let Some(dim) = &filter.types {
+        let hit = dlt_row_id(dlt, |m, i| m.type_ids.get(i).copied())
+            .zip(prescreen.types)
+            .is_some_and(|(id, hits)| id >= 0 && hits.contains(&id));
+        if hit == dim.exclude {
+            return false;
+        }
+    }
+    if let Some(dim) = &filter.subtypes {
+        let hit = dlt_row_id(dlt, |m, i| m.subtype_ids.get(i).copied())
+            .zip(prescreen.subtypes)
+            .is_some_and(|(id, hits)| id >= 0 && hits.contains(&id));
+        if hit == dim.exclude {
+            return false;
+        }
+    }
+    if let Some(dim) = &filter.apids {
+        let hit = dlt_row_id(dlt, |m, i| m.apid_ids.get(i).copied())
+            .zip(prescreen.apids)
+            .is_some_and(|(id, hits)| id >= 0 && hits.contains(&id));
+        if hit == dim.exclude {
+            return false;
+        }
+    }
+    if let Some(dim) = &filter.ctids {
+        let hit = dlt_row_id(dlt, |m, i| m.ctid_ids.get(i).copied())
+            .zip(prescreen.ctids)
+            .is_some_and(|(id, hits)| id >= 0 && hits.contains(&id));
+        if hit == dim.exclude {
+            return false;
+        }
+    }
+    // 数值维度：会话缺失按无值处理；消息计数 / Noar 零是有效值
+    if let Some((values, exclude)) = &filter.sessions {
+        let hit = dlt.is_some_and(|(m, i)| {
+            m.has_session.get(i).copied().unwrap_or(false)
+                && values.contains(&(m.sessions.get(i).copied().unwrap_or(0) as i64))
+        });
+        if hit == *exclude {
+            return false;
+        }
+    }
+    if let Some((values, exclude)) = &filter.message_counters {
+        let hit = dlt.is_some_and(|(m, i)| {
+            values.contains(&(m.mcnts.get(i).copied().unwrap_or(0) as i64))
+        });
+        if hit == *exclude {
+            return false;
+        }
+    }
+    if let Some((values, exclude)) = &filter.noars {
+        let hit =
+            dlt.is_some_and(|(m, i)| values.contains(&(m.noars.get(i).copied().unwrap_or(0) as i64)));
+        if hit == *exclude {
+            return false;
+        }
+    }
     true
+}
+
+fn dlt_row_id(
+    dlt: Option<(&crate::sidecar::DltMeta, usize)>,
+    get: impl Fn(&crate::sidecar::DltMeta, usize) -> Option<i32>,
+) -> Option<i32> {
+    dlt.and_then(|(meta, row)| get(meta, row))
 }
 
 struct LiveScanContext<'a> {
@@ -910,6 +1098,11 @@ fn scan_live_from_with_threads(
         tag_hits: tag_hits.as_ref(),
         marked: None,
         crash: None,
+        ecus: None,
+        types: None,
+        subtypes: None,
+        apids: None,
+        ctids: None,
     };
     let thread_count = desired_threads(filter, (total_rows - start) as usize, threads);
     if thread_count <= 1 {
@@ -971,9 +1164,8 @@ fn scan_live_range(
                 pid,
                 tid,
                 tag_id,
-                prescreen.tag_hits,
-                prescreen.marked,
-                prescreen.crash,
+                prescreen,
+                None,
             ) {
                 continue;
             }
@@ -1116,6 +1308,13 @@ fn scan_inner_with_threads(
         .tags
         .as_ref()
         .map(|tag| tag.hit_ids(&payload.tags));
+    // DLT 字符串维度命中集合；无 DLT 元数据时保持 None（条件视为无值）
+    let dlt_meta = payload.dlt.as_ref();
+    let ecu_hits = dlt_meta.and_then(|m| filter.ecus.as_ref().map(|f| f.hit_ids(&m.ecus)));
+    let type_hits = dlt_meta.and_then(|m| filter.types.as_ref().map(|f| f.hit_ids(&m.types)));
+    let subtype_hits = dlt_meta.and_then(|m| filter.subtypes.as_ref().map(|f| f.hit_ids(&m.subtypes)));
+    let apid_hits = dlt_meta.and_then(|m| filter.apids.as_ref().map(|f| f.hit_ids(&m.apids)));
+    let ctid_hits = dlt_meta.and_then(|m| filter.ctids.as_ref().map(|f| f.hit_ids(&m.ctids)));
     let context = FileScanContext {
         payload,
         file,
@@ -1127,6 +1326,11 @@ fn scan_inner_with_threads(
         tag_hits: tag_hits.as_ref(),
         marked: marked_snapshot.as_ref(),
         crash: crash_hits.as_ref(),
+        ecus: ecu_hits.as_ref(),
+        types: type_hits.as_ref(),
+        subtypes: subtype_hits.as_ref(),
+        apids: apid_hits.as_ref(),
+        ctids: ctid_hits.as_ref(),
     };
     let thread_count = desired_threads(filter, row_count, threads);
     let rows = if thread_count <= 1 {
@@ -1150,6 +1354,11 @@ struct Prescreen<'a> {
     tag_hits: Option<&'a HashSet<i32>>,
     marked: Option<&'a HashSet<u32>>,
     crash: Option<&'a HashSet<u32>>,
+    ecus: Option<&'a HashSet<i32>>,
+    types: Option<&'a HashSet<i32>>,
+    subtypes: Option<&'a HashSet<i32>>,
+    apids: Option<&'a HashSet<i32>>,
+    ctids: Option<&'a HashSet<i32>>,
 }
 
 /// 并行门控：正文条件存在且非恒真，或启用了时间区间（需回读行首）时并行；
@@ -1232,9 +1441,8 @@ fn scan_file_range(
             pid,
             tid,
             tag_id,
-            prescreen.tag_hits,
-            prescreen.marked,
-            prescreen.crash,
+            prescreen,
+            payload.dlt.as_ref().map(|m| (m, row)),
         ) {
             continue;
         }
@@ -3482,6 +3690,132 @@ mod tests {
                 .unwrap();
             assert_eq!(rows(&hits), serial, "threads={threads}");
         }
+    }
+
+    fn dlt_payload() -> Payload {
+        let data = lines_data(&[
+            "2026-10-13 08:00:00.000000 [MGUL] [7] [77] [1] [MON] [CPUS] [log] [error] body1",
+            "2026-10-13 08:00:01.000000 [MGUL] [8] [78] [0] [-] [-] [-] [-] body2",
+            "2026-10-13 08:00:02.000000 [QNX] [-] [79] [2] [APP] [CTX] [log] [info] body3",
+        ]);
+        parse_bytes(&data)
+    }
+
+    #[test]
+    fn dlt_filter_expr_parsing() {
+        let parsed = expr(
+            r#"{
+                "ecus":{"values":["MGUL"],"match":"exact","op":"and","case":true,"exclude":false},
+                "types":{"values":["log"]},
+                "subtypes":{"values":["error"]},
+                "apids":{"values":["MON"]},
+                "ctids":{"values":["CPUS"]},
+                "sessions":{"values":[7],"exclude":true},
+                "messageCounters":{"values":[77]},
+                "noars":{"values":[1]}
+            }"#,
+        );
+        assert_eq!(parsed.ecus.as_ref().unwrap().values, vec!["MGUL"]);
+        assert_eq!(parsed.ecus.as_ref().unwrap().match_mode.as_deref(), Some("exact"));
+        assert_eq!(parsed.types.as_ref().unwrap().values, vec!["log"]);
+        assert_eq!(parsed.subtypes.as_ref().unwrap().values, vec!["error"]);
+        assert_eq!(parsed.apids.as_ref().unwrap().values, vec!["MON"]);
+        assert_eq!(parsed.ctids.as_ref().unwrap().values, vec!["CPUS"]);
+        assert_eq!(parsed.sessions.as_ref().unwrap().values, vec![7]);
+        assert!(parsed.sessions.as_ref().unwrap().exclude);
+        assert_eq!(parsed.message_counters.as_ref().unwrap().values, vec![77]);
+        assert_eq!(parsed.noars.as_ref().unwrap().values, vec![1]);
+    }
+
+    #[test]
+    fn filter_negative_dlt_numeric_rejected() {
+        assert_invalid(r#"{"ecus":{"values":["A"],"match":"prefix"}}"#, "ecus.match");
+        assert_invalid(r#"{"types":{"values":["log"],"op":"xor"}}"#, "types.op");
+        assert_invalid(r#"{"apids":{"values":[""]}}"#, "apids.values");
+        assert_invalid(r#"{"sessions":{"values":[-1]}}"#, "sessions.values");
+        assert_invalid(r#"{"messageCounters":{"values":[256]}}"#, "messageCounters.values");
+        assert_invalid(r#"{"noars":{"values":[-2]}}"#, "noars.values");
+    }
+
+    #[test]
+    fn filter_ecu_substring() {
+        let payload = dlt_payload();
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"ecus":{"values":["MGUL"]}}"#))), vec![0, 1]);
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"types":{"values":["log"]}}"#))), vec![0, 2]);
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"subtypes":{"values":["error"]}}"#))), vec![0]);
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"apids":{"values":["MON"]}}"#))), vec![0]);
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"ctids":{"values":["CTX"]}}"#))), vec![2]);
+        // 子串与大小写折叠沿用 tags 口径
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"ecus":{"values":["gul"],"match":"substring"}}"#))),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn filter_apid_exact() {
+        let payload = dlt_payload();
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"apids":{"values":["MON"],"match":"exact"}}"#))), vec![0]);
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"apids":{"values":["AP"],"match":"exact"}}"#))), Vec::<u32>::new());
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"apids":{"values":["MON"],"match":"exact","exclude":true}}"#))),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn filter_session_set() {
+        let payload = dlt_payload();
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"sessions":{"values":[7]}}"#))), vec![0]);
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"messageCounters":{"values":[77,79]}}"#))),
+            vec![0, 2]
+        );
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"noars":{"values":[0]}}"#))), vec![1]);
+    }
+
+    #[test]
+    fn dlt_filter_zero_values_valid() {
+        let payload = dlt_payload();
+        // 零是有效值：noar=0 命中无扩展头的行
+        assert_eq!(rows(&scan_cols(&payload, &compile(r#"{"noars":{"values":[0]}}"#))), vec![1]);
+        // 会话缺失与零值区分：sessions [0] 不命中
+        assert!(rows(&scan_cols(&payload, &compile(r#"{"sessions":{"values":[0]}}"#))).is_empty());
+        assert!(rows(&scan_cols(&payload, &compile(r#"{"messageCounters":{"values":[0]}}"#))).is_empty());
+    }
+
+    #[test]
+    fn filter_missing_dlt_field() {
+        let payload = dlt_payload();
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"apids":{"values":["MON"],"exclude":true}}"#))),
+            vec![1, 2]
+        );
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"sessions":{"values":[7],"exclude":true}}"#))),
+            vec![1, 2]
+        );
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"noars":{"values":[1],"exclude":true}}"#))),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn logcat_payload_dlt_conditions_no_match() {
+        let payload = tag_payload(&["Tag"], &[0, 0]);
+        // 非 DLT 行：字符串维度无值，exclude 时通过
+        assert!(rows(&scan_cols(&payload, &compile(r#"{"ecus":{"values":["MGUL"]}}"#))).is_empty());
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"ecus":{"values":["MGUL"],"exclude":true}}"#))),
+            vec![0, 1]
+        );
+        // 数值维度：零不算命中（无 DLT 列）
+        assert!(rows(&scan_cols(&payload, &compile(r#"{"noars":{"values":[0]}}"#))).is_empty());
+        assert_eq!(
+            rows(&scan_cols(&payload, &compile(r#"{"noars":{"values":[0],"exclude":true}}"#))),
+            vec![0, 1]
+        );
     }
 
     #[path = "../../filter_regex_tests.rs"]

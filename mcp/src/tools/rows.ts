@@ -19,9 +19,12 @@ export const rowSchema = z
     /** 行号（1 基，与文档总行数口径一致）。 */
     line: z.number().int().nonnegative(),
     level: z.number().int(),
-    pid: z.number().int(),
-    tid: z.number().int(),
-    tag: z.union([z.null(), z.string()]),
+    /** logcat 专属；DLT 文档省略。 */
+    pid: z.number().int().optional(),
+    /** logcat 专属；DLT 文档省略。 */
+    tid: z.number().int().optional(),
+    /** logcat 专属；DLT 文档省略。 */
+    tag: z.union([z.null(), z.string()]).optional(),
     text: z.string(),
     /** 该行在当前文档中的标记状态（含文档打开时从侧车恢复的标记）。 */
     marked: z.boolean(),
@@ -36,6 +39,22 @@ export const rowSchema = z
     exception: z.string().optional(),
     /** 包名；不可得时该字段缺省，不以空值占位。 */
     pkg: z.string().optional(),
+    /** DLT 存储头 ECU；仅 DLT 文档的行携带，缺失为 null。 */
+    ecu: z.union([z.null(), z.string()]).optional(),
+    /** DLT 会话号；仅 DLT 文档的行携带，缺失为 null（0 是有效会话号）。 */
+    session: z.union([z.null(), z.number().int()]).optional(),
+    /** DLT 消息计数（DLT 行恒有，缺失为 0）。 */
+    mcnt: z.number().int().optional(),
+    /** DLT Noar（DLT 行恒有，缺失为 0）。 */
+    noar: z.number().int().optional(),
+    /** DLT 消息类型名；仅 DLT 文档的行携带，缺失为 null。 */
+    type: z.union([z.null(), z.string()]).optional(),
+    /** DLT 消息子类型名；仅 DLT 文档的行携带，缺失为 null。 */
+    subtype: z.union([z.null(), z.string()]).optional(),
+    /** DLT 应用标识；仅 DLT 文档的行携带，缺失为 null。 */
+    apid: z.union([z.null(), z.string()]).optional(),
+    /** DLT 上下文标识；仅 DLT 文档的行携带，缺失为 null。 */
+    ctid: z.union([z.null(), z.string()]).optional(),
   })
   .passthrough();
 
@@ -87,7 +106,8 @@ export const rowsToolDescription =
   'returns the page of rows immediately before that line, in ascending order — useful for ' +
   'stepping backwards through a filtered hit set. With "filter" (same column-keyed shape as ' +
   '"search", including regex mode and "markedOnly"; the column value ranges are the same as ' +
-  'in "search" — levels 1–7, minutes 0–59, crash kinds 0–3 — and out-of-range values are ' +
+  'in "search" — levels 1–7, minutes 0–59, crash kinds 0–3, sessions 0–4294967295, message ' +
+  'counters / noars 0–255 — and out-of-range values are ' +
   'rejected as invalid arguments): pages over matching rows only, plus ' +
   '"hitCount" (total matches) — combine with "search" to count first, then page through ' +
   'hits by line number in either direction. "markedOnly": true matches rows marked in the ' +
@@ -103,7 +123,11 @@ export const rowsToolDescription =
   'for a kind the engine does not cover) together with "crashKind" (the engine\'s numeric ' +
   'code for that kind), plus "exception" and "pkg" when they are available; a non-crash ' +
   'row carries none of these four fields, and a field that is not available is absent ' +
-  'rather than null. Message text longer than the server ' +
+  'rather than null. In DLT documents rows omit "pid"/"tid"/"tag" and carry the DLT header ' +
+  'fields "ecu", "session", "mcnt", "noar", "type", "subtype", "apid" and "ctid" instead — ' +
+  '"session" may be 0, which is a valid id; missing segments are null (or 0 for "mcnt"/' +
+  '"noar"). Non-DLT documents keep the logcat row shape without these eight fields. ' +
+  'Message text longer than the server ' +
   'limit is truncated and flagged ("truncated": true with "originalLength"). To read the ' +
   'surrounding lines of a specific hit, prefer the "context" tool; to write a hit set to a ' +
   'file when it is too large to page, use "export". Page size defaults to ' +

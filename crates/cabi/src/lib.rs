@@ -1183,7 +1183,7 @@ mod tests {
     }
 
     fn header_rows(ptr: *const u8) -> u32 {
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, 36) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, 56) };
         assert_eq!(&bytes[..4], b"LPAG");
         u32::from_le_bytes(bytes[8..12].try_into().unwrap())
     }
@@ -1222,7 +1222,7 @@ mod tests {
 
     fn doc_row_at(ptr: *const u8, len: usize, record: usize) -> u32 {
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let at = 36 + record * 52;
+        let at = 56 + record * 80;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
     }
 
@@ -1290,7 +1290,7 @@ mod tests {
         let handle = loaded_handle(&req);
         let (code, ptr, len) = page_call(handle, 3, 5);
         assert_eq!(code, OK);
-        assert_eq!(len, 36);
+        assert_eq!(len, 56);
         assert_eq!(header_rows(ptr), 0);
         logcore_free_page(ptr, len);
         assert_eq!(logcore_close(handle), OK);
@@ -1304,7 +1304,7 @@ mod tests {
         let handle = loaded_handle(&req);
         let (code, ptr, len) = page_call(handle, 0, 0);
         assert_eq!(code, OK);
-        assert_eq!(len, 36);
+        assert_eq!(len, 56);
         assert_eq!(header_rows(ptr), 0);
         logcore_free_page(ptr, len);
         assert_eq!(logcore_close(handle), OK);
@@ -1400,7 +1400,7 @@ mod tests {
         let handle = loaded_handle(&req);
         let (code, ptr, len) = page_call(handle, i64::MAX, 5);
         assert_eq!(code, OK, "起点饱和后为空页而非溢出");
-        assert_eq!(len, 36);
+        assert_eq!(len, 56);
         assert_eq!(header_rows(ptr), 0);
         logcore_free_page(ptr, len);
         assert_eq!(logcore_close(handle), OK);
@@ -1410,7 +1410,7 @@ mod tests {
     #[test]
     fn cabi_free_page_null_safe() {
         logcore_free_page(std::ptr::null_mut(), 0);
-        logcore_free_page(std::ptr::null_mut(), 36);
+        logcore_free_page(std::ptr::null_mut(), 56);
     }
 
     #[test]

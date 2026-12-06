@@ -46,9 +46,11 @@ export const exportToolDescription =
   'raw record text followed by a newline, in ascending document order — byte-identical to ' +
   'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
-  'tags/pids/tids/levels/minutes, markedOnly, and crashKinds — a numeric array of crash ' +
-  'kinds 0–3: Java, Native, ANR, Tombstone; the valid values are levels 1–7, minutes 0–59 ' +
-  'and crash kinds 0–3, and out-of-range values are rejected as invalid arguments). If ' +
+  'tags/pids/tids/levels/minutes, markedOnly, crashKinds — a numeric array of crash ' +
+  'kinds 0–3: Java, Native, ANR, Tombstone, and the DLT dimensions ecus/types/subtypes/' +
+  'apids/ctids plus sessions/messageCounters/noars; the valid values are levels 1–7, ' +
+  'minutes 0–59, crash kinds 0–3, sessions 0–4294967295 and message counters / noars ' +
+  '0–255, and out-of-range values are rejected as invalid arguments). If ' +
   '"filter" is omitted or empty the WHOLE ' +
   'document is exported — unlike "search"/"rows", an empty condition is intentional here, ' +
   'not rejected. An empty result set (0 matching rows, e.g. "markedOnly": true when the ' +

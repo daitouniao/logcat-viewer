@@ -62,7 +62,16 @@ public partial class MainWindow : Window
             ["tid"] = HeaderTid,
             ["level"] = HeaderLevel,
             ["tag"] = HeaderTag,
+            ["ecu"] = HeaderEcu,
+            ["session"] = HeaderSession,
+            ["mcnt"] = HeaderMcnt,
+            ["noar"] = HeaderNoar,
+            ["type"] = HeaderType,
+            ["subtype"] = HeaderSubtype,
+            ["apid"] = HeaderApid,
+            ["ctid"] = HeaderCtid,
         };
+        RefreshHeaderTexts();
         Canvas.Layout = _layout;
         BuildSeparators();
         LayoutHeader();
@@ -92,7 +101,8 @@ public partial class MainWindow : Window
         FilterRow.SizeChanged += (_, _) => LayoutFilterRow();
         KeyDown += OnKeyDown;
         // 输入框内的回车 / Esc 走隧道阶段先于文本框处理；输入法组合期间不触发（design D10）
-        foreach (var box in new[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox })
+        foreach (var box in new[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox,
+                     EcuBox, SessionBox, McntBox, NoarBox, TypeBox, SubtypeBox, ApidBox, CtidBox })
         {
             box.AddHandler(KeyDownEvent, OnConditionKeyDown, RoutingStrategies.Tunnel);
             box.TextInput += (_, _) => _vm.AutoApplySuspended = false;
@@ -144,6 +154,27 @@ public partial class MainWindow : Window
         LayoutHeader();
     }
 
+    /// <summary>表头文案按本地化资源刷新（语言切换后同批更新，spec 列集与列序随源格式）。</summary>
+    void RefreshHeaderTexts()
+    {
+        var loc = LocalizationService.Instance;
+        HeaderNum.Text = "#";
+        HeaderTime.Text = loc["column.time"];
+        HeaderPid.Text = loc["column.pid"];
+        HeaderTid.Text = loc["column.tid"];
+        HeaderLevel.Text = loc["column.level"];
+        HeaderTag.Text = loc["column.tag"];
+        HeaderEcu.Text = loc["column.ecu"];
+        HeaderSession.Text = loc["column.session"];
+        HeaderMcnt.Text = loc["column.mcnt"];
+        HeaderNoar.Text = loc["column.noar"];
+        HeaderType.Text = loc["column.type"];
+        HeaderSubtype.Text = loc["column.subtype"];
+        HeaderApid.Text = loc["column.apid"];
+        HeaderCtid.Text = loc["column.ctid"];
+        HeaderMessage.Text = loc["column.message"];
+    }
+
     void OnLayoutWidthChanged(object? sender, EventArgs e) => LayoutHeader();
 
     /// <summary>表头与分隔线位置取自 ColumnLayout，与自绘列起点同源（design D1）；
@@ -189,6 +220,14 @@ public partial class MainWindow : Window
         PlaceDimensionBox(TidBox, "tid");
         PlaceDimensionBox(LevelButton, "level");
         PlaceDimensionBox(TagBox, "tag");
+        PlaceDimensionBox(EcuBox, "ecu");
+        PlaceDimensionBox(SessionBox, "session");
+        PlaceDimensionBox(McntBox, "mcnt");
+        PlaceDimensionBox(NoarBox, "noar");
+        PlaceDimensionBox(TypeBox, "type");
+        PlaceDimensionBox(SubtypeBox, "subtype");
+        PlaceDimensionBox(ApidBox, "apid");
+        PlaceDimensionBox(CtidBox, "ctid");
         var messageIndex = _layout.ColumnCount - 1;
         PlaceBox(FilterBox, messageIndex, FilterRowLayout.ComputeInputWidth(
             available,
@@ -357,6 +396,14 @@ public partial class MainWindow : Window
         SetInvalid(PidBox, field == FilterField.Pid);
         SetInvalid(TidBox, field == FilterField.Tid);
         SetInvalid(MinuteBox, field == FilterField.Minute);
+        SetInvalid(EcuBox, field == FilterField.Ecu);
+        SetInvalid(SessionBox, field == FilterField.Session);
+        SetInvalid(McntBox, field == FilterField.Mcnt);
+        SetInvalid(NoarBox, field == FilterField.Noar);
+        SetInvalid(TypeBox, field == FilterField.Type);
+        SetInvalid(SubtypeBox, field == FilterField.Subtype);
+        SetInvalid(ApidBox, field == FilterField.Apid);
+        SetInvalid(CtidBox, field == FilterField.Ctid);
     }
 
     static void SetInvalid(TextBox box, bool invalid)
@@ -1214,6 +1261,7 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 _vm.RefreshStatusOnLanguageChanged();
+                RefreshHeaderTexts();
                 RefreshLevelTexts();
             });
         }

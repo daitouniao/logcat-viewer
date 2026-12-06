@@ -14,14 +14,14 @@ use arc_swap::ArcSwap;
 use crate::crash;
 use crate::encoding::Encoding;
 use crate::parse::{is_banner, parse_line};
-use crate::sidecar::{CrashEntry, Payload};
+use crate::sidecar::{CrashEntry, DltMeta, Payload};
 
 pub const FIRST_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const STEADY_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
 const LOOKAHEAD: usize = 3;
 
-/// 不可变列段：按行区间持有 8 列。
+/// 不可变列段：按行区间持有 8 列（含 DLT 头部字段时追加 9 列）。
 #[derive(Default)]
 pub struct Segment {
     pub start_row: usize,
@@ -33,6 +33,40 @@ pub struct Segment {
     pub tids: Vec<i32>,
     pub lvls: Vec<u8>,
     pub tag_ids: Vec<i32>,
+    pub ecu_ids: Vec<i32>,
+    pub apid_ids: Vec<i32>,
+    pub ctid_ids: Vec<i32>,
+    pub type_ids: Vec<i32>,
+    pub subtype_ids: Vec<i32>,
+    pub sessions: Vec<u32>,
+    pub has_session: Vec<bool>,
+    pub mcnts: Vec<u8>,
+    pub noars: Vec<u8>,
+}
+
+/// 小字典：值表 + 反查（DLT 头部字段共用）。
+#[derive(Default)]
+struct Dict {
+    values: Vec<Arc<str>>,
+    map: HashMap<String, i32>,
+}
+
+impl Dict {
+    fn intern(&mut self, value: &str) -> i32 {
+        match self.map.get(value) {
+            Some(id) => *id,
+            None => {
+                let id = self.values.len() as i32;
+                self.values.push(Arc::from(value));
+                self.map.insert(value.to_string(), id);
+                id
+            }
+        }
+    }
+
+    fn strings(&self) -> Vec<String> {
+        self.values.iter().map(|s| s.to_string()).collect()
+    }
 }
 
 impl Segment {
@@ -56,6 +90,12 @@ pub struct Store {
     encoding: Encoding,
     tags: Vec<Arc<str>>,
     tag_map: HashMap<String, i32>,
+    ecus: Dict,
+    apids: Dict,
+    ctids: Dict,
+    types: Dict,
+    subtypes: Dict,
+    has_dlt: bool,
     exc_types: Vec<Arc<str>>,
     pkgs: Vec<Arc<str>>,
     crashes: Vec<CrashEntry>,
@@ -148,6 +188,37 @@ impl Store {
             },
         };
         self.current.tag_ids.push(tag_id);
+        // DLT 头部字段：非 DLT 行写无值（-1 / 0 / false），保持列宽一致
+        match meta.dlt {
+            Some(dlt) => {
+                self.has_dlt = true;
+                let ecu_id = if dlt.ecu.is_empty() { -1 } else { self.ecus.intern(&dlt.ecu) };
+                let apid_id = if dlt.apid.is_empty() { -1 } else { self.apids.intern(&dlt.apid) };
+                let ctid_id = if dlt.ctid.is_empty() { -1 } else { self.ctids.intern(&dlt.ctid) };
+                let type_id = if dlt.mstp_name.is_empty() { -1 } else { self.types.intern(&dlt.mstp_name) };
+                let subtype_id = if dlt.mtin_name.is_empty() { -1 } else { self.subtypes.intern(&dlt.mtin_name) };
+                self.current.ecu_ids.push(ecu_id);
+                self.current.apid_ids.push(apid_id);
+                self.current.ctid_ids.push(ctid_id);
+                self.current.type_ids.push(type_id);
+                self.current.subtype_ids.push(subtype_id);
+                self.current.sessions.push(dlt.session.unwrap_or(0));
+                self.current.has_session.push(dlt.session.is_some());
+                self.current.mcnts.push(dlt.mcnt);
+                self.current.noars.push(dlt.noar);
+            }
+            None => {
+                self.current.ecu_ids.push(-1);
+                self.current.apid_ids.push(-1);
+                self.current.ctid_ids.push(-1);
+                self.current.type_ids.push(-1);
+                self.current.subtype_ids.push(-1);
+                self.current.sessions.push(0);
+                self.current.has_session.push(false);
+                self.current.mcnts.push(0);
+                self.current.noars.push(0);
+            }
+        }
         self.rows += 1;
         if crash::contains_keyword(line) && !consumed_by_tombstone {
             self.pending.push(PendingCrash {
@@ -190,6 +261,7 @@ impl Store {
         self.freeze();
         let segments = std::mem::take(&mut self.frozen);
         let mut payload = Payload::default();
+        let mut dlt = DltMeta::default();
         for s in &segments {
             payload.offs.extend_from_slice(&s.offs);
             payload.lens.extend_from_slice(&s.lens);
@@ -199,6 +271,23 @@ impl Store {
             payload.tids.extend_from_slice(&s.tids);
             payload.lvls.extend_from_slice(&s.lvls);
             payload.tag_ids.extend_from_slice(&s.tag_ids);
+            dlt.ecu_ids.extend_from_slice(&s.ecu_ids);
+            dlt.apid_ids.extend_from_slice(&s.apid_ids);
+            dlt.ctid_ids.extend_from_slice(&s.ctid_ids);
+            dlt.type_ids.extend_from_slice(&s.type_ids);
+            dlt.subtype_ids.extend_from_slice(&s.subtype_ids);
+            dlt.sessions.extend_from_slice(&s.sessions);
+            dlt.has_session.extend_from_slice(&s.has_session);
+            dlt.mcnts.extend_from_slice(&s.mcnts);
+            dlt.noars.extend_from_slice(&s.noars);
+        }
+        if self.has_dlt {
+            dlt.ecus = self.ecus.strings();
+            dlt.apids = self.apids.strings();
+            dlt.ctids = self.ctids.strings();
+            dlt.types = self.types.strings();
+            dlt.subtypes = self.subtypes.strings();
+            payload.dlt = Some(dlt);
         }
         payload.tags = self.tags.into_iter().map(|s| s.to_string()).collect();
         payload.exc_types = self.exc_types.into_iter().map(|s| s.to_string()).collect();
@@ -814,5 +903,29 @@ mod tests {
             payload.exc_types[payload.crashes[0].exc_id as usize],
             "SIGSEGV"
         );
+    }
+
+    #[test]
+    fn payload_dlt_meta_only_for_dlt() {
+        // 非 DLT：不产 dlt 子结构
+        let plain = push_all(&[b"11-14 12:00:01.123  1  2 I Tag: hello"]);
+        assert!(plain.dlt.is_none());
+        // DLT：八字段回填且与字典 id 对齐
+        let dlt = push_all(&[
+            b"2026-10-13 08:00:00.000000 [MGUL] [7] [77] [1] [MON] [CPUS] [log] [error] body",
+            b"2026-10-13 08:00:01.000000 [MGUL] [-] [78] [0] [-] [-] [-] [-] raw",
+        ]);
+        let meta = dlt.dlt.expect("DLT 源应带 dlt 元数据");
+        assert_eq!(meta.ecu_ids.len(), 2);
+        assert_eq!(meta.ecus[meta.ecu_ids[0] as usize], "MGUL");
+        assert_eq!(meta.ecus[meta.ecu_ids[1] as usize], "MGUL");
+        assert_eq!(meta.types[meta.type_ids[0] as usize], "log");
+        assert_eq!(meta.subtypes[meta.subtype_ids[0] as usize], "error");
+        assert_eq!(meta.apids[meta.apid_ids[0] as usize], "MON");
+        assert_eq!(meta.apid_ids[1], -1, "第二行 APID 缺失为 -1");
+        assert_eq!(meta.sessions, vec![7, 0]);
+        assert_eq!(meta.has_session, vec![true, false]);
+        assert_eq!(meta.mcnts, vec![77, 78]);
+        assert_eq!(meta.noars, vec![1, 0]);
     }
 }

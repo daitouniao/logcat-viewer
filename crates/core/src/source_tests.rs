@@ -24,6 +24,7 @@ use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
 use crate::format::dlt::gen;
 use crate::locks;
+use crate::page::{HEADER_BYTES, ROW_RECORD_BYTES};
 use crate::proxy;
 use crate::proxy_support::{test_proxy_exe, TestProxyServer};
 use crate::request;
@@ -3041,7 +3042,7 @@ fn page_texts(buf: &[u8]) -> Vec<String> {
     let blob = &buf[buf.len() - text_bytes..];
     (0..rows)
         .map(|i| {
-            let rec = 36 + i * 52;
+            let rec = HEADER_BYTES + i * ROW_RECORD_BYTES;
             let off = u64::from_le_bytes(buf[rec + 28..rec + 36].try_into().unwrap()) as usize;
             let len = u32::from_le_bytes(buf[rec + 36..rec + 40].try_into().unwrap()) as usize;
             String::from_utf8(blob[off..off + len].to_vec()).unwrap()
@@ -3055,7 +3056,7 @@ fn page_crash_kinds(buf: &[u8]) -> Vec<Option<u8>> {
     let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     (0..rows)
         .map(|i| {
-            let rec = 36 + i * 52;
+            let rec = HEADER_BYTES + i * ROW_RECORD_BYTES;
             let crash = buf[rec + 5] & 0x1 != 0;
             crash.then(|| buf[rec + 6])
         })
@@ -4488,7 +4489,7 @@ fn page_doc_rows(buf: &[u8]) -> Vec<u32> {
     let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
     (0..rows)
         .map(|i| {
-            let at = 36 + i * 52;
+            let at = HEADER_BYTES + i * ROW_RECORD_BYTES;
             u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
         })
         .collect()
@@ -4496,7 +4497,7 @@ fn page_doc_rows(buf: &[u8]) -> Vec<u32> {
 
 fn page_flags(buf: &[u8]) -> Vec<u8> {
     let rows = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-    (0..rows).map(|i| buf[36 + i * 52 + 5]).collect()
+    (0..rows).map(|i| buf[HEADER_BYTES + i * ROW_RECORD_BYTES + 5]).collect()
 }
 
 #[test]
@@ -6333,13 +6334,16 @@ fn dlt_plan_commit_decode_full_flow() {
         .iter()
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert_eq!(cols, ["time", "level", "tag", "message"]);
+    assert_eq!(
+        cols,
+        ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+    );
 
     assert_eq!(h.row_count().unwrap(), 3);
     let texts = page_texts(&h.page(0, 3).unwrap());
-    assert_eq!(texts[0], "2023-11-14 22:13:20.000000 [TAPP/TCTX] [log] [info] first");
-    assert_eq!(texts[1], "2023-11-14 22:13:20.500000 [TAPP/TCTX] [log] [debug] 42");
-    assert_eq!(texts[2], "2023-11-14 22:13:21.000000 [TAPP/TCTX] [log] [info] [4660] e8 03");
+    assert_eq!(texts[0], "2023-11-14 22:13:20.000000 [ECU1] [-] [1] [1] [TAPP] [TCTX] [log] [info] first");
+    assert_eq!(texts[1], "2023-11-14 22:13:20.500000 [ECU1] [-] [2] [1] [TAPP] [TCTX] [log] [debug] 42");
+    assert_eq!(texts[2], "2023-11-14 22:13:21.000000 [ECU1] [-] [3] [0] [TAPP] [TCTX] [log] [info] [4660] e8 03");
     // 状态矩阵臂与文件源一致（2.4）：查询 / 标记可用
     h.mark(0).unwrap();
     assert_eq!(h.mark_count().unwrap(), 1);
@@ -6479,13 +6483,41 @@ fn dlt_export_text_direct_read() {
         .iter()
         .map(|c| c["id"].as_str().unwrap())
         .collect();
-    assert_eq!(cols, ["time", "level", "tag", "message"]);
+    assert_eq!(
+        cols,
+        ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+    );
     assert_eq!(h.row_count().unwrap(), 2);
     let texts = page_texts(&h.page(0, 2).unwrap());
     assert_eq!(texts[0], lines[0]);
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_export_original_text_preserved() {
+    // 导出文本直读：原文不改写，元数据按 token 回填
+    let lines = [
+        "2 2026/10/13 08:00:02.000222 3.0000 77 MGUL MON CPUS 42 log error verbose 1 CPU usage",
+        "3 2026/10/13 08:00:03.000333 4.0000 78 TEST - - 0 log info verbose 0 idle",
+    ];
+    let data = lines.join("\n");
+    let payload = crate::parse::parse_bytes(data.as_bytes());
+    assert_eq!(payload.row_count(), 2);
+    for (i, line) in lines.iter().enumerate() {
+        let off = payload.offs[i].max(0) as usize;
+        let len = payload.lens[i].max(0) as usize;
+        assert_eq!(&data.as_bytes()[off..off + len], line.as_bytes(), "原文保持文件原值");
+    }
+    let dlt = payload.dlt.expect("导出形态应回填 DLT 元数据");
+    assert_eq!(dlt.ecus[dlt.ecu_ids[0] as usize], "MGUL");
+    assert_eq!(dlt.apids[dlt.apid_ids[0] as usize], "MON");
+    assert_eq!(dlt.apid_ids[1], -1, "`-` 视为缺失");
+    assert_eq!(dlt.mcnts, vec![77, 78]);
+    assert_eq!(dlt.noars, vec![1, 0]);
+    assert_eq!(dlt.sessions, vec![42, 0]);
+    assert_eq!(dlt.has_session, vec![true, true], "导出形态会话字段恒有数值");
 }
 
 #[test]

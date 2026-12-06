@@ -43,6 +43,8 @@ interface ResidentDoc {
   slot: number;
   rowCount: number;
   encoding: string;
+  /** 源格式（descriptor.format）：决定行记录对外形状（DLT 平铺十一列语义）。 */
+  format: string;
   markedCount: number;
   identity: DocIdentity | null;
 }
@@ -290,6 +292,7 @@ export class DocumentManager {
         slot,
         rowCount,
         encoding: typeof descriptor['encoding'] === 'string' ? descriptor['encoding'] : 'Utf8',
+        format: typeof descriptor['format'] === 'string' ? descriptor['format'] : '',
         markedCount,
         identity: {
           size: stat.size,
@@ -701,7 +704,7 @@ export class DocumentManager {
   ): Promise<Array<Record<string, unknown>>> {
     if (decoded.length === 0) return [];
     if (doc.markedCount === 0) {
-      return decoded.map((row) => ({ ...this.presentRow(row), marked: false }));
+      return decoded.map((row) => ({ ...presentRow(row, doc.format), marked: false }));
     }
     const engineRows = decoded.map((row) =>
       typeof row['engineRow'] === 'number' ? row['engineRow'] : 0,
@@ -719,7 +722,7 @@ export class DocumentManager {
       bits.set(part.subarray(0, Math.min(chunk, part.length)), off);
     }
     return decoded.map((row, i) => ({
-      ...this.presentRow(row),
+      ...presentRow(row, doc.format),
       marked: (bits[(engineRows[i] ?? first0) - first0] ?? 0) === 1,
     }));
   }
@@ -784,7 +787,7 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
-      rows.push(...decoded.map((row) => this.presentRow(row)));
+      rows.push(...decoded.map((row) => presentRow(row, doc.format)));
     }
     return {
       rows,
@@ -927,30 +930,6 @@ export class DocumentManager {
     return new ToolError(ToolErrorCode.Failed, `Export failed (engine code ${code})`);
   }
 
-  /** 引擎行记录 → 对外行记录（行号 1 基；字段镜像引擎行结构）。 */
-  private presentRow(row: Record<string, unknown>): Record<string, unknown> {
-    const presented: Record<string, unknown> = {
-      line: typeof row['engineRow'] === 'number' ? row['engineRow'] + 1 : null,
-      level: row['level'],
-      pid: row['pid'],
-      tid: row['tid'],
-      tag: row['tag'] ?? null,
-      text: row['text'] ?? '',
-    };
-    if (row['crashKind'] !== null && row['crashKind'] !== undefined) {
-      const code = row['crashKind'];
-      presented['crash'] = typeof code === 'number' ? crashKindName(code) : CRASH_KIND_UNKNOWN;
-      presented['crashKind'] = code;
-    }
-    if (row['exception'] !== null && row['exception'] !== undefined) {
-      presented['exception'] = row['exception'];
-    }
-    if (row['pkg'] !== null && row['pkg'] !== undefined) {
-      presented['pkg'] = row['pkg'];
-    }
-    return presented;
-  }
-
   /** 会话收尾：关闭驻留文档并释放句柄（spec 生命周期语义）。 */
   async dispose(): Promise<void> {
     const doc = this.resident;
@@ -960,6 +939,51 @@ export class DocumentManager {
     }
     await this.engine.dispose();
   }
+}
+
+/**
+ * 引擎行记录 → 对外行记录（design D12）：行号 1 基；按源格式给形状。
+ *
+ * - logcat：保持既有形状（line / level / pid / tid / tag / text + 崩溃字段）。
+ * - DLT：十一个展示列语义——省略 pid / tid / tag，平铺八个 DLT 字段
+ *   （缺失为 null，mcnt / noar 为 0；session 0 是有效值）。
+ */
+export function presentRow(
+  row: Record<string, unknown>,
+  format: string,
+): Record<string, unknown> {
+  const isDlt = format.toLowerCase() === 'dlt';
+  const presented: Record<string, unknown> = {
+    line: typeof row['engineRow'] === 'number' ? row['engineRow'] + 1 : null,
+    level: row['level'],
+  };
+  if (isDlt) {
+    presented['ecu'] = row['ecu'] ?? null;
+    presented['session'] = row['session'] ?? null;
+    presented['mcnt'] = row['mcnt'] ?? 0;
+    presented['noar'] = row['noar'] ?? 0;
+    presented['type'] = row['type'] ?? null;
+    presented['subtype'] = row['subtype'] ?? null;
+    presented['apid'] = row['apid'] ?? null;
+    presented['ctid'] = row['ctid'] ?? null;
+  } else {
+    presented['pid'] = row['pid'];
+    presented['tid'] = row['tid'];
+    presented['tag'] = row['tag'] ?? null;
+  }
+  presented['text'] = row['text'] ?? '';
+  if (row['crashKind'] !== null && row['crashKind'] !== undefined) {
+    const code = row['crashKind'];
+    presented['crash'] = typeof code === 'number' ? crashKindName(code) : CRASH_KIND_UNKNOWN;
+    presented['crashKind'] = code;
+  }
+  if (row['exception'] !== null && row['exception'] !== undefined) {
+    presented['exception'] = row['exception'];
+  }
+  if (row['pkg'] !== null && row['pkg'] !== undefined) {
+    presented['pkg'] = row['pkg'];
+  }
+  return presented;
 }
 
 /** node:fs 的 Stats 类型最小面（避免整个类型的结构化克隆问题）。 */

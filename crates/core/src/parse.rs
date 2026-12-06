@@ -14,6 +14,24 @@ pub const MINUTE_NONE: u8 = 255;
 
 const LVL_UNKNOWN: u8 = 0;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DltLineMeta {
+    /// 存储头 ECU；缺失为空串。
+    pub ecu: String,
+    /// 扩展头会话标识（SEID）；缺失为 None。
+    pub session: Option<u32>,
+    /// 标准头消息计数。
+    pub mcnt: u8,
+    /// 扩展头参数个数；无扩展头为 0。
+    pub noar: u8,
+    pub apid: String,
+    pub ctid: String,
+    /// 消息类型名；无扩展头为空串。
+    pub mstp_name: String,
+    /// 消息子类型名；无扩展头为空串。
+    pub mtin_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineMeta {
     pub minute: u8,
@@ -22,6 +40,8 @@ pub struct LineMeta {
     pub level: u8,
     pub tag: Option<String>,
     pub msg_offset: usize,
+    /// DLT 头部字段；非 DLT 行为 None。
+    pub dlt: Option<DltLineMeta>,
 }
 
 impl LineMeta {
@@ -33,6 +53,7 @@ impl LineMeta {
             level: LVL_UNKNOWN,
             tag: None,
             msg_offset: 0,
+            dlt: None,
         }
     }
 }
@@ -62,6 +83,26 @@ fn parse_uint(bytes: &[u8]) -> Option<i32> {
         v = v.checked_mul(10)?.checked_add((b - b'0') as i32)?;
     }
     Some(v)
+}
+
+/// 非负整数（u32）：全数字且不溢出。
+fn parse_u32_field(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+/// u8 数值段（MCNT / Noar）：全数字且不超过 255。
+fn parse_u8_field(bytes: &[u8]) -> Option<u8> {
+    u8::try_from(parse_u32_field(bytes)?).ok()
 }
 
 /// 括号内 pid 允许右对齐填充空格（`( 1798)`，C# `TryParseInt` 同口径）。
@@ -198,6 +239,7 @@ fn parse_long(line: &[u8]) -> Option<LineMeta> {
         level,
         tag,
         msg_offset,
+        dlt: None,
     })
 }
 
@@ -350,15 +392,15 @@ pub fn parse_line(line: &[u8]) -> LineMeta {
 }
 
 /// DLT 规范文本行（自研解码产物）字段段解析：
-/// `[Tag] [type] [subtype] message`（Tag 段仅在扩展头存在时产出，其余两段恒在）。
-/// 首段内容为已知类型名时判「无 Tag」；否则首段为 Tag。类型段缺失按 None 回落。
+/// `[ECU] [Session] [MCNT] [Noar] [APID] [CTID] [type] [subtype] message`。
+/// 恰好八段且 MCNT / Noar 为数字才判为 DLT；复合 Tag 仍由 APID/CTID 组装为行元数据。
 fn parse_dlt_canonical_rest(line: &[u8], mut i: usize, minute: u8) -> Option<LineMeta> {
     let n = line.len();
     if i >= n || line[i] != b'[' {
         return None;
     }
     let mut segs: Vec<(&[u8], usize)> = Vec::new(); // (段内容, 段结束后偏移)
-    while i < n && line[i] == b'[' {
+    while segs.len() < 8 && i < n && line[i] == b'[' {
         let close = i + line[i..].iter().position(|&b| b == b']')?;
         segs.push((&line[i + 1..close], close + 1));
         i = close + 1;
@@ -366,24 +408,52 @@ fn parse_dlt_canonical_rest(line: &[u8], mut i: usize, minute: u8) -> Option<Lin
             i += 1;
         }
     }
-    let type_idx = segs
-        .iter()
-        .position(|(c, _)| is_type_name(&String::from_utf8_lossy(c)))?;
-    if type_idx > 1 || type_idx + 1 >= segs.len() {
+    if segs.len() != 8 {
         return None;
     }
+    let mcnt = parse_u8_field(segs[2].0)?;
+    let noar = parse_u8_field(segs[3].0)?;
+    let text = |idx: usize| String::from_utf8_lossy(segs[idx].0).into_owned();
+    let optional = |idx: usize| {
+        let value = text(idx);
+        if value.is_empty() || value == "-" {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    let session = match text(1).as_str() {
+        "" | "-" => None,
+        _ => Some(parse_u32_field(segs[1].0)?),
+    };
+    let apid = optional(4).unwrap_or_default();
+    let ctid = optional(5).unwrap_or_default();
+    let mstp_name = optional(6).unwrap_or_default();
+    let mtin_name = optional(7).unwrap_or_default();
+
     let mut meta = LineMeta::unknown();
     meta.minute = minute;
-    if type_idx == 1 {
-        meta.tag = utf8_trim(segs[0].0);
+    if !apid.is_empty() || !ctid.is_empty() {
+        meta.tag = Some(crate::format::dlt::decode::composite_tag(&apid, &ctid));
     }
-    let subtype = String::from_utf8_lossy(segs[type_idx + 1].0).into_owned();
-    meta.level = subtype_level(&subtype);
-    let mut mo = segs[type_idx + 1].1;
-    if mo < n && line[mo] == b' ' {
-        mo += 1;
-    }
-    meta.msg_offset = mo;
+    meta.level = subtype_level(&mtin_name);
+    meta.msg_offset = {
+        let mut mo = segs[7].1;
+        if mo < n && line[mo] == b' ' {
+            mo += 1;
+        }
+        mo
+    };
+    meta.dlt = Some(DltLineMeta {
+        ecu: optional(0).unwrap_or_default(),
+        session,
+        mcnt,
+        noar,
+        apid,
+        ctid,
+        mstp_name,
+        mtin_name,
+    });
     Some(meta)
 }
 
@@ -483,29 +553,45 @@ fn parse_dlt_export(line: &[u8]) -> Option<LineMeta> {
     {
         return None;
     }
+    let optional = |idx: usize| {
+        let value = String::from_utf8_lossy(t(idx)).into_owned();
+        if value.is_empty() || value == "-" {
+            None
+        } else {
+            Some(value)
+        }
+    };
 
     let mut meta = LineMeta::unknown();
     meta.minute = minute as u8;
     // Tag = APID(3) / CTID(4) 复合，`-` 视为缺省
-    let apid = String::from_utf8_lossy(t(3)).into_owned();
-    let ctid = String::from_utf8_lossy(t(4)).into_owned();
-    if apid != "-" || ctid != "-" {
-        let a = (apid != "-").then_some(apid.as_str()).unwrap_or("");
-        let c = (ctid != "-").then_some(ctid.as_str()).unwrap_or("");
-        if !(a.is_empty() && c.is_empty()) {
-            meta.tag = Some(crate::format::dlt::decode::composite_tag(a, c));
-        }
+    let apid = optional(3).unwrap_or_default();
+    let ctid = optional(4).unwrap_or_default();
+    if !apid.is_empty() || !ctid.is_empty() {
+        meta.tag = Some(crate::format::dlt::decode::composite_tag(&apid, &ctid));
     }
+    let mstp_name = optional(6).unwrap_or_default();
+    let mtin_name = optional(7).unwrap_or_default();
     // 级别仅 log 类型由子类型映射
-    if t(6) == b"log" {
-        meta.level = subtype_level(&String::from_utf8_lossy(t(7)));
+    if mstp_name == "log" {
+        meta.level = subtype_level(&mtin_name);
     }
-    // 正文取载荷段（nargs 字段之后）
+    // 正文取载荷段（nargs 字段之后）；原文不改写，仅回填字段
     let mut mo = tokens[9].1;
     if mo < n && line[mo] == b' ' {
         mo += 1;
     }
     meta.msg_offset = mo;
+    meta.dlt = Some(DltLineMeta {
+        ecu: optional(2).unwrap_or_default(),
+        session: parse_u32_field(t(5)),
+        mcnt: parse_u8_field(t(1))?,
+        noar: parse_u8_field(t(9))?,
+        apid,
+        ctid,
+        mstp_name,
+        mtin_name,
+    });
     Some(meta)
 }
 
@@ -1313,24 +1399,87 @@ mod tests {
 
     #[test]
     fn parse_dlt_canonical_form() {
-        // 自研解码产物形态：时间 + [Tag] + [type] + [subtype] + 正文
-        let meta = parse_line(b"2026-10-13 08:00:00.000000 [TAPP/TCTX] [log] [info] Hello DLT");
+        // 自研解码产物形态：时间 + 八段固定前缀 + 正文
+        let line = b"2026-10-13 08:00:00.000000 [ECU1] [-] [7] [1] [TAPP] [TCTX] [log] [info] Hello DLT";
+        let meta = parse_line(line);
         assert_eq!(meta.level, 3, "info -> I");
         assert_eq!(meta.tag.as_deref(), Some("TAPP/TCTX"));
         assert_eq!(meta.pid, -1);
         assert_eq!(meta.tid, -1);
         assert_eq!(meta.minute, 0);
-        let msg = b"2026-10-13 08:00:00.000000 [TAPP/TCTX] [log] [info] Hello DLT";
-        assert_eq!(&msg[meta.msg_offset..], b"Hello DLT");
-        // 无 UEH：无字段段，Tag 空、级别空，正文即整行剩余
-        let meta = parse_line(b"2026-10-13 08:00:01.000000 4a 20");
+        assert_eq!(&line[meta.msg_offset..], b"Hello DLT");
+        // 无 UEH：八段仍在，缺失字段为空、Noar 为 0，级别空
+        let line = b"2026-10-13 08:00:01.000000 [ECU1] [-] [4] [0] [-] [-] [-] [-] 4a 20";
+        let meta = parse_line(line);
         assert_eq!(meta.level, 0);
         assert_eq!(meta.tag, None);
         assert_eq!(meta.minute, 0);
+        assert_eq!(&line[meta.msg_offset..], b"4a 20");
         // 非日志类型级别为空（control / app-trace）
-        let meta = parse_line(b"2026-10-13 08:00:02.000000 [CM/TST] [control] [request] [set_log_level] 00");
+        let meta = parse_line(b"2026-10-13 08:00:02.000000 [ECU1] [-] [1] [0] [CM] [TST] [control] [request] [set_log_level] 00");
         assert_eq!(meta.level, 0);
         assert_eq!(meta.tag.as_deref(), Some("CM/TST"));
+    }
+
+    #[test]
+    fn dlt_line_meta_full() {
+        let meta = parse_line(
+            b"2026-10-13 08:00:00.000000 [MGUL] [1234] [77] [1] [MON] [CPUS] [log] [error] body",
+        );
+        let dlt = meta.dlt.expect("规范行应带 DLT 元数据");
+        assert_eq!(dlt.ecu, "MGUL");
+        assert_eq!(dlt.session, Some(1234));
+        assert_eq!(dlt.mcnt, 77);
+        assert_eq!(dlt.noar, 1);
+        assert_eq!(dlt.apid, "MON");
+        assert_eq!(dlt.ctid, "CPUS");
+        assert_eq!(dlt.mstp_name, "log");
+        assert_eq!(dlt.mtin_name, "error");
+        assert_eq!(meta.level, 5, "error -> E");
+    }
+
+    #[test]
+    fn dlt_line_meta_no_ueh() {
+        let meta = parse_line(
+            b"2026-10-13 08:00:00.000000 [MGUL] [-] [77] [0] [-] [-] [-] [-] aa bb",
+        );
+        let dlt = meta.dlt.expect("规范行应带 DLT 元数据");
+        assert_eq!(dlt.ecu, "MGUL");
+        assert_eq!(dlt.session, None);
+        assert_eq!(dlt.mcnt, 77);
+        assert_eq!(dlt.noar, 0);
+        assert!(dlt.apid.is_empty() && dlt.ctid.is_empty());
+        assert!(dlt.mstp_name.is_empty() && dlt.mtin_name.is_empty());
+        assert_eq!(meta.level, 0);
+        assert_eq!(meta.tag, None);
+    }
+
+    #[test]
+    fn dlt_composite_tag_metadata() {
+        // 复合 Tag 仅作元数据保留；列呈现由 APID/CTID 分开承担
+        let meta = parse_line(
+            b"2026-10-13 08:00:00.000000 [ECU1] [-] [1] [1] [TAPP] [TCTX] [log] [info] x",
+        );
+        assert_eq!(meta.tag.as_deref(), Some("TAPP/TCTX"));
+        // 非 DLT 行不带 DLT 元数据
+        assert!(parse_line(b"11-14 12:00:01.123  1  2 I Tag: hello").dlt.is_none());
+    }
+
+    #[test]
+    fn dlt_export_line_meta_fields() {
+        let line = b"2 2026/10/13 08:00:02.000222 3.0000 77 MGUL MON CPUS 42 log error verbose 1 CPU usage";
+        let meta = parse_line(line);
+        let dlt = meta.dlt.expect("导出形态应回填 DLT 元数据");
+        assert_eq!(dlt.ecu, "MGUL");
+        assert_eq!(dlt.mcnt, 77);
+        assert_eq!(dlt.noar, 1);
+        assert_eq!(dlt.apid, "MON");
+        assert_eq!(dlt.ctid, "CPUS");
+        assert_eq!(dlt.session, Some(42));
+        assert_eq!(dlt.mstp_name, "log");
+        assert_eq!(dlt.mtin_name, "error");
+        assert_eq!(meta.level, 5);
+        assert_eq!(&line[meta.msg_offset..], b"CPU usage");
     }
 
     #[test]
@@ -1358,7 +1507,7 @@ mod tests {
     #[test]
     fn parse_dlt_and_logcat_forms_do_not_misjudge() {
         // 行首双形态并存（规范场景）：互不误判
-        let dlt = parse_line(b"2026-10-13 08:00:00.000000 [TAPP/TCTX] [log] [info] Hello");
+        let dlt = parse_line(b"2026-10-13 08:00:00.000000 [ECU1] [-] [1] [1] [TAPP] [TCTX] [log] [info] Hello");
         assert_eq!(dlt.tag.as_deref(), Some("TAPP/TCTX"));
         let logcat = parse_line(b"11-14 12:00:01.123  1  2 I Tag: hello");
         assert_eq!(logcat.level, 3);
@@ -1372,7 +1521,7 @@ mod tests {
         // 时间列：斜杠日期命中（导出形态），连字符日期照旧
         let line = b"2 2026/10/13 08:00:02.000222 3.0000 2 TEST TAPP TCTX 1 log info non-verbose 0 msg";
         assert_eq!(time_range(line), (2, 26), "时间区间从日期起、止于小数秒末位、不含索引");
-        let line2 = b"2026-10-13 08:00:00.000000 [A/B] [log] [info] x";
+        let line2 = b"2026-10-13 08:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
         let (s, l) = time_range(line2);
         assert_eq!((s, l), (0, 26));
     }

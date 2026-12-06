@@ -49,6 +49,28 @@ pub struct Payload {
     pub exc_types: Vec<String>,
     pub pkgs: Vec<String>,
     pub crashes: Vec<CrashEntry>,
+    /// DLT 头部字段元数据：仅 DLT 源填充，只驻内存（sidecar 不落盘）。
+    pub dlt: Option<DltMeta>,
+}
+
+/// DLT 每行头部字段：五张字符串字典 + 行 id，会话/消息计数/Noar 为数值列。
+/// 缺失字符串列以 id = -1 表示；会话缺失以 `has_session` 区分（零是有效值）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DltMeta {
+    pub ecus: Vec<String>,
+    pub apids: Vec<String>,
+    pub ctids: Vec<String>,
+    pub types: Vec<String>,
+    pub subtypes: Vec<String>,
+    pub ecu_ids: Vec<i32>,
+    pub apid_ids: Vec<i32>,
+    pub ctid_ids: Vec<i32>,
+    pub type_ids: Vec<i32>,
+    pub subtype_ids: Vec<i32>,
+    pub sessions: Vec<u32>,
+    pub has_session: Vec<bool>,
+    pub mcnts: Vec<u8>,
+    pub noars: Vec<u8>,
 }
 
 impl Payload {
@@ -343,6 +365,7 @@ fn decode_reader<R: Read>(r: &mut R, expected: Option<&Identity>) -> Result<Payl
         exc_types,
         pkgs,
         crashes,
+        dlt: None,
     };
     // 字典 id 越界属结构损坏；-1 是「无 tag」的合法编码（与 C# 基线一致）
     for id in payload.tag_ids.iter() {
@@ -746,6 +769,7 @@ pub mod tests {
                 tid: 200,
                 kind: 1,
             }],
+            dlt: None,
         }
     }
 
@@ -831,6 +855,27 @@ pub mod tests {
         assert_eq!(&bytes[8..], &golden[8..], "除版本字段外与 C# 实现逐字节一致");
         let decoded = decode(&bytes, Some(&sample_identity())).unwrap();
         assert_eq!(decoded, sample_payload());
+    }
+
+    #[test]
+    fn sidecar_roundtrip_unchanged() {
+        // DLT 元数据只驻内存：不改变 sidecar 字节，解码后也不重建
+        let mut with_dlt = sample_payload();
+        with_dlt.dlt = Some(DltMeta {
+            ecus: vec!["MGUL".into()],
+            ecu_ids: vec![0, 0, 0],
+            mcnts: vec![1, 2, 3],
+            noars: vec![1, 1, 0],
+            sessions: vec![7, 8, 9],
+            has_session: vec![true, true, true],
+            ..Default::default()
+        });
+        let plain = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION);
+        let bytes = encode(&sample_identity(), &with_dlt, FORMAT_VERSION);
+        assert_eq!(plain, bytes, "dlt 子结构不进入 sidecar 字节");
+        let decoded = decode(&bytes, Some(&sample_identity())).unwrap();
+        assert_eq!(decoded, sample_payload(), "解码结果不含 dlt 元数据");
+        assert!(decoded.dlt.is_none());
     }
 
     #[test]

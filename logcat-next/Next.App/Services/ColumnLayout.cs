@@ -33,6 +33,15 @@ public sealed class ColumnLayout
         ["pid"] = (68, 48),
         ["tid"] = (68, 48),
         ["tag"] = (200, 60),
+        // DLT 专属列：数值列取较窄默认宽，保证过滤行单行可读（design D4/D7）
+        ["ecu"] = (70, 48),
+        ["session"] = (70, 44),
+        ["mcnt"] = (60, 40),
+        ["noar"] = (60, 40),
+        ["type"] = (80, 50),
+        ["subtype"] = (90, 56),
+        ["apid"] = (70, 48),
+        ["ctid"] = (70, 48),
     };
 
     /// <summary>
@@ -41,8 +50,18 @@ public sealed class ColumnLayout
     /// </summary>
     public static readonly string[] LogcatDataColumns = ["time", "pid", "tid", "level", "tag"];
 
+    /// <summary>
+    /// DLT 数据列的界面呈现顺序：与引擎声明序一致（design D4），对齐 dlt-viewer 主表。
+    /// </summary>
+    public static readonly string[] DltDataColumns =
+        ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level"];
+
     /// <summary>已知数据列的界面呈现顺序：未知列 id 按声明序追加在已知列之后（正文列除外）。</summary>
     public static readonly string[] KnownColumnOrder = ["time", "pid", "tid", "level", "tag"];
+
+    /// <summary>源格式是否为 DLT（大小写不敏感）；DLT 列序取引擎声明序。</summary>
+    public static bool IsDltFormat(string? format) =>
+        string.Equals(format, "Dlt", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>logcat 默认布局（# + 5 数据列）：未打开文件或描述符缺列集时的兜底。</summary>
     public static ColumnLayout LogcatDefault() => new(LogcatDataColumns);
