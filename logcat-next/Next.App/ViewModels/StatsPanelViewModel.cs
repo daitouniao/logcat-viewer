@@ -233,6 +233,17 @@ public sealed class StatsPanelViewModel : INotifyPropertyChanged
             }
             Apply(snapshot, dimension);
         }
+        catch (QueryHandleUnsupportedException)
+        {
+            // 专属文案（design D4）：句柄缺聚合能力，不透传内部异常消息
+            if (generation != _generation)
+            {
+                return;
+            }
+            FetchFailed = true;
+            ClearResults();
+            _reportStatus?.Invoke("Stats.QueryHandleUnsupported", []);
+        }
         catch (Exception e)
         {
             if (generation != _generation)

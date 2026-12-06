@@ -64,7 +64,7 @@ public class AppLifecycleTests
         string? message = null;
         var shutdownCalls = 0;
         var lifecycle = new AppLifecycle(
-            _ => throw new LogcoreUnavailableException("no dll"),
+            _ => throw new LogcoreUnavailableException("no dll", "no-dll-path", LogcoreMissingReason.NotFound),
             () => shutdownCalls++,
             (l, m, _) => { level = l; message = m; });
 
@@ -127,7 +127,7 @@ public class AppLifecycleTests
     {
         var shutdownCalls = 0;
         var lifecycle = new AppLifecycle(
-            _ => throw new LogcoreUnavailableException("no dll"),
+            _ => throw new LogcoreUnavailableException("no dll", "no-dll-path", LogcoreMissingReason.NotFound),
             () => shutdownCalls++,
             (_, _, _) => { });
 
