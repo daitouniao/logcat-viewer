@@ -236,6 +236,8 @@ fn parse_options(value: Option<&Value>) -> CoreResult<Options> {
         Some(v) => match v.as_str() {
             Some("Utf8") => Some(Encoding::Utf8),
             Some("Gbk") => Some(Encoding::Gbk),
+            Some("Utf16Le") => Some(Encoding::Utf16Le),
+            Some("Utf16Be") => Some(Encoding::Utf16Be),
             _ => return Err(CoreError::invalid_arg("options.encoding")),
         },
     };
@@ -489,6 +491,15 @@ mod tests {
         assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Utf8));
         v["options"]["encoding"] = Value::from("Gbk");
         assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Gbk));
+    }
+
+    #[test]
+    fn request_encoding_override_accepts_utf16() {
+        let mut v = base_file_request();
+        v["options"]["encoding"] = Value::from("Utf16Le");
+        assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Utf16Le));
+        v["options"]["encoding"] = Value::from("Utf16Be");
+        assert_eq!(parse(&v.to_string()).unwrap().options.encoding, Some(Encoding::Utf16Be));
     }
 
     #[test]

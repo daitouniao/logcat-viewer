@@ -22,6 +22,17 @@
 > 实测串行 `--workspace` **core 923 + cabi 64**（2 ignored）全绿；Next.Tests 复跑确认既有采集/文件查询未回归
 > （`ViewportTests.JumpToTailRendersTailRows` 并行跑出现一次抖动，单跑通过）；主仓 C# / MCP 未改动，沿用既有基线未复跑；覆盖率未重采。
 
+> 2026-12-06 **logcore-utf16-encoding**：UTF-16LE/BE 编码判定、归一、行切分、侧车键与标记复验。
+> Rust UT 923 → **957**（+34，全在 core：`encoding` 11 条——四轴取值、BOM/无 BOM 判定、窗口尾部截断与奇偶对齐、
+> 方向冲突、控制字符阈值、UTF-32 BOM、归一与孤立代理；`probe` 净 +3 条——BOM/无 BOM 放行、伪宽字符与 UTF-32 拒收
+> （替换 1 条旧的「UTF-16 即二进制」断言）；`segment` 7 条——LE/BE 代码单元切行、CRLF、BOM 偏移、
+> 行首 `U+FEFF`、奇数尾字节、分块一致；`request` 1 条；`sidecar` 2 条方向键与 golden 向量；
+> `source_tests` 9 条——描述符、页与相邻行、BOM 与 CRLF、中文子串、UTF-16 标记写读、编码轴变化复验、重编码不恢复；
+> `export` 1 条 UTF-16 导出与页一致）。
+> 串行实测 **core 957 passed + 2 ignored / cabi 64 passed**（`--test-threads=1`，TEMP 指向仓库内可写目录）。
+> C# / Next / MCP 代码未改动，沿用既有基线未复跑；覆盖率未重采。运行 `marks_` 过滤组时
+> `marks_persist_debounce_coalesces` 出现一次计时抖动，单跑通过，与本次改动无关。
+
 > 2026-12-06 **logcore-export-formats**：结构化导出与 gzip。Rust UT 新增 **27** 条（core 23：选项校验 3 条
 > ——非法格式、未知/重复/空列选择、文本格式拒绝列选择；默认文本回归 2 条；CSV 3 条——表头与行、RFC 4180
 > 转义含 CR/LF、空结果仅表头；JSON Lines 3 条——对象与类型、键顺序、空结果零字节；列选择 3 条——缺省全列、
@@ -833,8 +844,8 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **922/922**（串行，2026-12-06；`--workspace` 口径：core 864 + cabi 58，
-另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
+「串行口径 N 条」。本机实测：Rust UT **core 957 + cabi 64**（串行，2026-12-06；另 2 条 `#[ignore]`
+不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
 随主仓 en-US 全量复跑通过）。
 
 > 2026-12-05 **filter-scan-perf**：Rust UT 801 → **807**（+6，全在 core 的 `filter::tests`：

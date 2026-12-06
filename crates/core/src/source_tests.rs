@@ -55,6 +55,42 @@ fn gbk_file(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// UTF-16LE 字面量文件：BOM + 每行 UTF-16LE 编码 + `0A 00`。
+fn utf16le_bytes(lines: &[&str]) -> Vec<u8> {
+    let mut data = vec![0xFF, 0xFE];
+    for line in lines {
+        for unit in line.encode_utf16() {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        data.extend_from_slice(&[0x0A, 0x00]);
+    }
+    data
+}
+
+fn utf16_file(dir: &Path, name: &str, lines: &[&str]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, utf16le_bytes(lines)).unwrap();
+    path
+}
+
+fn open_with(dir: &Path, file: &Path, encoding: Option<&str>, tag: &str) -> Box<SourceHandle> {
+    let req = file_request(
+        file,
+        dir,
+        &dir.join("cache"),
+        &unique_pipe(tag),
+        "",
+        &[],
+        500,
+        "Auto",
+    );
+    let req = match encoding {
+        Some(enc) => with_encoding(&req, enc),
+        None => req,
+    };
+    SourceHandle::plan(&req).unwrap()
+}
+
 fn gbk_lines(n: usize) -> Vec<u8> {
     let mut data = Vec::new();
     for i in 0..n {
@@ -618,6 +654,19 @@ fn descriptor_encoding_gbk_for_gbk_file() {
     let desc = h.descriptor_json().unwrap();
     assert_eq!(desc["encoding"], "Gbk");
     assert_eq!(desc["rowCount"], 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descriptor_encoding_utf16le_for_bom_file() {
+    let dir = temp_dir("enc-utf16");
+    let file = utf16_file(&dir, "u.log", &["11-14 12:00:01.123  1  2 I T: 中文"]);
+    let h = open_with(&dir, &file, None, "enc-utf16");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf16Le");
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
@@ -3196,6 +3245,94 @@ fn page_text_matches_source_bytes() {
     h.commit().unwrap();
     wait_state(&h, State::Loaded);
     assert_eq!(page_texts(&h.read_page(0, 100).unwrap()), PAGE_LINES);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const UTF16_PAGE_LINES: [&str; 2] = [
+    "11-14 12:00:01.123  1  2 I 中文: 第一行",
+    "11-14 12:00:01.124  1  2 I 中文: 第二行",
+];
+
+#[test]
+fn utf16_source_lines_readable_in_page() {
+    let dir = temp_dir("utf16-page");
+    let file = utf16_file(&dir, "u.log", &UTF16_PAGE_LINES);
+    let h = open_with(&dir, &file, None, "utf16-page");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(page_texts(&h.page(0, 10).unwrap()), UTF16_PAGE_LINES);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16_adjacent_lines_do_not_bleed() {
+    let dir = temp_dir("utf16-lines");
+    let file = utf16_file(&dir, "u.log", &UTF16_PAGE_LINES);
+    let h = open_with(&dir, &file, None, "utf16-lines");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let texts = page_texts(&h.page(0, 10).unwrap());
+    assert_eq!(texts, UTF16_PAGE_LINES);
+    for text in &texts {
+        assert!(!text.contains('\u{FFFD}'), "UTF-16 行首/行尾不得出现替换字符：{text:?}");
+        assert!(!text.ends_with('\r'), "行尾不得残留回车：{text:?}");
+    }
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16_bom_removed_at_first_line() {
+    let dir = temp_dir("utf16-bom-page");
+    let file = utf16_file(&dir, "u.log", &UTF16_PAGE_LINES);
+    let h = open_with(&dir, &file, None, "utf16-bom-page");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let first = page_texts(&h.page(0, 1).unwrap()).remove(0);
+    assert_eq!(first, UTF16_PAGE_LINES[0]);
+    assert!(!first.starts_with('\u{FEFF}'), "BOM 不得进入首行原文");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16_page_text_has_no_trailing_cr() {
+    let dir = temp_dir("utf16-crlf-page");
+    let line = "11-14 12:00:01.123  1  2 I T: 第一行";
+    let mut data = vec![0xFF, 0xFE];
+    for unit in line.encode_utf16() {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    data.extend_from_slice(&[0x0D, 0x00, 0x0A, 0x00]);
+    let file = dir.join("u.log");
+    fs::write(&file, data).unwrap();
+    let h = open_with(&dir, &file, None, "utf16-crlf-page");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let texts = page_texts(&h.page(0, 10).unwrap());
+    assert_eq!(texts, vec![line]);
+    assert!(texts.iter().all(|t| !t.ends_with('\r')), "CRLF 的回车不得残留");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf16_source_chinese_substr_matches() {
+    let dir = temp_dir("utf16-substr");
+    let file = utf16_file(&dir, "u.log", &UTF16_PAGE_LINES);
+    let h = open_with(&dir, &file, None, "utf16-substr");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let q = crate::query::open(&h, r#"{"msg":{"values":["第一行"]}}"#).unwrap();
+    assert_eq!(q.row_count().unwrap(), 1);
+    drop(q);
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);
@@ -6001,6 +6138,70 @@ fn marks_restored_after_full_parse() {
     h2.commit().unwrap();
     wait_state(&h2, State::Loaded);
     assert_eq!(h2.mark_count().unwrap(), 1);
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_restore_after_encoding_axis_change_same_bytes() {
+    let dir = temp_dir("marks-axis-change");
+    let (h, file) = local_plan(&dir, &RESTORE_LINES);
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+    drop(h);
+
+    // 同一份原始字节、仅编码轴变化：行切分布局不变，标记按原字节坐标恢复。
+    let h2 = open_with(&dir, &file, Some("Gbk"), "marks-axis-change");
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.descriptor_json().unwrap()["encoding"], "Gbk");
+    assert_eq!(h2.mark_count().unwrap(), 1, "编码轴变化不得整体忽略标记");
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_utf16_write_and_restore() {
+    let dir = temp_dir("marks-utf16");
+    let file = utf16_file(&dir, "u.log", &RESTORE_LINES);
+    let h = open_with(&dir, &file, None, "marks-utf16");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.descriptor_json().unwrap()["encoding"], "Utf16Le");
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+    drop(h);
+
+    let h2 = open_with(&dir, &file, None, "marks-utf16-restore");
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.mark_count().unwrap(), 1, "UTF-16 标记按字节坐标写入并恢复");
+    h2.close().unwrap();
+    drop(h2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn marks_not_restored_after_reencode() {
+    let dir = temp_dir("marks-utf16-reencode");
+    let file = utf16_file(&dir, "u.log", &RESTORE_LINES);
+    let h = open_with(&dir, &file, None, "marks-utf16-reencode");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    save_marks_fixture(&h, &file);
+    h.close().unwrap();
+    drop(h);
+
+    // 重新编码保存：字节与身份已变，旧标记不得恢复，也不报错。
+    fs::write(&file, "11-14 12:00:09.000  1  2 I T: reencoded\n").unwrap();
+    let h2 = open_with(&dir, &file, None, "marks-utf16-reencoded");
+    h2.commit().unwrap();
+    wait_state(&h2, State::Loaded);
+    assert_eq!(h2.mark_count().unwrap(), 0);
     h2.close().unwrap();
     drop(h2);
     let _ = fs::remove_dir_all(&dir);
