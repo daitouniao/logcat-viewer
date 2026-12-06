@@ -7,6 +7,7 @@
  */
 import { parentPort } from 'node:worker_threads';
 
+import { reportAbiInfo } from './abi-info.js';
 import { EngineOpError, EngineUnavailableError, LogcoreBinding, type SlotId } from './binding.js';
 
 interface RequestMessage {
@@ -29,7 +30,13 @@ let binding: LogcoreBinding | null = null;
 function dispatch(op: string, args: Record<string, unknown> | undefined): unknown {
   if (op === 'load') {
     if (binding === null) {
-      binding = LogcoreBinding.load(args?.['dllPath'] as string | undefined);
+      const loaded = LogcoreBinding.load(args?.['dllPath'] as string | undefined);
+      binding = loaded;
+      try {
+        reportAbiInfo(loaded);
+      } catch {
+        // 自省诊断失败不得使引擎加载失败。
+      }
     }
     return null;
   }

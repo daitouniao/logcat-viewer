@@ -15,6 +15,13 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **logcore-abi-introspection**：Rust UT 894 → **898**（+4，全在 cabi：
+> `abi_info_reports_version_and_capabilities`、`abi_info_rejects_null_out`、
+> `abi_info_capabilities_match_expected`、`abi_info_does_not_change_state_or_events`；
+> 新增 C ABI 导出 `logcore_abi_info`，首版 `abiVersion=1`，能力集固定为
+> `crashKinds` / `queryAggregate` / `queryCrashes` / `startupMaintain` / `timeRange`）。
+> 串行实测 **898/898**（core 842 + cabi 56，2 ignored）；C# / Next 未改动；MCP 侧 +8（见 §7）。
+>
 > 2026-12-06 **next-stats-crash-panel**：Next.Tests 479 → **505**（+26：`StatsInteropTests` 3 条——四维聚合 roundtrip、崩溃类别越界拒绝、非法维度拒绝；`StatsQueryTests` 4 条——口径载荷传递与请求形状、全量口径空条件、成功 / 失败路径句柄释放、解析容错；`StatsPanelVmTests` 12 条——维度切换重取、级别字母映射、截断提示、缺失项独立呈现、空态与失败占位重试、latest-wins 丢弃过期结果、口径标注、崩溃清单列与总数、缺失字段留空、类别多选筛选、未知编码呈现原始编码、未知编码不可筛选；`StatsGateTests` 7 条——入口逐态门控、口径版本随过滤生效 / 清除递增、全量与过滤视图定位、无文档定位提示、文档挂载触发口径版本、统计文案键双语在位）。实测 Next.Tests **512/512**（zh 区域全绿；总数含此前归档 change 未及登记的增量，如 next-drag-drop-open 的 5 条）；互操作 roundtrip 前置 cargo build 的 debug dll。MCP 未改动；覆盖率未重采。
 >
 > 2026-12-06 **dlt-full-columns**：DLT 十一列全链路。Rust UT 807 → **842**（+35，全在 core：DLT 规范行/元数据、页布局 v2、十一列列集与八个过滤维度；cabi 用例数不变，仅按 v2 页头/行宽更新断言）；Next.Tests 479 → **500**（+21：页 v2 解码、DLT 列渲染与双语列名、DLT 过滤条件/过滤行对齐、DLT 装载十一列）；MCP 184 → **221**（+37：页解码 v2、行记录 DLT 形状、描述面断言）。实测串行 Rust **core 842 / cabi 52**（2 ignored）、合并后 Next **526/526**（含并行变更 next-stats-crash-panel 的用例）、MCP **221/221**（引擎 e2e 启用）、主仓 en-US **932/932** 全绿；覆盖率未重采。
@@ -786,7 +793,7 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **894/894**（串行，2026-12-06；`--workspace` 口径：core 842 + cabi 52，
+「串行口径 N 条」。本机实测：Rust UT **898/898**（串行，2026-12-06；`--workspace` 口径：core 842 + cabi 56，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
 随主仓 en-US 全量复跑通过）。
 
@@ -952,6 +959,18 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
 
+> 2026-12-06 **logcore-abi-introspection**：MCP 全量实测 **240 条，240 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向本次构建的真实引擎 dll，引擎 e2e 启用；单文件串行执行）。
+> 本次新增 8 条——绑定降级 3 条（`abi_info_absent_degrades_to_legacy`、
+> `abi_info_nonzero_rc_degrades`、`abi_info_malformed_payload_degrades`）、
+> 有效负载与 dll 位置 2 条（`abi_info_maps_valid_payload`、dll 路径与来源可供诊断）、
+> 诊断格式化 2 条（`abi_info_legacy_diagnostic`、`abi_info_diagnostic_fields`）、
+> 真实 dll 端到端 1 条（`abi_info_diagnostic_on_stderr`）。
+> 当前树既有用例为 232 条（与上一文档基线 225 的 7 条差异为此前未入账的既有用例，本次一并计入）；
+> 工具 schema、标题与描述均未改动；Rust 侧 +4 见 §6。
+> 注：默认并发执行时 `log-access` 的进度节流用例曾 120s 超时一次；该用例单跑 107.7s、
+> 串行全量 92.5s 均通过，属既有耗时抖动，非本次改动引入。
+>
 > 2026-12-06 **mcp-tool-schema-surface**：MCP 全量实测 **225 条，225 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll，引擎 e2e 启用）。较此前基线 **214 条 +11**——
 > 声明面 8 条（列举每个工具条目含根为对象的出参模式；列举的出参模式与该工具声明的出参模式同源；

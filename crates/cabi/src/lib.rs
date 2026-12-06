@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use logcore_core::error::{CoreError, CoreResult, INTERNAL, INVALID_STATE, OK};
 use logcore_core::events::events_json;
@@ -23,6 +23,18 @@ use logcore_core::state::{self, Op, State};
 thread_local! {
     static LAST_ERROR: RefCell<Option<CoreError>> = const { RefCell::new(None) };
 }
+
+/// ABI 兼容版本：首版为 1；仅在不兼容变更时递增。
+const ABI_VERSION: u32 = 1;
+
+/// 本构建支持的增量能力标识（字典序、无重复）。
+const ABI_CAPABILITIES: &[&str] = &[
+    "crashKinds",
+    "queryAggregate",
+    "queryCrashes",
+    "startupMaintain",
+    "timeRange",
+];
 
 fn record(err: CoreError) -> i32 {
     let code = err.code;
@@ -755,6 +767,25 @@ pub extern "C" fn logcore_startup_maintain(
     })
 }
 
+/// ABI 自省：返回 ABI 兼容版本、引擎版本与能力标识集合（JSON）。
+///
+/// 无入参、无句柄，任意引擎状态下可调用；返回值只由构建期常量决定，
+/// 不改变引擎状态、事件队列或任何源的行为。
+#[no_mangle]
+pub extern "C" fn logcore_abi_info(out_json: *mut *mut c_char) -> i32 {
+    guard(|| {
+        let value = json!({
+            "abiVersion": ABI_VERSION,
+            "engineVersion": env!("CARGO_PKG_VERSION"),
+            "capabilities": ABI_CAPABILITIES,
+        });
+        match write_json_out(out_json, &value) {
+            Ok(()) => OK,
+            Err(e) => record(e),
+        }
+    })
+}
+
 /// 结束全部 core 拉起的代理并清空登记（不关闭源、不释放句柄，幂等）。
 #[no_mangle]
 pub extern "C" fn logcore_shutdown() -> i32 {
@@ -887,6 +918,84 @@ mod tests {
     fn ffi_panic_maps_to_error_code() {
         assert_eq!(logcore_test_panic(), INTERNAL);
         assert_eq!(take_error()["code"], INTERNAL);
+    }
+
+    #[test]
+    fn abi_info_reports_version_and_capabilities() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        assert_eq!(value["abiVersion"].as_u64(), Some(u64::from(ABI_VERSION)));
+        assert_eq!(
+            value["engineVersion"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!value["capabilities"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn abi_info_rejects_null_out() {
+        assert_eq!(logcore_abi_info(std::ptr::null_mut()), INVALID_ARG);
+        let err = take_error();
+        assert_eq!(err["code"], INVALID_ARG);
+        assert_eq!(err["params"]["field"], "out");
+    }
+
+    #[test]
+    fn abi_info_capabilities_match_expected() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            caps,
+            vec![
+                "crashKinds",
+                "queryAggregate",
+                "queryCrashes",
+                "startupMaintain",
+                "timeRange"
+            ]
+        );
+        let mut sorted = caps.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(caps, sorted, "能力标识必须按字典序且无重复");
+    }
+
+    #[test]
+    fn abi_info_does_not_change_state_or_events() {
+        let dir = temp_dir("ffi-abi-info");
+        let file = text_file(&dir, "a.log", &["11-14 12:00:01.123  1  2 I Tag: x"]);
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-abi", "", &[], 500, "Auto");
+        let (code, handle, _) = plan(&req);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Loaded));
+        assert!(
+            wait_until(|| poll(handle).as_array().unwrap().is_empty()),
+            "装载事件未排空"
+        );
+        let state_before = handle_ref(handle).state();
+        let rows_before = descriptor(handle)["rowCount"].clone();
+
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        logcore_free_string(out);
+
+        assert_eq!(handle_ref(handle).state(), state_before);
+        assert_eq!(descriptor(handle)["rowCount"], rows_before);
+        assert!(
+            poll(handle).as_array().unwrap().is_empty(),
+            "自省调用不得产生事件"
+        );
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
     }
 
     #[test]

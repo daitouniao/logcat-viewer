@@ -14,7 +14,7 @@
 import koffi from 'koffi';
 
 import { mapEngineError } from './codes.js';
-import { resolveDllPath } from './discovery.js';
+import { resolveDllPath, type DllSource } from './discovery.js';
 import { decodePage } from './layout.js';
 
 /** 句柄槽位号：宿主侧引用引擎句柄的唯一凭据。 */
@@ -62,6 +62,13 @@ export interface MaintainStats {
   freedBytes: number;
 }
 
+/** 引擎 ABI 自省结果（core `logcore_abi_info` 的返回形状）。 */
+export interface AbiInfo {
+  abiVersion: number;
+  engineVersion: string;
+  capabilities: string[];
+}
+
 /** 绑定实例：持 dll 与句柄槽位表。单线程使用，不做内部加锁。 */
 export class LogcoreBinding {
   private readonly slots = new Map<SlotId, Slot>();
@@ -76,8 +83,14 @@ export class LogcoreBinding {
    */
   private readonly optionalFns: Record<string, KoffiFn | undefined>;
 
-  private constructor(lib: LogcoreLib) {
+  /** 解析到的引擎 dll 路径与来源（供诊断记录）。 */
+  readonly dllPath: string;
+  readonly dllSource: DllSource | null;
+
+  private constructor(lib: LogcoreLib, dllPath: string, dllSource: DllSource | null) {
     this.lib = lib;
+    this.dllPath = dllPath;
+    this.dllSource = dllSource;
 
     // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> / Box<ExportJob> 裸指针。
     const SourceHandle = koffi.pointer('SourceHandle', koffi.opaque());
@@ -144,11 +157,13 @@ export class LogcoreBinding {
       shutdown: lib.func('int32_t logcore_shutdown()'),
     };
 
-    // 可选导出：维护原语缺失时只降级本项能力，不影响其它导出与整体可用性。
+    // 可选导出：缺失时只降级本项能力，不影响其它导出与整体可用性。
+    // 当前可选导出：startupMaintain、abiInfo。
     this.optionalFns = {
       startupMaintain: this.tryBind(
         'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
       ),
+      abiInfo: this.tryBind('int32_t logcore_abi_info(_Out_ LogcoreStr *out_json)'),
     };
   }
 
@@ -174,7 +189,7 @@ export class LogcoreBinding {
     }
     try {
       const lib = koffi.load(resolution.path);
-      return new LogcoreBinding(lib);
+      return new LogcoreBinding(lib, resolution.path, resolution.source);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new EngineUnavailableError(`Failed to load logcore library (${resolution.path}): ${detail}`);
@@ -553,6 +568,61 @@ export class LogcoreBinding {
       evicted: num(parsed.evicted),
       kept: num(parsed.kept),
       freedBytes: num(parsed.freedBytes),
+    };
+  }
+
+  // ── ABI 自省（可选能力） ──
+
+  /**
+   * 引擎 ABI 自省：返回 ABI 版本、引擎版本与能力标识集合。
+   *
+   * 符号缺失、调用返回非零、返回内容无法解析或字段类型不符时返回 null；
+   * 任何情况下不抛异常，避免自省失败影响引擎加载与既有工具。
+   */
+  abiInfo(): AbiInfo | null {
+    const fn = this.optionalFns['abiInfo'];
+    if (fn === undefined) return null;
+
+    const out = [null];
+    let rc: number;
+    try {
+      rc = fn(out) as number;
+    } catch {
+      return null;
+    }
+    if (rc !== 0) {
+      try {
+        this.takeError();
+      } catch {
+        // 自省失败不污染后续调用。
+      }
+      return null;
+    }
+
+    const raw: unknown = out[0];
+    if (typeof raw !== 'string') return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const value = parsed as Partial<AbiInfo>;
+    if (
+      typeof value.abiVersion !== 'number' ||
+      !Number.isInteger(value.abiVersion) ||
+      typeof value.engineVersion !== 'string' ||
+      value.engineVersion === '' ||
+      !Array.isArray(value.capabilities) ||
+      !value.capabilities.every((item) => typeof item === 'string')
+    ) {
+      return null;
+    }
+    return {
+      abiVersion: value.abiVersion,
+      engineVersion: value.engineVersion,
+      capabilities: [...value.capabilities],
     };
   }
 
