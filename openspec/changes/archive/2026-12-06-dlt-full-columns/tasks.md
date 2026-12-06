@@ -58,7 +58,7 @@
 - [x] 11.1 跑受影响测试与全量测试，确认无新增失败；验证：`cargo test` 与 next/MCP 测试全绿，记录实际命令与结果。（结果：`cargo test -- --test-threads=1` → core 842 passed / 2 ignored、cabi 52 passed；`dotnet test Next.Tests` → 500 passed；`npm test` → 221 passed。并行跑 cargo 时 proxy/源用例因共享单例抖动，串行全绿，属既有环境问题。）
 - [x] 11.2 按回归口径跑 en-US 全量；验证：`bash scripts/run-tests-en-us.sh` 全绿。（实际：本机无 bash/WSL，按脚本等价口径在 PowerShell 设置 `LOGCAT_FORCE_UI_CULTURE=en-US` 等变量并以 Release 构建+跑全量 → 932 passed / 0 failed。）
 - [x] 11.3 从 worktree 构建 MCP 并按项目部署约定部署（先备份 `dist`、再同步、再冒烟）；验证：工具清单齐全，`rows`/`context`/`search` 描述包含新字段与新条件断言。（实际：备份 `dist.bak-20261206-080423`；`vendor/logcore.dll` 备份为 `.bak-20261206` 后同步 debug 构建 dll；冒烟 7 工具齐全，rows/search/export/context 新字段与条件断言全真。）
-- [ ] 11.4 把 `wt/dlt-full-columns` 合入目标分支 `master`；验证：合入完成、工作区干净，归档前置条件（tasks 全关 + 已合入）满足。
+- [x] 11.4 把 `wt/dlt-full-columns` 合入目标分支 `master`；验证：合入完成、工作区干净，归档前置条件（tasks 全关 + 已合入）满足。（实际：`a60fe39` 提交后以 `eee620e` 合入 `master`，仅 `docs/TESTING.md` 冲突已按双记录合并解决。）
 - [x] 11.5 按实际结果更新 `docs/TESTING.md` 的用例数/覆盖率与 README 两个语言的徽章及当前用例数；验证：数字一致、无残留旧值。（实际：主仓用例仍 **932**、覆盖率未重采，README 徽章与数字不需改动；`docs/TESTING.md` 新增 2026-12-06 记录并更新 §6 串行口径为 core 842 + cabi 52；合并后 Next 实测 **526/526**。）
 
 ## Workflow follow-up
