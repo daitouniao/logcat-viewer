@@ -18,5 +18,15 @@
   {
     "path": "\\\\server\\share\\logs\\a.log",
     "entry": "a_7348509ef1a38847.lcs"
+  },
+  {
+    "path": "C:\\logs\\sample.log",
+    "encoding": "Utf16Le",
+    "entry": "sample_a456da50f98c1a52.lcs"
+  },
+  {
+    "path": "C:\\logs\\sample.log",
+    "encoding": "Utf16Be",
+    "entry": "sample_a485e650f9b39f78.lcs"
   }
 ]

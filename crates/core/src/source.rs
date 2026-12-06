@@ -720,6 +720,7 @@ impl SourceHandle {
                                 None => encoding_from_window(
                                     &sample,
                                     req.options.probe_window_bytes,
+                                    req.options.probe_threshold,
                                     &open_path,
                                 ),
                             });
@@ -1771,7 +1772,7 @@ fn stream_load(
     publish: &dyn Fn(Vec<Arc<Segment>>),
 ) -> CoreResult<(Payload, Vec<Arc<Segment>>)> {
     let mut store = Store::with_encoding(encoding);
-    let mut feeder = LineFeeder::new();
+    let mut feeder = LineFeeder::new(encoding);
     // 首块至少 3 字节，保证首行 BOM 判定不跨空转
     let mut block = chunk_sizes.0.max(3);
     let mut off: u64 = 0;
@@ -1860,14 +1861,19 @@ fn check_cancel_hook(shared: &Shared) -> impl Fn() -> bool + '_ {
 
 /// 由 plan 嗅探样本判定编码（design D1）：样本已到 EOF 时整份即一个窗口直接判定；
 /// 否则按固定窗口重新读取头/中/尾三窗口聚合判定；窗口读取失败按 `Utf8`。
-fn encoding_from_window(sample: &[u8], probe_window: usize, open_path: &str) -> Encoding {
+fn encoding_from_window(
+    sample: &[u8],
+    probe_window: usize,
+    probe_threshold: f64,
+    open_path: &str,
+) -> Encoding {
     // 样本长度不足嗅探窗口说明已读到 EOF（整份文件在样本内）。
     if sample.len() < probe_window {
-        return encoding::detect(sample);
+        return encoding::detect(sample, probe_threshold);
     }
     match File::open(open_path) {
         Ok(f) => match f.metadata() {
-            Ok(m) => detect_file_encoding(&f, m.len()),
+            Ok(m) => detect_file_encoding(&f, m.len(), probe_threshold),
             Err(_) => Encoding::Utf8,
         },
         Err(_) => Encoding::Utf8,
@@ -1875,9 +1881,9 @@ fn encoding_from_window(sample: &[u8], probe_window: usize, open_path: &str) -> 
 }
 
 /// 多窗口自动判定；窗口读取失败不使获取失败，按 `Utf8` 继续。
-fn detect_file_encoding(file: &File, size: u64) -> Encoding {
+fn detect_file_encoding(file: &File, size: u64, probe_threshold: f64) -> Encoding {
     encoding::read_windows(file, size)
-        .map(|windows| encoding::detect_windows(&windows))
+        .map(|windows| encoding::detect_windows(&windows, probe_threshold))
         .unwrap_or(Encoding::Utf8)
 }
 
@@ -1886,7 +1892,7 @@ fn load_local(
     shared: &Arc<Shared>,
     marks: &Arc<Marks>,
 ) -> CoreResult<()> {
-    let (display, open_path, plan_identity, plan_encoding, cache, cache_hit, override_encoding) = {
+    let (display, open_path, plan_identity, plan_encoding, cache, cache_hit, override_encoding, probe_threshold) = {
         let mut g = inner.lock().unwrap();
         let display = g.request.path.clone().unwrap();
         let open_path = open_path_for(&display);
@@ -1898,6 +1904,7 @@ fn load_local(
             g.cache.clone(),
             g.cache_hit.take(),
             g.request.options.encoding,
+            g.request.options.probe_threshold,
         )
     };
 
@@ -1912,7 +1919,7 @@ fn load_local(
         Some(enc) => enc,
         None => match plan_encoding {
             Some(enc) if !changed => enc,
-            _ => detect_file_encoding(&file, identity.size),
+            _ => detect_file_encoding(&file, identity.size, probe_threshold),
         },
     };
     {
@@ -2063,7 +2070,7 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
     // 代理源在暂存完成后、建文档前判定编码；显式指定时直接采用、跳过自动判定。
     let encoding = match override_encoding {
         Some(enc) => enc,
-        None => detect_file_encoding(&file, size),
+        None => detect_file_encoding(&file, size, probe_threshold),
     };
     {
         let mut g = inner.lock().unwrap();

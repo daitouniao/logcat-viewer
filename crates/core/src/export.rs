@@ -1009,6 +1009,36 @@ mod tests {
             }
         }
 
+        fn from_utf16(tag: &str, lines: &[&[u8]]) -> Self {
+            let dir = temp_dir(tag);
+            let source = dir.join("source.log");
+            // UTF-16LE BOM + 每行原始字节 + `0A 00`；行偏移按去 BOM 后的字节坐标记录。
+            let mut data = vec![0xFF, 0xFE];
+            let mut store = crate::segment::Store::with_encoding(Encoding::Utf16Le);
+            let mut off = 2u64;
+            for line in lines {
+                data.extend_from_slice(line);
+                store.push_line(line, off);
+                off += line.len() as u64;
+                data.extend_from_slice(&[0x0A, 0x00]);
+                off += 2;
+            }
+            fs::write(&source, &data).unwrap();
+            let payload = Arc::new(store.into_payload());
+            let file = Arc::new(File::open(&source).unwrap());
+            let display = source.to_string_lossy().into_owned();
+            let result = Arc::new(ResultSet::identity(payload.row_count() as u32));
+            Self {
+                dir,
+                source,
+                payload,
+                file,
+                display,
+                encoding: Encoding::Utf16Le,
+                result,
+            }
+        }
+
         fn with_rows(mut self, rows: Vec<u32>) -> Self {
             self.result = Arc::new(ResultSet::from_rows(
                 rows,
@@ -1153,6 +1183,25 @@ mod tests {
         assert_eq!(terminal(&events)["type"], "done");
         let expected = format!("{}\n{}\n{}\n", lines[2], lines[5], lines[9]);
         assert_eq!(fs::read_to_string(&target).unwrap(), expected);
+    }
+
+    #[test]
+    fn utf16_export_equals_page() {
+        // “中文” LE = 2D 4E 87 65；“ab” LE = 61 00 62 00。
+        let zh: &[u8] = &[0x2D, 0x4E, 0x87, 0x65];
+        let ab: &[u8] = &[0x61, 0x00, 0x62, 0x00];
+        let f = Fixture::from_utf16("export-utf16", &[zh, ab]);
+        let target = f.target("out.log");
+        let job = f.begin(&target, false).unwrap();
+        let events = wait_events(&job);
+        assert_eq!(terminal(&events)["type"], "done");
+        let page_line = Encoding::Utf16Le.decode(zh).into_owned();
+        let page_ab = Encoding::Utf16Le.decode(ab).into_owned();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{page_line}\n{page_ab}\n"),
+            "导出与页使用同一归一文本"
+        );
     }
 
     #[test]

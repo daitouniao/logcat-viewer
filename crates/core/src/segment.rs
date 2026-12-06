@@ -120,6 +120,11 @@ impl Store {
         }
     }
 
+    /// 当前行文本归一编码（行尾与 BOM 剥离按编码分支）。
+    pub(crate) fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
     /// 已索引行数（跨段累计）。
     pub fn rows(&self) -> usize {
         self.rows
@@ -469,16 +474,40 @@ pub fn chunk_ranges(data: &[u8], first: usize, steady: usize) -> Vec<(usize, usi
     out
 }
 
-/// 单行喂入：剥行尾 `\r`；偏移为 0 的行（文档首行）剥 UTF-8 BOM 并把偏移后移 3。
+/// 单行喂入：按编码剥行尾回车与首行 BOM。
+/// UTF-8 剥单字节 `\r` 与 3 字节 BOM；UTF-16 剥双字节 `U+000D` 与 2 字节 BOM（偏移后移 2）。
 fn feed_line(store: &mut Store, raw: &[u8], offset: u64) {
+    let encoding = store.encoding();
     let mut line = raw;
-    if line.last() == Some(&b'\r') {
+    if encoding.is_utf16() {
+        let cr = match encoding {
+            Encoding::Utf16Le => [0x0D, 0x00],
+            Encoding::Utf16Be => [0x00, 0x0D],
+            _ => unreachable!(),
+        };
+        if line.ends_with(&cr) {
+            line = &line[..line.len() - 2];
+        }
+    } else if line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
     }
     let mut off = offset;
-    if off == 0 && line.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        off += 3;
-        line = &line[3..];
+    if off == 0 {
+        match encoding {
+            Encoding::Utf8 if line.starts_with(&[0xEF, 0xBB, 0xBF]) => {
+                off += 3;
+                line = &line[3..];
+            }
+            Encoding::Utf16Le if line.starts_with(&[0xFF, 0xFE]) => {
+                off += 2;
+                line = &line[2..];
+            }
+            Encoding::Utf16Be if line.starts_with(&[0xFE, 0xFF]) => {
+                off += 2;
+                line = &line[2..];
+            }
+            _ => {}
+        }
     }
     store.push_line(line, off);
 }
@@ -502,26 +531,29 @@ pub fn feed_range(store: &mut Store, data: &[u8], start: usize, end: usize) {
 
 /// 跨块切行器：调用方按块写入字节，完整行即时喂给 [`Store`]，残行留到下一块。
 /// 块边界可以落在行内任意位置（含 `\r\n` 中间、BOM 中间）。
+/// UTF-16 按 2 字节代码单元定位换行/回车，块边界只剩半个代码单元时残行跨块保留。
 pub struct LineFeeder {
     buf: Vec<u8>,
     /// 已扫描但未成行的尾部字节数（这些字节不会有换行，下次从 `buf[carry]` 起续扫）。
     carry: usize,
     /// `buf[0]` 在文档中的绝对字节偏移。
     base: u64,
+    encoding: Encoding,
 }
 
 impl Default for LineFeeder {
     fn default() -> Self {
-        Self::new()
+        Self::new(Encoding::Utf8)
     }
 }
 
 impl LineFeeder {
-    pub fn new() -> Self {
+    pub fn new(encoding: Encoding) -> Self {
         Self {
             buf: Vec::new(),
             carry: 0,
             base: 0,
+            encoding,
         }
     }
 
@@ -535,6 +567,37 @@ impl LineFeeder {
     pub fn commit(&mut self, store: &mut Store, n: usize) {
         let end = self.carry + n;
         let mut start = 0usize;
+        if self.encoding.is_utf16() {
+            let mut scan = self.carry;
+            // 残行尾部若只有半个代码单元，回退 1 字节重扫成对。
+            if (self.base + scan as u64) % 2 == 1 {
+                scan -= 1;
+            }
+            while scan + 1 < end {
+                if (self.base + scan as u64) % 2 == 1 {
+                    scan += 1;
+                    continue;
+                }
+                let unit = match self.encoding {
+                    Encoding::Utf16Le => u16::from_le_bytes([self.buf[scan], self.buf[scan + 1]]),
+                    Encoding::Utf16Be => u16::from_be_bytes([self.buf[scan], self.buf[scan + 1]]),
+                    _ => unreachable!(),
+                };
+                if unit == 0x000A {
+                    feed_line(store, &self.buf[start..scan], self.base + start as u64);
+                    start = scan + 2;
+                    scan = start;
+                } else {
+                    scan += 2;
+                }
+            }
+            let tail = end - start;
+            self.buf.copy_within(start..end, 0);
+            self.buf.truncate(tail);
+            self.base += start as u64;
+            self.carry = tail;
+            return;
+        }
         let mut scan = self.carry;
         while scan < end {
             match self.buf[scan..end].iter().position(|b| *b == b'\n') {
@@ -668,7 +731,7 @@ mod tests {
     /// 按给定块长循环把数据喂给切行器，装载结束再收尾。
     fn feed_chunks(data: &[u8], sizes: &[usize]) -> (Payload, Vec<Arc<Segment>>) {
         let mut store = Store::new();
-        let mut feeder = LineFeeder::new();
+        let mut feeder = LineFeeder::new(Encoding::Utf8);
         let mut pos = 0usize;
         let mut i = 0usize;
         while pos < data.len() {
@@ -933,5 +996,122 @@ mod tests {
         assert_eq!(meta.has_session, vec![true, false]);
         assert_eq!(meta.mcnts, vec![77, 78]);
         assert_eq!(meta.noars, vec![1, 0]);
+    }
+
+    // UTF-16 字节字面量（不经编码器生成，避免同库自证）。
+    const UTF16_LE_BOM: [u8; 2] = [0xFF, 0xFE];
+    const UTF16_BE_BOM: [u8; 2] = [0xFE, 0xFF];
+    // "aa\nbb\n"：LE 为 61 00 61 00 0A 00 62 00 62 00 0A 00。
+    const UTF16_LE_LINES: &[u8] = &[0x61, 0x00, 0x61, 0x00, 0x0A, 0x00, 0x62, 0x00, 0x62, 0x00, 0x0A, 0x00];
+    // "aa\nbb\n"：BE 为 00 61 00 61 00 0A 00 62 00 62 00 0A。
+    const UTF16_BE_LINES: &[u8] = &[0x00, 0x61, 0x00, 0x61, 0x00, 0x0A, 0x00, 0x62, 0x00, 0x62, 0x00, 0x0A];
+
+    fn feed_utf16(data: &[u8], encoding: Encoding, sizes: &[usize]) -> (Payload, Vec<Arc<Segment>>) {
+        let mut store = Store::with_encoding(encoding);
+        let mut feeder = LineFeeder::new(encoding);
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while pos < data.len() {
+            let n = sizes[i % sizes.len()].max(1).min(data.len() - pos);
+            feeder.reserve(n).copy_from_slice(&data[pos..pos + n]);
+            feeder.commit(&mut store, n);
+            pos += n;
+            i += 1;
+        }
+        feeder.finish(&mut store);
+        store.into_parts()
+    }
+
+    fn line_texts(payload: &Payload, data: &[u8], encoding: Encoding) -> Vec<String> {
+        (0..payload.offs.len())
+            .map(|i| {
+                let off = payload.offs[i] as usize;
+                let len = payload.lens[i] as usize;
+                encoding.decode(&data[off..off + len]).into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn utf16le_line_split_keeps_code_units() {
+        let mut data = UTF16_LE_BOM.to_vec();
+        data.extend_from_slice(UTF16_LE_LINES);
+        for sizes in [&[1usize][..], &[2, 3, 5][..], &[64][..]] {
+            let (payload, _) = feed_utf16(&data, Encoding::Utf16Le, sizes);
+            assert_eq!(line_texts(&payload, &data, Encoding::Utf16Le), vec!["aa", "bb"]);
+        }
+    }
+
+    #[test]
+    fn utf16be_line_split_keeps_code_units() {
+        let mut data = UTF16_BE_BOM.to_vec();
+        data.extend_from_slice(UTF16_BE_LINES);
+        for sizes in [&[1usize][..], &[2, 3, 5][..], &[64][..]] {
+            let (payload, _) = feed_utf16(&data, Encoding::Utf16Be, sizes);
+            assert_eq!(line_texts(&payload, &data, Encoding::Utf16Be), vec!["aa", "bb"]);
+        }
+    }
+
+    #[test]
+    fn utf16_crlf_stripped_per_encoding() {
+        let le = [
+            UTF16_LE_BOM.as_slice(),
+            &[0x61, 0x00, 0x61, 0x00, 0x0D, 0x00, 0x0A, 0x00, 0x62, 0x00, 0x62, 0x00, 0x0D, 0x00, 0x0A, 0x00],
+        ]
+        .concat();
+        let (payload, _) = feed_utf16(&le, Encoding::Utf16Le, &[3]);
+        assert_eq!(line_texts(&payload, &le, Encoding::Utf16Le), vec!["aa", "bb"]);
+        assert!(line_texts(&payload, &le, Encoding::Utf16Le).iter().all(|t| !t.contains('\r')));
+
+        let be = [
+            UTF16_BE_BOM.as_slice(),
+            &[0x00, 0x61, 0x00, 0x61, 0x00, 0x0D, 0x00, 0x0A, 0x00, 0x62, 0x00, 0x62, 0x00, 0x0D, 0x00, 0x0A],
+        ]
+        .concat();
+        let (payload, _) = feed_utf16(&be, Encoding::Utf16Be, &[3]);
+        assert_eq!(line_texts(&payload, &be, Encoding::Utf16Be), vec!["aa", "bb"]);
+        assert!(line_texts(&payload, &be, Encoding::Utf16Be).iter().all(|t| !t.contains('\r')));
+    }
+
+    #[test]
+    fn utf16_bom_stripped_offset_shift() {
+        let mut data = UTF16_LE_BOM.to_vec();
+        data.extend_from_slice(UTF16_LE_LINES);
+        let (payload, _) = feed_utf16(&data, Encoding::Utf16Le, &[3]);
+        assert_eq!(payload.offs[0], 2, "首行剥离 BOM 后从字节 2 起");
+        assert_eq!(payload.lens[0], 4, "lens 不含 BOM 与换行");
+        assert_eq!(line_texts(&payload, &data, Encoding::Utf16Le)[0], "aa");
+    }
+
+    #[test]
+    fn utf16_inner_bom_preserved() {
+        // 第二行行首是合法 U+FEFF（LE: FF FE），只有文档首行才剥 BOM。
+        let data = [
+            UTF16_LE_BOM.as_slice(),
+            &[0x61, 0x00, 0x0A, 0x00],
+            &[0xFF, 0xFE, 0x62, 0x00, 0x0A, 0x00],
+        ]
+        .concat();
+        let (payload, _) = feed_utf16(&data, Encoding::Utf16Le, &[3]);
+        assert_eq!(line_texts(&payload, &data, Encoding::Utf16Le), vec!["a", "\u{FEFF}b"]);
+    }
+
+    #[test]
+    fn utf16_odd_tail_replaced() {
+        let mut data = UTF16_LE_BOM.to_vec();
+        data.extend_from_slice(&[0x61, 0x00, 0x62, 0x00, 0x41]);
+        let (payload, _) = feed_utf16(&data, Encoding::Utf16Le, &[3]);
+        assert_eq!(line_texts(&payload, &data, Encoding::Utf16Le), vec!["ab\u{FFFD}"]);
+    }
+
+    #[test]
+    fn stream_load_utf16_matches_whole_across_chunk_sizes() {
+        let mut data = UTF16_LE_BOM.to_vec();
+        data.extend_from_slice(UTF16_LE_LINES);
+        let (whole, _) = feed_utf16(&data, Encoding::Utf16Le, &[data.len()]);
+        for sizes in [&[1usize][..], &[2, 3, 5][..], &[7, 4][..]] {
+            let (chunked, _) = feed_utf16(&data, Encoding::Utf16Le, sizes);
+            assert_eq!(chunked, whole, "UTF-16 分块 ≡ 整份（sizes={sizes:?}）");
+        }
     }
 }

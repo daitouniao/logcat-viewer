@@ -1,29 +1,14 @@
 //! 文本嗅探（D5 / spec「文本嗅探规则」）：固定窗口读头部，统计控制字符占比，
-//! 严格大于阈值判非文本；空文件判文本；宽字符（UTF-16）特征判非文本。
+//! 严格大于阈值判非文本；空文件判文本；宽字符按可解码性判定，UTF-32 BOM 拒收。
 
 use std::fs::File;
 use std::io::Read;
 
+use crate::encoding::{is_utf32_bom, utf16_bom, wide_direction};
+
 /// 白名单之外的控制字符与删除符计入「非文本」证据。
 pub fn is_control_byte(b: u8) -> bool {
     (b < 0x20 && !matches!(b, 0x09 | 0x0A | 0x0C | 0x0D)) || b == 0x7F
-}
-
-/// 字节序特征：BOM，或明显的宽字符零字节排布。
-pub fn looks_like_wide_encoding(sample: &[u8]) -> bool {
-    if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
-        return true;
-    }
-    // UTF-16LE ASCII 文本每两字节一个 0x00；UTF-16BE 每两字节首个为 0x00
-    if sample.len() >= 4 {
-        let le_zeros = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
-        let be_zeros = sample.iter().step_by(2).filter(|b| **b == 0).count();
-        let pairs = sample.len() / 2;
-        if pairs >= 2 && ((le_zeros * 2 >= pairs) || (be_zeros * 2 >= pairs)) {
-            return true;
-        }
-    }
-    false
 }
 
 /// 判定一段样本是否为文本。空样本（空文件）判文本。
@@ -31,8 +16,15 @@ pub fn sample_is_text(sample: &[u8], threshold: f64) -> bool {
     if sample.is_empty() {
         return true;
     }
-    if looks_like_wide_encoding(sample) {
+    if is_utf32_bom(sample) {
         return false;
+    }
+    if utf16_bom(sample).is_some() {
+        return true;
+    }
+    // 无 BOM：零字节排布稳定且按冻结方向可解码（无未配对代理、控制字符不超阈值）。
+    if wide_direction(sample, 0, threshold).is_some() {
+        return true;
     }
     let control = sample.iter().filter(|b| is_control_byte(**b)).count();
     let ratio = control as f64 / sample.len() as f64;
@@ -132,16 +124,36 @@ mod tests {
     }
 
     #[test]
-    fn probe_utf16_is_binary() {
-        // BOM
+    fn probe_utf16_bom_is_text() {
         let mut bom = vec![0xFF, 0xFE];
-        bom.extend("hello".encode_utf16().flat_map(|u| u.to_le_bytes()));
-        assert!(!sample_is_text(&bom, 0.10));
-        // 无 BOM 但零字节排布明显
-        let le: Vec<u8> = "hello world".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        assert!(!sample_is_text(&le, 0.10));
+        bom.extend_from_slice(b"h\0e\0l\0l\0o\0");
+        assert!(sample_is_text(&bom, 0.10));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend_from_slice(b"\0h\0e\0l\0l\0o");
+        assert!(sample_is_text(&be, 0.10));
+    }
+
+    #[test]
+    fn probe_bomless_utf16_is_text() {
+        let le = b"h\0e\0l\0l\0o\0 \0w\0o\0r\0l\0d\0";
+        assert!(sample_is_text(le, 0.10));
         // 普通 UTF-8 中文不受影响
         assert!(sample_is_text("中文日志\n".as_bytes(), 0.10));
+    }
+
+    #[test]
+    fn probe_utf16_unpaired_surrogate_is_binary() {
+        // 稳定零字节排布，但含不在窗口尾部的孤立高代理：不判文本。
+        let sample = [0x3Du8, 0xD8, 0x41, 0x00, 0x42, 0x00];
+        assert!(!sample_is_text(&sample, 0.10));
+    }
+
+    #[test]
+    fn probe_utf32_bom_is_binary() {
+        let sample = [0xFFu8, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00];
+        assert!(!sample_is_text(&sample, 0.10));
+        let be = [0x00u8, 0x00, 0xFE, 0xFF, 0x00, 0x00, 0x00, 0x41];
+        assert!(!sample_is_text(&be, 0.10));
     }
 
     #[test]

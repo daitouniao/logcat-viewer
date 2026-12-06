@@ -446,6 +446,8 @@ fn encoding_salt(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Utf8 => "",
         Encoding::Gbk => "|gbk",
+        Encoding::Utf16Le => "|utf16le",
+        Encoding::Utf16Be => "|utf16be",
     }
 }
 
@@ -790,10 +792,16 @@ pub mod tests {
         for item in vec.as_array().unwrap() {
             let path = item["path"].as_str().unwrap();
             let entry = item["entry"].as_str().unwrap();
+            let encoding = match item.get("encoding").and_then(|v| v.as_str()) {
+                None => Encoding::Utf8,
+                Some("Utf16Le") => Encoding::Utf16Le,
+                Some("Utf16Be") => Encoding::Utf16Be,
+                Some(other) => panic!("golden 向量含未知编码：{other}"),
+            };
             assert_eq!(
-                derive_name(path, Encoding::Utf8),
+                derive_name(path, encoding),
                 entry,
-                "键派生与 C# 实现不一致：{path}"
+                "键派生与 golden 向量不一致：{path} / {encoding:?}"
             );
         }
     }
@@ -815,6 +823,27 @@ pub mod tests {
         assert_ne!(utf8, gbk, "Gbk 判别盐必须改变哈希");
         assert_eq!(&utf8[..utf8.len() - 20], &gbk[..gbk.len() - 20], "前缀不变，仅哈希不同");
         assert_eq!(&utf8[utf8.len() - 4..], &gbk[gbk.len() - 4..], ".lcs");
+    }
+
+    #[test]
+    fn sidecar_key_utf16_distinct_from_utf8() {
+        let path = r"C:\logs\sample.log";
+        let utf8 = derive_name(path, Encoding::Utf8);
+        for encoding in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let key = derive_name(path, encoding);
+            assert_ne!(utf8, key, "{encoding:?} 判别盐必须改变哈希");
+            assert_eq!(&utf8[..utf8.len() - 20], &key[..key.len() - 20], "前缀不变");
+        }
+    }
+
+    #[test]
+    fn sidecar_key_utf16_directions_distinct() {
+        let path = r"C:\logs\sample.log";
+        assert_ne!(
+            derive_name(path, Encoding::Utf16Le),
+            derive_name(path, Encoding::Utf16Be),
+            "LE 与 BE 必须落到不同键"
+        );
     }
 
     #[test]

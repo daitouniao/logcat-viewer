@@ -1,7 +1,8 @@
-//! 文件源编码判定与文本归一（design D1–D3）。
+//! 文件源编码判定与文本归一（design D1–D4、D9–D11）。
 //!
 //! 判定使用固定 64 KiB 头部窗口（不随宿主嗅探窗口配置变化）；`Utf8` 源零拷贝、
-//! 行为不变，`Gbk` 源把行文本按 GBK 解码为 UTF-8，不可解码字节归一为替换字符。
+//! 行为不变，`Gbk` / `Utf16Le` / `Utf16Be` 源把行文本解码为 UTF-8，不可解码字节
+//! 归一为替换字符。
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -16,6 +17,8 @@ pub enum Encoding {
     #[default]
     Utf8,
     Gbk,
+    Utf16Le,
+    Utf16Be,
 }
 
 impl Encoding {
@@ -23,25 +26,54 @@ impl Encoding {
         match self {
             Encoding::Utf8 => "Utf8",
             Encoding::Gbk => "Gbk",
+            Encoding::Utf16Le => "Utf16Le",
+            Encoding::Utf16Be => "Utf16Be",
         }
     }
 
-    /// 行文本归一：`Utf8` 零拷贝借用；`Gbk` 解码为 owned UTF-8。
+    pub fn is_utf16(self) -> bool {
+        matches!(self, Encoding::Utf16Le | Encoding::Utf16Be)
+    }
+
+    /// 行文本归一：`Utf8` 零拷贝借用；其余编码解码为 owned UTF-8。
     pub fn normalize<'a>(self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
         match self {
             Encoding::Utf8 => Cow::Borrowed(bytes),
-            Encoding::Gbk => Cow::Owned(self.decode(bytes).into_owned().into_bytes()),
+            _ => Cow::Owned(self.decode(bytes).into_owned().into_bytes()),
         }
     }
 
-    /// 归一为字符串；`Utf8` 沿既有 lossy 口径。
+    /// 归一为字符串；`Utf8` 沿既有 lossy 口径。UTF-16 使用冻结方向的解码器，
+    /// 不做 BOM 嗅探切换（BOM 已在行切分首行剥离，design D4）。
     pub fn decode<'a>(self, bytes: &'a [u8]) -> Cow<'a, str> {
         match self {
             Encoding::Utf8 => String::from_utf8_lossy(bytes),
             Encoding::Gbk => encoding_rs::GBK.decode(bytes).0,
+            Encoding::Utf16Le => encoding_rs::UTF_16LE.decode_without_bom_handling(bytes).0,
+            Encoding::Utf16Be => encoding_rs::UTF_16BE.decode_without_bom_handling(bytes).0,
         }
     }
 }
+
+/// UTF-32 BOM：本期不支持，嗅探与判定都不得落入 UTF-16 分支。
+pub(crate) fn is_utf32_bom(sample: &[u8]) -> bool {
+    sample.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) || sample.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+}
+
+/// UTF-16 BOM 指示方向；`FF FE 00 00`（UTF-32LE）不算 UTF-16。
+pub(crate) fn utf16_bom(sample: &[u8]) -> Option<Encoding> {
+    if is_utf32_bom(sample) {
+        return None;
+    }
+    if sample.starts_with(&[0xFF, 0xFE]) {
+        Some(Encoding::Utf16Le)
+    } else if sample.starts_with(&[0xFE, 0xFF]) {
+        Some(Encoding::Utf16Be)
+    } else {
+        None
+    }
+}
+
 
 /// 一个判定窗口：`start` 为在文件中的起点，`prev` 为起点前一字节
 /// （`start == 0` 时无前字节），用于区分「窗口首字节是独立 ASCII」与
@@ -53,20 +85,42 @@ pub struct SampleWindow {
     pub prev: Option<u8>,
 }
 
-/// 判定编码（单窗口，等价于起点 0 的窗口）：窗口严格可解为 UTF-8
-/// （末尾截断的多字节前缀不算错）→ `Utf8`；否则按 GBK 解码，中日韩表意文字
-/// （含扩展 A）与中文标点/全角字符数严格大于替换字符数 → `Gbk`；
-/// 其余（含空窗口）→ `Utf8`。
-pub fn detect(sample: &[u8]) -> Encoding {
-    judge(sample, 0, None)
+/// 判定编码（单窗口，等价于起点 0 的窗口）：UTF-16 BOM 或可解码宽字符排布优先，
+/// 其次窗口严格可解为 UTF-8（末尾截断的多字节前缀不算错）→ `Utf8`；否则按 GBK
+/// 解码，中日韩表意文字（含扩展 A）与中文标点/全角字符数严格大于替换字符数 →
+/// `Gbk`；其余（含空窗口）→ `Utf8`。
+pub fn detect(sample: &[u8], threshold: f64) -> Encoding {
+    judge(sample, 0, None, threshold)
 }
 
-/// 多窗口聚合：任一窗口判 `Gbk` 即整体 `Gbk`，全部 `Utf8`（含无窗口）才整体 `Utf8`。
-pub fn detect_windows(windows: &[SampleWindow]) -> Encoding {
-    if windows
-        .iter()
-        .any(|w| judge(&w.bytes, w.start, w.prev) == Encoding::Gbk)
-    {
+/// 多窗口聚合：任一窗口判出 UTF-16 时取该方向（方向冲突以头部窗口为准），
+/// 否则任一窗口判 `Gbk` 即整体 `Gbk`，全部 `Utf8`（含无窗口）才整体 `Utf8`。
+pub fn detect_windows(windows: &[SampleWindow], threshold: f64) -> Encoding {
+    let mut head_utf16 = None;
+    let mut any_utf16 = None;
+    let mut any_gbk = false;
+    for w in windows {
+        match judge(&w.bytes, w.start, w.prev, threshold) {
+            Encoding::Utf16Le => {
+                if w.start == 0 {
+                    head_utf16 = Some(Encoding::Utf16Le);
+                }
+                any_utf16.get_or_insert(Encoding::Utf16Le);
+            }
+            Encoding::Utf16Be => {
+                if w.start == 0 {
+                    head_utf16 = Some(Encoding::Utf16Be);
+                }
+                any_utf16.get_or_insert(Encoding::Utf16Be);
+            }
+            Encoding::Gbk => any_gbk = true,
+            Encoding::Utf8 => {}
+        }
+    }
+    if let Some(enc) = head_utf16.or(any_utf16) {
+        return enc;
+    }
+    if any_gbk {
         Encoding::Gbk
     } else {
         Encoding::Utf8
@@ -112,7 +166,19 @@ pub fn read_windows(file: &File, size: u64) -> std::io::Result<Vec<SampleWindow>
     Ok(windows)
 }
 
-fn judge(bytes: &[u8], start: u64, prev: Option<u8>) -> Encoding {
+fn judge(bytes: &[u8], start: u64, prev: Option<u8>, threshold: f64) -> Encoding {
+    if start == 0 {
+        if is_utf32_bom(bytes) {
+            // 不支持的宽字符编码：不落入 UTF-16 分支；文件已在嗅探阶段被拒收。
+            return Encoding::Utf8;
+        }
+        if let Some(enc) = utf16_bom(bytes) {
+            return enc;
+        }
+    }
+    if let Some(enc) = wide_direction(bytes, start, threshold) {
+        return enc;
+    }
     let utf8_view = if start > 0 {
         skip_leading_continuations(bytes)
     } else {
@@ -142,6 +208,66 @@ fn judge(bytes: &[u8], start: u64, prev: Option<u8>) -> Encoding {
     } else {
         Encoding::Utf8
     }
+}
+
+/// 无 BOM 的宽字符方向识别：按窗口内稳定的零字节排布猜方向，再用冻结方向的
+/// 解码器验证可读性（无未配对代理、控制字符占比不超过阈值）。窗口起点可能落在
+/// 奇数偏移，先对齐到偶数；尾部不足一个代码单元的字节不计入。
+pub(crate) fn wide_direction(bytes: &[u8], start: u64, threshold: f64) -> Option<Encoding> {
+    let off = if start % 2 == 1 { 1 } else { 0 };
+    let slice = bytes.get(off..)?;
+    let even_len = slice.len() & !1;
+    if even_len < 4 {
+        return None;
+    }
+    let sample = &slice[..even_len];
+    let pairs = sample.len() / 2;
+    let le_zeros = sample.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+    let be_zeros = sample.iter().step_by(2).filter(|b| **b == 0).count();
+    let le = le_zeros * 2 >= pairs;
+    let be = be_zeros * 2 >= pairs;
+    let enc = match (le, be) {
+        (true, false) => Encoding::Utf16Le,
+        (false, true) => Encoding::Utf16Be,
+        (true, true) if le_zeros > be_zeros => Encoding::Utf16Le,
+        (true, true) if be_zeros > le_zeros => Encoding::Utf16Be,
+        _ => return None,
+    };
+    if utf16_readable(sample, enc, threshold) {
+        return Some(enc);
+    }
+    // 窗口尾部可能恰好截断代理对：丢弃最后一个代码单元重试一次。
+    if sample.len() >= 4 && utf16_readable(&sample[..sample.len() - 2], enc, threshold) {
+        return Some(enc);
+    }
+    None
+}
+
+fn utf16_readable(bytes: &[u8], enc: Encoding, threshold: f64) -> bool {
+    let (text, had_errors) = match enc {
+        Encoding::Utf16Le => encoding_rs::UTF_16LE.decode_without_bom_handling(bytes),
+        Encoding::Utf16Be => encoding_rs::UTF_16BE.decode_without_bom_handling(bytes),
+        _ => return false,
+    };
+    if had_errors {
+        return false;
+    }
+    if text.is_empty() {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut control = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if is_control_char(ch) {
+            control += 1;
+        }
+    }
+    control as f64 / total as f64 <= threshold
+}
+
+fn is_control_char(ch: char) -> bool {
+    (ch < '\u{20}' && !matches!(ch, '\t' | '\n' | '\u{c}' | '\r')) || ch == '\u{7f}'
 }
 
 /// 窗口起点非 0 时跳过起点处最多 3 个 UTF-8 续字节（`0x80`–`0xBF`），
@@ -212,6 +338,16 @@ pub fn read_sample(file: &File, size: u64) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_THRESHOLD: f64 = 0.10;
+
+    fn detect(sample: &[u8]) -> Encoding {
+        super::detect(sample, TEST_THRESHOLD)
+    }
+
+    fn detect_windows(windows: &[SampleWindow]) -> Encoding {
+        super::detect_windows(windows, TEST_THRESHOLD)
+    }
 
     // GBK 字节字面量（不经编码器生成，避免同库自证）：
     // "中文" = D6 D0 CE C4，"日志" = C8 D5 D6 BE。
@@ -334,5 +470,93 @@ mod tests {
         // 裁掉首字节后仅剩空格与“中”，判 Gbk。
         let w = window(1, vec![0xC4, 0x20, 0xD6, 0xD0], Some(0xB0));
         assert_eq!(detect_windows(&[w]), Encoding::Gbk);
+    }
+
+    // UTF-16 字节字面量（不经编码器生成，避免同库自证）：
+    // "中文" LE = 2D 4E 87 65，BE = 4E 2D 65 87。
+    const UTF16LE_ZHONGWEN: &[u8] = &[0x2D, 0x4E, 0x87, 0x65];
+    const UTF16BE_ZHONGWEN: &[u8] = &[0x4E, 0x2D, 0x65, 0x87];
+
+    #[test]
+    fn encoding_wire_values_utf16() {
+        assert_eq!(Encoding::Utf8.wire(), "Utf8");
+        assert_eq!(Encoding::Gbk.wire(), "Gbk");
+        assert_eq!(Encoding::Utf16Le.wire(), "Utf16Le");
+        assert_eq!(Encoding::Utf16Be.wire(), "Utf16Be");
+    }
+
+    #[test]
+    fn utf16le_bom_judged_utf16le() {
+        let mut sample = vec![0xFF, 0xFE];
+        sample.extend_from_slice(UTF16LE_ZHONGWEN);
+        assert_eq!(detect(&sample), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16be_bom_judged_utf16be() {
+        let mut sample = vec![0xFE, 0xFF];
+        sample.extend_from_slice(UTF16BE_ZHONGWEN);
+        assert_eq!(detect(&sample), Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn bomless_utf16le_zero_pattern_judged_utf16le() {
+        let sample = b"h\0e\0l\0l\0o\0 \0w\0o\0r\0l\0d\0";
+        assert_eq!(detect(sample), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16_window_tail_truncated_surrogate_ok() {
+        // 😀 U+1F600 = D83D DE00；UTF-16LE 为 3D D8 00 DE，去掉末尾 2 字节。
+        let sample = [0x41, 0x00, 0x3D, 0xD8, 0x00];
+        assert_eq!(detect(&sample), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16_window_start_odd_aligned() {
+        let mut bytes = vec![0x41];
+        bytes.extend_from_slice(b"h\0e\0l\0l\0o\0");
+        assert_eq!(detect_windows(&[window(1, bytes, Some(0x00))]), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16_window_direction_conflict_head_wins() {
+        let mut head = vec![0xFF, 0xFE];
+        head.extend_from_slice(UTF16LE_ZHONGWEN);
+        // 无 BOM 的 UTF-16BE ASCII：每两字节首个为 00。
+        let tail = b"\x00h\x00i\x00 \x00x".to_vec();
+        let windows = [
+            window(0, head, None),
+            window(SAMPLE_BYTES as u64, tail, Some(0x00)),
+        ];
+        assert_eq!(detect_windows(&windows), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn utf16_low_control_ratio_required() {
+        // 零字节排布稳定，但解码全是控制字符：不判 UTF-16。
+        let sample = [0x01u8, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00];
+        assert_eq!(detect(&sample), Encoding::Utf8);
+    }
+
+    #[test]
+    fn utf32_bom_not_utf16() {
+        let sample = [0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00];
+        let judged = detect(&sample);
+        assert_ne!(judged, Encoding::Utf16Le);
+        assert_ne!(judged, Encoding::Utf16Be);
+    }
+
+    #[test]
+    fn utf16_line_normalizes_to_utf8() {
+        assert_eq!(&*Encoding::Utf16Le.normalize(UTF16LE_ZHONGWEN), "中文".as_bytes());
+        assert_eq!(&*Encoding::Utf16Be.normalize(UTF16BE_ZHONGWEN), "中文".as_bytes());
+    }
+
+    #[test]
+    fn utf16_unpaired_surrogate_replaced() {
+        // 孤立高代理 D83D（LE: 3D D8），解码归一为替换字符。
+        let decoded = Encoding::Utf16Le.decode(&[0x3D, 0xD8]);
+        assert_eq!(&*decoded, "\u{FFFD}");
     }
 }
