@@ -52,6 +52,25 @@ export function invalidArgumentMessage(field: string): string {
 }
 
 /**
+ * 「宿主与引擎不同代」的失败描述（design D2 / D3）。
+ *
+ * 三项缺一不可：实际加载的引擎产物路径（调用方据此自行修正）、宿主期望的
+ * 页布局版本、该产物实际携带的版本。路径形态属实现选择，故只在此处成形，
+ * 不写进规范。
+ */
+export function layoutVersionMismatchMessage(
+  dllPath: string,
+  expectedVersion: number,
+  actualVersion: number,
+): string {
+  return (
+    `Logcore engine layout version mismatch (engine: ${dllPath}; ` +
+    `host expects page layout v${expectedVersion}, ` +
+    `engine produced v${actualVersion})`
+  );
+}
+
+/**
  * 引擎错误映射（design D5）：码归一、原文保留。
  *
  * - 文件系统与格式类映射到 spec 冻结的专用码，描述保留引擎给的 path/format。

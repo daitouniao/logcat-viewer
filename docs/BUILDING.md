@@ -283,3 +283,67 @@ ASP.NET Core Runtime 都起不来。
 | 包里没有 `logcat-andtools.exe` | 第二条 publish 命令（logcat.AndTools 工程）漏执行；或 `-p:PublishDir` 用了相对路径（产物落进 `logcat-android-tools\publish\`），改用绝对路径 |
 | 包里混进 `logcat.Tests.*` | 用了 `dotnet publish logcat.slnx -o`（会连测试工程一起发），改用两条 publish 命令 |
 | 包里出现 `logcat.UiCore.pdb` 等本仓库工程 pdb | publish 命令漏了 `-p:DebugType=none -p:DebugSymbols=false`（只管本仓库工程的 pdb；第三方包的 pdb 默认不随 publish 复制） |
+
+## 五、MCP 服务端部署
+
+MCP 服务端（`mcp/`）不是发布包，按「测试版 / 发布版」直接部署到本机部署目录。
+部署目录以 `package.json` 所在目录为准（本机为 `<部署目录>`，换机器按实际路径替换）。
+
+**本节只写通用流程**；每次部署的具体来源 worktree 由执行人当场指定。
+
+### 1. 前置核对：来源 worktree 已同步 master
+
+部署副本落后于 master 时不会有任何提示——工具照常起来，只是行为是旧版。故部署前必须核对：
+
+```powershell
+git -C <worktree 路径> status --short                        # 应为空（无未提交改动）
+git -C <worktree 路径> merge-base --is-ancestor master HEAD   # 退出码应为 0
+```
+
+第二条不通过（worktree 落后 master）时，先把 master 的改动同步进 worktree 再部署；
+若本次改动已合入 master，则以 master 为来源重新构建。
+
+### 2. 同批构建：JS 产物与引擎动态库来自同一 worktree 的同一次构建
+
+两者必须来自同一 worktree 的同一次构建，**不得跨来源混用**（拿别处的 JS 产物配别处的
+动态库，宿主解码器与引擎产物可能不同代，数据访问会直接失败且难以定位）：
+
+```powershell
+npm --prefix <worktree 路径>\mcp ci
+npm --prefix <worktree 路径>\mcp run build
+cargo build --manifest-path <worktree 路径>\Cargo.toml -p logcore
+```
+
+引擎动态库取自 `<worktree 路径>\logcore\target\<档位>\logcore.dll`（档位按既有部署约定，
+与 JS 产物取自同一次构建）。
+
+### 3. 备份 → 同步 → 冒烟
+
+顺序沿用既有惯例，三步同批做完；备份不覆盖（同名备份追加时间后缀）：
+
+```powershell
+# ① 备份
+Copy-Item -Recurse <部署目录>\dist <部署目录>\dist.bak-<YYYYMMDD>
+# ② 同步 JS 产物
+Copy-Item -Recurse -Force <worktree 路径>\mcp\dist\* <部署目录>\dist\
+# ③ 同步引擎动态库
+Copy-Item -Force <worktree 路径>\logcore\target\<档位>\logcore.dll <部署目录>\vendor\logcore.dll
+```
+
+### 4. 部署冒烟清单
+
+在**部署副本自身**上逐项确认（不测工作树——工作树绿不代表部署到位）：
+
+```powershell
+cd <部署目录>
+$env:LOGCAT_LOGCORE_DLL='<部署目录>\vendor\logcore.dll'
+node --test "dist/test/*.test.js"
+```
+
+- [ ] 工具清单齐全：`info` / `list` / `search` / `rows` / `context` / `export` / `marks` 七个都在
+- [ ] 关键描述文案在位：`tools/list` 的描述含各自的失败码与口径关键句
+- [ ] 出参模式在位：`tools/list` 每项都带 `outputSchema`
+- [ ] 入参属性描述在位：`tools/list` 的 `inputSchema` 带属性级 `description`
+- [ ] 未知键被拒：调用带未知入参的工具返回 `TOOL_FAILED`
+- [ ] 引擎产物与 JS 产物同代：**跑一次真实数据访问**（打开一个日志文件并取行）成功——
+      这一项只能靠真实数据访问验证，前几项全绿仍可能是不同代

@@ -11,7 +11,9 @@ import {
   decodePage,
   HEADER_BYTES,
   PageLayoutError,
+  PageLayoutVersionError,
   ROW_RECORD_BYTES,
+  VERSION,
 } from '../src/logcore/layout.js';
 
 const MAGIC_LE = [0x4c, 0x50, 0x41, 0x47]; // "LPAG" 小端字节序
@@ -275,6 +277,37 @@ describe('页布局 v2 解码', () => {
     const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
     view.setUint32(4, 1, true);
     assert.throws(() => decodePage(page), PageLayoutError);
+  });
+
+  it('版本不符时抛出携带双方版本号的失败（design D2）', () => {
+    // 不同代是「宿主与引擎产物不匹配」这一根因，须能据此构造可定位失败，
+    // 而非笼统的布局错误。
+    const page = encodePage([]);
+    const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+    view.setUint32(4, 1, true);
+    assert.throws(
+      () => decodePage(page),
+      (error: unknown) => {
+        assert.ok(error instanceof PageLayoutVersionError);
+        assert.equal(error.expectedVersion, VERSION);
+        assert.equal(error.actualVersion, 1);
+        return true;
+      },
+    );
+  });
+
+  it('版本不符的失败消息含期望与实际版本号', () => {
+    const page = encodePage([]);
+    const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+    view.setUint32(4, 1, true);
+    try {
+      decodePage(page);
+      assert.fail('应当抛出版本不符的失败');
+    } catch (error) {
+      assert.ok(error instanceof PageLayoutVersionError);
+      assert.match(error.message, /v2/);
+      assert.match(error.message, /v1/);
+    }
   });
 
   it('空页返回空数组', () => {

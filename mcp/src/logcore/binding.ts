@@ -13,9 +13,10 @@
  */
 import koffi from 'koffi';
 
-import { mapEngineError } from './codes.js';
+import { ToolErrorCode } from '../contract.js';
+import { layoutVersionMismatchMessage, mapEngineError } from './codes.js';
 import { resolveDllPath } from './discovery.js';
-import { decodePage } from './layout.js';
+import { decodePage, PageLayoutVersionError } from './layout.js';
 
 /** 句柄槽位号：宿主侧引用引擎句柄的唯一凭据。 */
 export type SlotId = number;
@@ -69,6 +70,13 @@ export class LogcoreBinding {
   private readonly lib: LogcoreLib;
   private readonly fns: Record<string, KoffiFn>;
   /**
+   * 实际加载的引擎产物路径（design D3）。
+   *
+   * 留存是为了「宿主与引擎不同代」的失败能报出实际命中的产物路径——调用方
+   * 据此可自行修正（重编产物或改环境变量指向正确档位）。
+   */
+  private readonly dllPath: string;
+  /**
    * 可选导出：缺失时不抛错、记为不可用（design D3）。
    *
    * koffi 在绑定期即解析符号，缺失即抛——故绑定处 try/catch 即可。
@@ -76,8 +84,9 @@ export class LogcoreBinding {
    */
   private readonly optionalFns: Record<string, KoffiFn | undefined>;
 
-  private constructor(lib: LogcoreLib) {
+  private constructor(lib: LogcoreLib, dllPath: string) {
     this.lib = lib;
+    this.dllPath = dllPath;
 
     // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> / Box<ExportJob> 裸指针。
     const SourceHandle = koffi.pointer('SourceHandle', koffi.opaque());
@@ -174,7 +183,7 @@ export class LogcoreBinding {
     }
     try {
       const lib = koffi.load(resolution.path);
-      return new LogcoreBinding(lib);
+      return new LogcoreBinding(lib, resolution.path);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new EngineUnavailableError(`Failed to load logcore library (${resolution.path}): ${detail}`);
@@ -368,7 +377,32 @@ export class LogcoreBinding {
   // ── 数据面 ──
 
   /**
-   * page：解码后的行记录数组（布局 v1 解码在本层完成，缓冲取回即释放）。
+   * 页解码收口：版本不符（宿主与引擎不同代）时转成带产物路径与双版本号的
+   * 可定位失败（design D2 / D3）。
+   *
+   * 单独收口而非在三个调用点各写一遍：三处页解码（page / queryPage /
+   * queryPageBackward）共用同一失败形态，集中一处才不会漂移。
+   */
+  private decodePageBuffer(buffer: Uint8Array): ReturnType<typeof decodePage> {
+    try {
+      return decodePage(buffer);
+    } catch (error) {
+      if (error instanceof PageLayoutVersionError) {
+        throw new EngineOpError(-1, {
+          code: ToolErrorCode.EngineHandleInvalid,
+          message: layoutVersionMismatchMessage(
+            this.dllPath,
+            error.expectedVersion,
+            error.actualVersion,
+          ),
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * page：解码后的行记录数组（布局解码在本层完成，缓冲取回即释放）。
    * `start` / `count` 由调用方完成校验（引擎侧另有上限，越界按引擎语义返回空）。
    */
   page(slot: SlotId, start: number, count: number): ReturnType<typeof decodePage> {
@@ -379,7 +413,7 @@ export class LogcoreBinding {
     try {
       if (outPtr[0] === null || length === 0) return [];
       const view = koffi.view(outPtr[0], length);
-      return decodePage(new Uint8Array(view));
+      return this.decodePageBuffer(new Uint8Array(view));
     } finally {
       this.fn('freePage')(outPtr[0], BigInt(length));
     }
@@ -426,7 +460,7 @@ export class LogcoreBinding {
     try {
       if (outPtr[0] === null || length === 0) return [];
       const view = koffi.view(outPtr[0], length);
-      return decodePage(new Uint8Array(view));
+      return this.decodePageBuffer(new Uint8Array(view));
     } finally {
       this.fn('freePage')(outPtr[0], BigInt(length));
     }
@@ -452,7 +486,7 @@ export class LogcoreBinding {
     try {
       if (outPtr[0] === null || length === 0) return [];
       const view = koffi.view(outPtr[0], length);
-      return decodePage(new Uint8Array(view));
+      return this.decodePageBuffer(new Uint8Array(view));
     } finally {
       this.fn('freePage')(outPtr[0], BigInt(length));
     }

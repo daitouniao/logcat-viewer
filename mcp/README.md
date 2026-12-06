@@ -53,7 +53,7 @@ npm test      # 构建 + node --test 全量测试
 1. 显式路径（测试接线用）
 2. 环境变量 `LOGCAT_LOGCORE_DLL`
 3. 工程内 `vendor/logcore.dll`（发布形态）
-4. 开发树回退：自工程根向上找 `logcore/target/{release,debug}/logcore.dll`
+4. 开发树回退：自工程根向上找 `logcore/target/{debug,release}/logcore.dll`（调试档优先）
 
 本地开发的标准路径（与 CI 的 mcp 作业同口径）：
 
@@ -61,6 +61,12 @@ npm test      # 构建 + node --test 全量测试
 cargo build -p logcore                          # 仓库根执行，产物在 logcore/target/debug/
 LOGCAT_LOGCORE_DLL=<仓库根>/logcore/target/debug/logcore.dll npm test
 ```
+
+**本地测试须显式指定引擎产物**：不带该变量时会走开发树回退，命中的产物可能与
+当前源码不同代——发布档是跨 change 复用的本地缓存，只有显式 `cargo build --release`
+才更新，而宿主解码器随源码升级（如引擎页布局版本变更），两者错代时数据访问直接失败。
+回退已按「调试档优先」排序（调试产物随每次 `cargo build` 更新），但显式指定才是
+确定口径。
 
 dll 缺失时：纯契约用例照常跑，引擎端到端用例跳过并计数（`log access e2e` /
 `doc session lifecycle` / `open progress cancel` / `open cancel e2e` 系列带
