@@ -20,6 +20,12 @@ public sealed class ColumnLayout
     /// <summary>单列宽度上限，防止异常记录把窗口撑爆。</summary>
     public const double MaxColumnWidth = 4000;
 
+    /// <summary>
+    /// 序号列最小宽度：过滤行行首区（「仅看标记」勾选框 + 计数文本 + 高级条件入口）也落在这列，
+    /// 最小值须容纳 8 内边距 + 勾选框约 36 + 间距 4 + 入口 18 = 66，故取 68 留 2 DIP 余量。
+    /// </summary>
+    public const double RowColumnMinWidth = 68;
+
     /// <summary>未知数据列 id 的兜底参数（新格式先于宿主参数表到达时不崩，可用即可）。</summary>
     const double UnknownDefaultWidth = 100;
     const double UnknownMinWidth = 60;
@@ -27,7 +33,7 @@ public sealed class ColumnLayout
     /// <summary>数据列参数表（design D1 决策 C）：logcat 各列沿用既有现值，DLT 按列 id 取同表值。</summary>
     static readonly Dictionary<string, (double Default, double Min)> ColumnParameters = new()
     {
-        [RowColumnId] = (78, 53),
+        [RowColumnId] = (78, RowColumnMinWidth),
         ["time"] = (128, 80),
         ["level"] = (30, 24),
         ["pid"] = (68, 48),

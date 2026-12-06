@@ -33,14 +33,14 @@ public class ColumnWidthFormatKeysTests
                 {
                   "SchemaVersion": 1,
                   "Lang": "zh-CN",
-                  "ColumnWidths": [62, 128, 68, 68, 30, 200]
+                  "ColumnWidths": [72, 128, 68, 68, 30, 200]
                 }
                 """);
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
             var layout = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
 
-            Assert.Equal(62, layout.Widths[0]);
+            Assert.Equal(72, layout.Widths[0]);
         }
         finally
         {
@@ -118,7 +118,7 @@ public class ColumnWidthFormatKeysTests
             WriteSettingsFile(path, """
                 {
                   "SchemaVersion": 1,
-                  "ColumnWidths": [62, 128, 68, 68, 30, 200]
+                  "ColumnWidths": [72, 128, 68, 68, 30, 200]
                 }
                 """);
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
@@ -134,7 +134,7 @@ public class ColumnWidthFormatKeysTests
             Assert.Equal(80, dlt.Widths[0]);
             // 迁移出的 Logcat 套仍在
             var logcat = reloaded.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
-            Assert.Equal(62, logcat.Widths[0]);
+            Assert.Equal(72, logcat.Widths[0]);
         }
         finally
         {

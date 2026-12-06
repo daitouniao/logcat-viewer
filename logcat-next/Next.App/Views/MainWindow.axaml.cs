@@ -243,9 +243,15 @@ public partial class MainWindow : Window
     void LayoutFilterRow()
     {
         var available = FilterRow.Bounds.Width;
+        // 行首区只占序号列：夹紧到列宽并裁掉溢出，「仅看标记」文本让位给高级条件入口，
+        // 避免序号列被拖窄后入口按钮压到分钟输入上（spec 各控件与对应列对齐、不占用输入框宽度）
+        var startPanelWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
         Avalonia.Controls.Canvas.SetLeft(FilterStartPanel, LogCanvas.TextPadding);
         Avalonia.Controls.Canvas.SetTop(FilterStartPanel, 2);
-        FilterStartPanel.MaxWidth = Math.Max(0, _layout.Widths[0] - LogCanvas.TextPadding);
+        FilterStartPanel.Width = startPanelWidth;
+        FilterStartPanel.MaxWidth = startPanelWidth;
+        FilterStartPanel.ClipToBounds = true;
+        MarkedOnlyCheck.MaxWidth = Math.Max(0, startPanelWidth - StartPanelSpacing - OverlayButtonWidth);
 
         PlaceDimensionBox(MinuteBox, "time");
         PlaceWithOverlayButton(PidBox, PidExcludeButton, "pid");
@@ -278,6 +284,9 @@ public partial class MainWindow : Window
 
     /// <summary>内嵌钮宽（过滤行 overlay 钮统一 18 DIP，悬浮于输入框右缘）。</summary>
     const double OverlayButtonWidth = 18;
+
+    /// <summary>行首区「仅看标记」与高级条件入口的间距（与 FilterStartPanel 的 Spacing 一致）。</summary>
+    const double StartPanelSpacing = 4;
 
     /// <summary>内嵌钮定位（方案甲）：右缘对齐 boxRight，纵向与输入框居中。</summary>
     void PlaceOverlayButton(Button button, double boxRight)

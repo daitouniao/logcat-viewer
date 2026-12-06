@@ -106,8 +106,8 @@ public class ColumnLayoutTests
     {
         var layout = new ColumnLayout(
             ColumnLayout.LogcatDataColumns,
-            new double[] { 62, 128, 68, 68, 30, 200 });
-        Assert.Equal(62, layout.Widths[0]);
+            new double[] { 72, 128, 68, 68, 30, 200 });
+        Assert.Equal(72, layout.Widths[0]);
     }
 
     /// <summary>低于最小值但为正值的记录截到该列最小值（spec app-storage 容错读取）。</summary>
@@ -118,7 +118,7 @@ public class ColumnLayoutTests
             ColumnLayout.LogcatDataColumns,
             new double[] { 10, 128, 68, 68, 30, 200 });
 
-        Assert.Equal(53, layout.Widths[0]);
+        Assert.Equal(ColumnLayout.RowColumnMinWidth, layout.Widths[0]);
     }
 
     /// <summary>行号数字与 # 列表头共用角标槽位后的同一起点（design D2）。</summary>

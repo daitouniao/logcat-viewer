@@ -320,7 +320,7 @@ public class SettingsStoreTests
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
         var layout = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
 
-        Assert.Equal(53, layout.Widths[0]);
+        Assert.Equal(ColumnLayout.RowColumnMinWidth, layout.Widths[0]);
         Assert.Equal(80, layout.Widths[1]);
         Assert.Equal(60, layout.Widths[5]);
     }
