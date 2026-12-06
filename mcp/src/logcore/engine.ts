@@ -187,6 +187,15 @@ export class LogcoreEngine {
   }
 
   /**
+   * query_export_with_options：结构化导出受理（logcore/export 新入口，design D1）。
+   *
+   * 请求 JSON 原样透传引擎；仅经 `exportFormatsCapability` 守卫放行后可达。
+   */
+  queryExportWithOptions(querySlot: number, requestJson: string): Promise<number> {
+    return this.call<number>('queryExportWithOptions', { querySlot, requestJson });
+  }
+
+  /**
    * query_aggregate：查询结果集上的分布聚合（logcore/aggregation）。
    *
    * 引擎原语为一次性同步调用：只在调用发起前可取消，调用中不打断。

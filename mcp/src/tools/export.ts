@@ -10,6 +10,8 @@ export const exportOutputSchema = z.object({
   path: z.string().min(1),
   rows: z.number().int().nonnegative(),
   bytes: z.number().int().nonnegative(),
+  format: z.enum(['Text', 'Csv', 'Json']),
+  gzip: z.boolean(),
   warnings: z
     .array(
       z.object({
@@ -43,6 +45,28 @@ export const exportInputSchema = z
       .describe(
         '匹配条件：形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；省略或空对象表示导出全量文档（与 "search" 的空条件拒绝口径不同）',
       ),
+    /** 导出格式：缺省 Text（记录原文）；Csv/Json 为结构化输出。 */
+    format: z
+      .enum(['Text', 'Csv', 'Json'])
+      .optional()
+      .describe(
+        '导出格式：Text（缺省，每行记录原文）、Csv（列标识表头 + RFC 4180 转义数据行）、Json（JSON Lines，每行一个对象，键为所选列标识）',
+      ),
+    /**
+     * 列选择：结构化格式的声明列标识有序子集（即 "list" 元信息 columns[].id）。
+     * 缺省输出全部声明列；Text 格式不接受列选择；未知/重复/空列由引擎拒绝。
+     */
+    columns: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        '结构化导出的列选择：该源格式声明列标识的有序子集（取值即 "list" 元信息返回的 columns[].id）；缺省输出全部声明列、顺序与选择一致；Text 格式不接受列选择；未知/重复/空列选择由引擎按参数错误拒绝',
+      ),
+    /** 是否 gzip 压缩：对最终输出流压缩；缺省 false。 */
+    gzip: z
+      .boolean()
+      .optional()
+      .describe('是否对最终输出流做 gzip 压缩；缺省 false；完成结果的 bytes 为压缩后大小'),
   })
   .strict();
 
@@ -77,8 +101,24 @@ export const exportToolDescription =
   'source file itself; a rejected target yields an error naming the path field and echoing ' +
   'the path. The server applies no directory restrictions — the target is written exactly ' +
   'as requested, replacing existing content when overwrite is set. Concurrent exports to ' +
-  'the same target path have undefined results. Use this when a result set is too large to ' +
-  'page through with "rows".';
+  'the same target path have undefined results. Structured output: the optional ' +
+  '"format" selects Text (default, raw record text), Csv (a column-id header row ' +
+  'followed by RFC 4180-escaped data rows, LF line endings, UTF-8, no BOM) or Json ' +
+  '(JSON Lines, one object per row whose keys are the selected column ids in order, ' +
+  'numeric columns as numbers, missing metadata as null); the optional "columns" is ' +
+  'an ordered subset of the source format\'s declared column ids — the ids are ' +
+  'exactly the columns[].id returned by "list" metadata, defaults to all declared ' +
+  'columns in declared order, and Text does not accept column selection; unknown, ' +
+  'duplicated or empty column selections are rejected by the engine as invalid ' +
+  'arguments naming the columns field. The optional "gzip" compresses the final ' +
+  'output stream (default false; the reported bytes are the compressed size). ' +
+  'Structured options require an engine with the exportFormats capability: when the ' +
+  'loaded engine lacks it (or capability introspection is unavailable) requests ' +
+  'carrying format/columns/gzip fail with TOOL_ENGINE_UNAVAILABLE instead of ' +
+  'silently falling back — omit the options or update the engine. The default call ' +
+  '(no format/columns/gzip) is byte-identical to previous versions. Example: ' +
+  '{"path":"D:/tmp/out.csv.gz","format":"Csv","columns":["time","level","message"],' +
+  '"gzip":true}. Use this when a result set is too large to page through with "rows".';
 
 export function createExportTool(manager: DocumentManager): {
   name: string;
@@ -107,6 +147,9 @@ export function createExportTool(manager: DocumentManager): {
           filter: args['filter'] as Record<string, unknown> | undefined,
           path: args['path'] as string,
           overwrite: args['overwrite'] === true,
+          format: args['format'] as 'Text' | 'Csv' | 'Json' | undefined,
+          columns: args['columns'] as string[] | undefined,
+          gzip: typeof args['gzip'] === 'boolean' ? args['gzip'] : undefined,
         },
         openCtx,
       );
@@ -114,6 +157,8 @@ export function createExportTool(manager: DocumentManager): {
         path: result.path,
         rows: result.rows,
         bytes: result.bytes,
+        format: result.format,
+        gzip: result.gzip,
         ...(result.warnings.length > 0 ? { warnings: result.warnings } : {}),
         elapsedMs: result.elapsedMs,
       };

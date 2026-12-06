@@ -171,12 +171,16 @@ export class LogcoreBinding {
     };
 
     // 可选导出：缺失时只降级本项能力，不影响其它导出与整体可用性。
-    // 当前可选导出：startupMaintain、abiInfo、context、queryAggregate、queryCrashes。
+    // 当前可选导出：startupMaintain、abiInfo、context、queryAggregate、queryCrashes、
+    // queryExportWithOptions（结构化导出；须经 exportFormatsCapability 守卫后使用）。
     this.optionalFns = {
       startupMaintain: this.tryBind(
         'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
       ),
       abiInfo: this.tryBind('int32_t logcore_abi_info(_Out_ LogcoreStr *out_json)'),
+      queryExportWithOptions: this.tryBind(
+        'int32_t logcore_query_export_with_options(QueryHandle *query, const char *request, _Out_ ExportJob *out_job)',
+      ),
       context: this.tryBind(
         'int32_t logcore_context(SourceHandle *handle, int64_t anchor, int64_t before, int64_t after, _Out_ void **out_ptr, _Out_ size_t *out_len)',
       ),
@@ -591,6 +595,36 @@ export class LogcoreBinding {
     return jobSlot;
   }
 
+  /**
+   * query_export_with_options：结构化导出受理（logcore/export 新入口，design D1）。
+   *
+   * 请求 JSON 字段 `path` / `overwrite` / `format` / `columns` / `gzip` 原样透传
+   * 引擎（D3：宿主不做列白名单校验）；受理守卫与选项校验由引擎同步执行，拒绝
+   * 抛映射错误（InvalidArg 带 field 归属）。作业槽位生命周期与旧入口共用。
+   */
+  queryExportWithOptions(querySlot: SlotId, requestJson: string): SlotId {
+    const fn = this.optionalFns['queryExportWithOptions'];
+    if (fn === undefined) {
+      throw new EngineOpError(-1, {
+        code: ToolErrorCode.EngineUnavailable,
+        message:
+          'The logcore engine artifact does not provide structured export; update the engine or omit format/columns/gzip',
+      });
+    }
+    const outJob = [null];
+    const rc = fn(this.slotHandle(querySlot, 'query'), requestJson, outJob) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(
+        taken?.engineCode ?? rc,
+        taken?.mapped ?? mapEngineError(null),
+      );
+    }
+    const jobSlot = this.nextSlot++;
+    this.slots.set(jobSlot, { kind: 'export', handle: outJob[0] });
+    return jobSlot;
+  }
+
   /** export_poll_events：取走待处理导出事件数组（空数组表示暂无新事件）。 */
   exportPollEvents(jobSlot: SlotId): Array<Record<string, unknown>> {
     const out = [null];
@@ -794,6 +828,19 @@ export class LogcoreBinding {
     const info = this.abiInfo();
     if (info === null) return 'unknown';
     return info.capabilities.includes('contextWindow') ? 'supported' : 'unsupported';
+  }
+
+  /**
+   * 结构化导出能力查询（design D2：与显式编码同款三态口径）。
+   *
+   * 能力集可用且含 `exportFormats` → `supported`；能力集可用但缺失该标识 →
+   * `unsupported`；自省不可用（符号缺失、调用失败、负载无法解析）→ `unknown`。
+   * 携带非默认导出选项时，仅 `supported` 放行。
+   */
+  exportFormatsCapability(): CapabilityState {
+    const info = this.abiInfo();
+    if (info === null) return 'unknown';
+    return info.capabilities.includes('exportFormats') ? 'supported' : 'unsupported';
   }
 
   /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */

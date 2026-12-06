@@ -68,7 +68,11 @@ after(() => {
 /** 构造带驻留文档的 manager + FakeEngine（导出事件按脚本逐次吐出）。 */
 async function makeResident(
   exportScript: Array<Array<Record<string, unknown>>>,
-  overrides: { queryExport?: (args: Record<string, unknown>) => never | number } = {},
+  overrides: {
+    queryExport?: (args: Record<string, unknown>) => never | number;
+    queryExportWithOptions?: (args: Record<string, unknown>) => never | number;
+    exportFormatsCapability?: () => 'supported' | 'unsupported' | 'unknown';
+  } = {},
 ): Promise<{ manager: DocumentManager; engine: FakeEngine }> {
   const engine = new FakeEngine();
   installLoadHandlers(engine, 40);
@@ -81,6 +85,18 @@ async function makeResident(
   engine.on('openQuery', () => 2);
   engine.on('queryExport', (args) => {
     if (overrides['queryExport'] !== undefined) return overrides['queryExport'](args);
+    return 3;
+  });
+  engine.on('exportFormatsCapability', () => {
+    if (overrides['exportFormatsCapability'] !== undefined) {
+      return overrides['exportFormatsCapability']();
+    }
+    return 'supported';
+  });
+  engine.on('queryExportWithOptions', (args) => {
+    if (overrides['queryExportWithOptions'] !== undefined) {
+      return overrides['queryExportWithOptions'](args);
+    }
     return 3;
   });
   engine.on('freeQuery', () => null);
@@ -103,6 +119,16 @@ describe('export tool description', () => {
     assert.match(exportToolDescription, /0–3|0-3/);
     assert.match(exportToolDescription, /Java, Native, ANR, Tombstone/);
   });
+
+  it('列出结构化导出格式、列选择来源与能力守卫（防描述漂移）', () => {
+    assert.match(exportToolDescription, /"format" selects Text/);
+    assert.match(exportToolDescription, /columns\[\]\.id returned by "list"/);
+    assert.match(exportToolDescription, /Text does not accept column selection/);
+    assert.match(exportToolDescription, /exportFormats/);
+    assert.match(exportToolDescription, /TOOL_ENGINE_UNAVAILABLE/);
+    assert.match(exportToolDescription, /"gzip"/);
+    assert.match(exportToolDescription, /"format":"Csv"/);
+  });
 });
 
 describe('export schema', () => {
@@ -122,6 +148,41 @@ describe('export schema', () => {
     assert.equal(exportInputSchema.safeParse({ path: 'C:/x.log', overwrite: 'yes' }).success, false);
   });
 
+  it('format 非枚举值拒绝', () => {
+    assert.equal(
+      exportInputSchema.safeParse({ path: 'C:/x.log', format: 'Xml' }).success,
+      false,
+    );
+  });
+
+  it('columns 非字符串数组拒绝；空数组合法（字段出现判据，由引擎拒绝）', () => {
+    assert.equal(
+      exportInputSchema.safeParse({ path: 'C:/x.log', columns: 'time' }).success,
+      false,
+    );
+    assert.equal(
+      exportInputSchema.safeParse({ path: 'C:/x.log', columns: [1] }).success,
+      false,
+    );
+    assert.equal(exportInputSchema.safeParse({ path: 'C:/x.log', columns: [] }).success, true);
+  });
+
+  it('gzip 非布尔拒绝；全选项组合合法', () => {
+    assert.equal(
+      exportInputSchema.safeParse({ path: 'C:/x.log', gzip: 'yes' }).success,
+      false,
+    );
+    assert.equal(
+      exportInputSchema.safeParse({
+        path: 'C:/x.log',
+        format: 'Csv',
+        columns: ['time', 'message'],
+        gzip: true,
+      }).success,
+      true,
+    );
+  });
+
   it('最小合法入参（无 filter = 全量导出）', () => {
     const parsed = exportInputSchema.safeParse({ path: 'C:/x/out.log' });
     assert.equal(parsed.success, true);
@@ -132,9 +193,16 @@ describe('export schema', () => {
     assert.equal(parsed.success, true);
   });
 
-  it('输出 schema：成功形状与可选 warnings', () => {
+  it('输出 schema：成功形状（含 format/gzip）与可选 warnings', () => {
     assert.equal(
-      exportOutputSchema.safeParse({ path: 'C:/x/out.log', rows: 3, bytes: 120, elapsedMs: 5 }).success,
+      exportOutputSchema.safeParse({
+        path: 'C:/x/out.log',
+        rows: 3,
+        bytes: 120,
+        format: 'Text',
+        gzip: false,
+        elapsedMs: 5,
+      }).success,
       true,
     );
     assert.equal(
@@ -142,10 +210,23 @@ describe('export schema', () => {
         path: 'C:/x/out.log',
         rows: 3,
         bytes: 120,
+        format: 'Csv',
+        gzip: true,
         warnings: [{ bytes: 2, thresholdBytes: 1 }],
         elapsedMs: 5,
       }).success,
       true,
+    );
+    assert.equal(
+      exportOutputSchema.safeParse({
+        path: 'C:/x/out.log',
+        rows: 3,
+        bytes: 120,
+        format: 'Xml',
+        gzip: false,
+        elapsedMs: 5,
+      }).success,
+      false,
     );
     assert.equal(exportOutputSchema.safeParse({ rows: 3 }).success, false);
   });
@@ -201,6 +282,8 @@ describe('export orchestration contract', () => {
       bytes: 120,
       warnings: [],
       elapsedMs: result.elapsedMs,
+      format: 'Text',
+      gzip: false,
     });
     // 受理后查询句柄立即释放（D6）：freeQuery 先于首个 exportPollEvents。
     const ops = engine.calls.map((c) => c.op);
@@ -314,9 +397,191 @@ describe('export orchestration contract', () => {
   });
 });
 
+// ── 契约：结构化导出编排（design D1/D2/D3） ──
+
+describe('structured export orchestration contract', () => {
+  const TARGET = path.join(fixtureDir, 'structured-out.log');
+
+  function acceptOptions(args: Record<string, unknown>): Record<string, unknown> {
+    return JSON.parse(args['requestJson'] as string);
+  }
+
+  it('默认路径不查能力、不调新入口（D1：逐字节一致）', async () => {
+    const { manager, engine } = await makeResident([[{ type: 'done', rows: 1, bytes: 10 }]]);
+    await manager.export({ path: TARGET, overwrite: false });
+    const ops = engine.calls.map((c) => c.op);
+    assert.ok(!ops.includes('exportFormatsCapability'));
+    assert.ok(!ops.includes('queryExportWithOptions'));
+    assert.ok(ops.includes('queryExport'));
+  });
+
+  it('format:"Text" 显式携带且无其它选项时仍走旧入口（D1）', async () => {
+    const { manager, engine } = await makeResident([[{ type: 'done', rows: 1, bytes: 10 }]]);
+    const result = await manager.export({
+      path: TARGET,
+      overwrite: false,
+      format: 'Text',
+    });
+    assert.equal(result.format, 'Text');
+    assert.equal(result.gzip, false);
+    const ops = engine.calls.map((c) => c.op);
+    assert.ok(!ops.includes('queryExportWithOptions'));
+  });
+
+  it('gzip:true 走新入口，请求 JSON 透传 path/overwrite/gzip（D1/D3）', async () => {
+    const { manager, engine } = await makeResident([[{ type: 'done', rows: 2, bytes: 30 }]]);
+    const result = await manager.export({ path: TARGET, overwrite: true, gzip: true });
+    assert.equal(result.format, 'Text');
+    assert.equal(result.gzip, true);
+    const call = engine.calls.find((c) => c.op === 'queryExportWithOptions');
+    assert.notEqual(call, undefined);
+    assert.deepEqual(acceptOptions(call!.args), {
+      path: TARGET,
+      overwrite: true,
+      gzip: true,
+    });
+    assert.ok(engine.calls.some((c) => c.op === 'exportFormatsCapability'));
+  });
+
+  it('columns 空数组也走新入口（字段出现判据，D1：交由引擎按空集合拒绝）', async () => {
+    const { manager, engine } = await makeResident([[{ type: 'done', rows: 1, bytes: 10 }]]);
+    await manager.export({ path: TARGET, overwrite: false, columns: [] });
+    const call = engine.calls.find((c) => c.op === 'queryExportWithOptions');
+    assert.notEqual(call, undefined);
+    assert.deepEqual(acceptOptions(call!.args), { path: TARGET, overwrite: false, columns: [] });
+  });
+
+  it('format Csv + columns + gzip：请求 JSON 透传全部显式选项（D3）', async () => {
+    const { manager, engine } = await makeResident([[{ type: 'done', rows: 40, bytes: 300 }]]);
+    const result = await manager.export({
+      path: TARGET,
+      overwrite: false,
+      format: 'Csv',
+      columns: ['time', 'message'],
+      gzip: true,
+    });
+    assert.equal(result.format, 'Csv');
+    assert.equal(result.gzip, true);
+    const call = engine.calls.find((c) => c.op === 'queryExportWithOptions');
+    assert.deepEqual(acceptOptions(call!.args), {
+      path: TARGET,
+      overwrite: false,
+      format: 'Csv',
+      columns: ['time', 'message'],
+      gzip: true,
+    });
+  });
+
+  it('能力 unsupported：TOOL_ENGINE_UNAVAILABLE，不产生作业（D2）', async () => {
+    const { manager, engine } = await makeResident([], {
+      exportFormatsCapability: () => 'unsupported',
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, format: 'Csv' }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.code, ToolErrorCode.EngineUnavailable);
+        assert.match(error.message, /does not support structured export/);
+        return true;
+      },
+    );
+    const ops = engine.calls.map((c) => c.op);
+    assert.ok(!ops.includes('queryExportWithOptions'));
+    assert.ok(ops.includes('freeQuery'), '查询句柄仍被释放');
+  });
+
+  it('能力 unknown（自省不可用）：TOOL_ENGINE_UNAVAILABLE（D2）', async () => {
+    const { manager } = await makeResident([], {
+      exportFormatsCapability: () => 'unknown',
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, gzip: true }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.code, ToolErrorCode.EngineUnavailable);
+        assert.match(error.message, /Unable to confirm logcore engine support/);
+        return true;
+      },
+    );
+  });
+
+  it('能力缺失时默认路径不受影响（D2）', async () => {
+    const { manager } = await makeResident([[{ type: 'done', rows: 5, bytes: 50 }]], {
+      exportFormatsCapability: () => 'unsupported',
+    });
+    const result = await manager.export({ path: TARGET, overwrite: false });
+    assert.equal(result.rows, 5);
+    assert.equal(result.format, 'Text');
+  });
+
+  it('引擎拒绝 field=columns：选项拒绝消息保留字段归属（D3）', async () => {
+    const { manager } = await makeResident([], {
+      queryExportWithOptions: () => {
+        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: columns');
+      },
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, columns: ['bogus'] }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.code, ToolErrorCode.Failed);
+        assert.equal(error.message, `Export options rejected: ${TARGET} (field: columns)`);
+        return true;
+      },
+    );
+  });
+
+  it('引擎拒绝 field=format：选项拒绝消息保留字段归属（D3）', async () => {
+    const { manager } = await makeResident([], {
+      queryExportWithOptions: () => {
+        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: format');
+      },
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, format: 'Csv' }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.code, ToolErrorCode.Failed);
+        assert.equal(error.message, `Export options rejected: ${TARGET} (field: format)`);
+        return true;
+      },
+    );
+  });
+
+  it('新入口受理守卫 field=path：仍归目标路径拒绝口径（D3/D4）', async () => {
+    const { manager } = await makeResident([], {
+      queryExportWithOptions: () => {
+        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: path');
+      },
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, format: 'Csv' }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.code, ToolErrorCode.Failed);
+        assert.equal(error.message, `Export target rejected: ${TARGET} (field: path)`);
+        return true;
+      },
+    );
+  });
+
+  it('结构化 done：结果回显实际 format 与 gzip（spec）', async () => {
+    const { manager } = await makeResident([[{ type: 'done', rows: 40, bytes: 300 }]]);
+    const result = await manager.export({
+      path: TARGET,
+      overwrite: false,
+      format: 'Json',
+      columns: ['time', 'level'],
+    });
+    assert.equal(result.format, 'Json');
+    assert.equal(result.gzip, false);
+  });
+});
+
 // ── 端到端（真实 logcore.dll） ──
 
 import { existsSync, statSync, readFileSync, appendFileSync, closeSync, openSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
 
@@ -630,6 +895,143 @@ describe('export e2e', () => {
       await callTool(server, 3, 'export', { path: t1 });
       await callTool(server, 4, 'export', { path: t2 });
       assert.deepEqual(readFileSync(t1), readFileSync(t2));
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('CSV 列选择 + gzip：表头列序、解压行数、bytes 为压缩后大小（spec 结构化）', { ...dllGate, timeout: 30000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: e2ePath });
+      const target = path.join(e2eDir, 'sel.csv.gz');
+      const exported = assertSuccess(
+        await callTool(server, 3, 'export', {
+          path: target,
+          format: 'Csv',
+          columns: ['time', 'message'],
+          gzip: true,
+        }),
+      );
+      assert.equal(exported['format'], 'Csv');
+      assert.equal(exported['gzip'], true);
+      assert.equal(exported['rows'], E2E_ROW_COUNT);
+      assert.equal(exported['bytes'], statSync(target).size, 'bytes 为压缩后实际大小');
+
+      const text = gunzipSync(readFileSync(target)).toString('utf8');
+      const lines = text.split('\n');
+      assert.equal(lines[lines.length - 1], '');
+      lines.pop();
+      assert.equal(lines[0], 'time,message', '首行为列标识表头且与选择顺序一致');
+      assert.equal(lines.length, E2E_ROW_COUNT + 1);
+      const fields = lines[1]?.split(',') ?? [];
+      assert.match(fields[0] ?? '', /^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/);
+      assert.match(fields[1] ?? '', /routine event 1 processed|ANR/);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('JSON Lines：键与列选择一致、级别列为 JSON 数值（spec 结构化）', { ...dllGate, timeout: 30000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: e2ePath });
+      const target = path.join(e2eDir, 'sel.jsonl');
+      const exported = assertSuccess(
+        await callTool(server, 3, 'export', {
+          path: target,
+          format: 'Json',
+          columns: ['time', 'level'],
+        }),
+      );
+      assert.equal(exported['format'], 'Json');
+      assert.equal(exported['gzip'], false);
+
+      const lines = readFileSync(target, 'utf8').split('\n');
+      lines.pop();
+      assert.equal(lines.length, E2E_ROW_COUNT);
+      const first = JSON.parse(lines[0] ?? '{}') as Record<string, unknown>;
+      assert.deepEqual(Object.keys(first), ['time', 'level']);
+      assert.equal(typeof first['level'], 'number', '级别列写 JSON 数值');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('gzip 解压后与同选项未压缩导出逐字节一致（spec 结构化）', { ...dllGate, timeout: 30000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: e2ePath });
+      const plain = path.join(e2eDir, 'plain.csv');
+      const packed = path.join(e2eDir, 'packed.csv.gz');
+      const p1 = assertSuccess(
+        await callTool(server, 3, 'export', {
+          path: plain,
+          format: 'Csv',
+          columns: ['time', 'tag'],
+        }),
+      );
+      assert.equal(p1['gzip'], false);
+      const p2 = assertSuccess(
+        await callTool(server, 4, 'export', {
+          path: packed,
+          format: 'Csv',
+          columns: ['time', 'tag'],
+          gzip: true,
+        }),
+      );
+      assert.equal(p2['gzip'], true);
+      assert.deepEqual(gunzipSync(readFileSync(packed)), readFileSync(plain));
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('Text 携带列选择被拒且保留字段归属（spec 结构化）', { ...dllGate, timeout: 30000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: e2ePath });
+      const target = path.join(e2eDir, 'text-with-columns.log');
+      const failure = assertFailure(
+        await callTool(server, 3, 'export', { path: target, format: 'Text', columns: ['time'] }),
+        'TOOL_FAILED',
+      );
+      assert.ok(failure.message.includes('field: columns'), '消息保留列选择字段归属');
+      assert.equal(existsSync(target), false, '不产生目标文件');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('未知/重复/空列选择被拒且保留字段归属（spec 结构化）', { ...dllGate, timeout: 30000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: e2ePath });
+      const cases: Array<{ columns: string[]; label: string }> = [
+        { columns: ['time', 'bogus-col'], label: '未知列' },
+        { columns: ['time', 'time'], label: '重复列' },
+        { columns: [], label: '空列' },
+      ];
+      let id = 3;
+      for (const item of cases) {
+        const target = path.join(e2eDir, `bad-cols-${item.label}.csv`);
+        const failure = assertFailure(
+          await callTool(server, id, 'export', {
+            path: target,
+            format: 'Csv',
+            columns: item.columns,
+          }),
+          'TOOL_FAILED',
+        );
+        id += 1;
+        assert.ok(failure.message.includes('field: columns'), `${item.label}：消息保留列选择字段`);
+        assert.equal(existsSync(target), false, `${item.label}：不产生目标文件`);
+      }
     } finally {
       server.kill();
     }

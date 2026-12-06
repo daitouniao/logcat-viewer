@@ -1010,6 +1010,25 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
 
+> 2026-12-06 **mcp-export-formats**：MCP 全量实测 **308 条，308 通过 / 0 失败 / 0 跳过**
+> （`LOGCAT_LOGCORE_DLL` 指向 worktree 内 `cargo build -p logcore` 自建 debug dll，引擎 e2e 启用）。
+> 无 dll 口径 301 条 / 224 通过 / 77 跳过（引擎 e2e 门控跳过）。较 `mcp-core-alignment` 基点 286 条 +21
+> （本 change 新增用例）：描述面 1 条（`format` 三格式、`columns` 取值来源为 `list` 元信息 `columns[].id`、
+> `Text` 不接受列选择、`exportFormats` 能力守卫与 `TOOL_ENGINE_UNAVAILABLE`、`gzip` 与 CSV+gzip 示例）、
+> 入参 schema 3 条（`format` 非枚举拒绝、`columns` 非字符串数组拒绝且空数组合法、`gzip` 非布尔拒绝与
+> 全选项组合合法）、出参 schema 1 条重写（成功形状含 `format`/`gzip`，非法格式值拒绝）、结构化编排契约
+> 12 条（默认路径不查能力不调新入口、显式 `Text` 无其它选项仍走旧入口、`gzip:true` 走新入口且请求 JSON
+> 透传、`columns` 空数组走新入口（字段出现判据）、`format`+`columns`+`gzip` 全透传、能力 unsupported/
+> unknown 双拒绝且不产生作业、能力缺失时默认路径不受影响、引擎拒绝 `field:columns`/`field:format`
+> 保留字段归属、新入口 `field:path` 仍归目标路径拒绝口径、结构化 done 回显 `format`/`gzip`）、引擎端到端
+> 5 条（CSV 列选择+gzip 表头列序与压缩后 bytes、JSON Lines 键与列选择一致且级别列为数值、gzip 解压与
+> 未压缩逐字节一致、`Text` 携带列选择拒绝保留字段、未知/重复/空列选择拒绝保留字段且无产物）。
+> 实施面（仅 MCP 侧，Rust/C# 零改动）：`binding.ts` 可选绑定 `logcore_query_export_with_options` 与
+> `exportFormats` 三态能力查询、`engine-worker.ts`/`engine.ts` 分发、`manager.ts` 入口选择（D1 字段出现
+> 判据）+ 能力守卫（D2 三态）+ 受理错误按字段归属分流 + 结果回显 `format`/`gzip`、`tools/export.ts`
+> schema 三参数与描述扩展。默认文本路径零改动（旧入口与既有用例锁定）。本机口径 `node --test`
+> （默认并发）全绿；引擎 dll 为 worktree 内 debug 自建产物（与 core 侧当前源码一致，本 change 不改引擎）。
+>
 > 2026-12-06 **mcp-crash-stats**：MCP 全量实测 **267 条，267 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向真实引擎 dll——worktree 内 `cargo build` 自建产物，引擎 e2e 启用）。
 > 较同基点基线 **253 条 +14**；合入 `master` 后（含 master 侧 `logcore-crash-context` 的 +3）全量
