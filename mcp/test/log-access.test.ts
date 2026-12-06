@@ -968,6 +968,21 @@ describe('log access e2e', () => {
       server.kill();
     }
   });
+
+  it('list 显式指定 Gbk：编码轴取指定值（list_explicit_encoding_returns_gbk）', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      // 夹具为合法 UTF-8（自动判定为 Utf8）；显式指定 Gbk 必须覆盖自动判定。
+      const opened = assertSuccess(
+        await callTool(server, 2, 'list', { path: fixturePath, encoding: 'Gbk' }),
+      );
+      const doc = (opened.docs as Array<Record<string, unknown>>)[0];
+      assert.equal(doc?.encoding, 'Gbk', '显式指定优先于自动判定');
+    } finally {
+      server.kill();
+    }
+  });
 });
 
 // ── context e2e（窗口读取端到端，spec「上下文窗口读取」） ──

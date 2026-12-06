@@ -15,6 +15,13 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **logcore-encoding-detection**：编码判定由「仅头部窗口」改为「头/中/尾三窗口采样」并新增
+> 显式编码覆盖。Rust UT 907 → **922**（+15：core 13——`encoding` 6 条多窗口与边界截断、`request` 3 条
+> `options.encoding` 解析、`source_tests` 4 条覆盖与采集/DLT 不受影响；cabi 2 条——能力标识与描述符编码轴）。
+> 串行实测 `--workspace` **core 864 + cabi 58**（2 ignored）。MCP 全量实测 **253/253**（引擎 e2e 启用，
+> 本 change 新增 4：能力查询四分支、plan 透传与能力不足拒绝、显式编码端到端）。主仓 C# / Next 未改动，
+> 沿用既有基线未复跑；覆盖率未重采。
+>
 > 2026-12-06 **page-batch-read-and-row-guard**：Rust UT 842 → **851**（+9，全在 core：`page` 4 条——文件源连续页、稀疏结果集与采集态连续页、采集查询结果集按连续段批量读，逐行内容与既有对照一致；`source_tests` 5 条——每句柄行数上限覆盖隔离、超限装载拒绝、超限采集提升拒绝、失败语义不呈现截断行数且页不可读、正常规模页读取不受守卫影响；cabi 用例数不变）。实测串行 `--workspace` **core 851 + cabi 52**（2 ignored）；主仓 en-US **932** 为 dotnet 口径，本 change 未触 C# / Next / MCP，沿用既有基线未复跑；覆盖率未重采。
 >
 > 2026-12-06 **logcore-abi-introspection**：Rust UT 903 → **907**（+4，全在 cabi：
@@ -795,7 +802,7 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **907/907**（串行，2026-12-06；`--workspace` 口径：core 851 + cabi 56，
+「串行口径 N 条」。本机实测：Rust UT **922/922**（串行，2026-12-06；`--workspace` 口径：core 864 + cabi 58，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
 随主仓 en-US 全量复跑通过）。
 

@@ -78,6 +78,43 @@ describe('ABI 自省绑定', { skip: dllGate }, () => {
     });
   });
 
+  it('encoding_override_capability_reports_four_branches', () => {
+    // 有能力
+    setOptional('abiInfo', (out) => {
+      (out as unknown[])[0] = JSON.stringify({
+        abiVersion: 1,
+        engineVersion: '0.1.9-pre1',
+        capabilities: ['crashKinds', 'encodingOverride'],
+      });
+      return 0;
+    });
+    assert.equal(current().encodingOverrideCapability(), 'supported');
+
+    // 能力集可用但缺少标识
+    setOptional('abiInfo', (out) => {
+      (out as unknown[])[0] = JSON.stringify({
+        abiVersion: 1,
+        engineVersion: '0.1.9-pre1',
+        capabilities: ['crashKinds', 'timeRange'],
+      });
+      return 0;
+    });
+    assert.equal(current().encodingOverrideCapability(), 'unsupported');
+
+    // abiInfo 符号缺失：能力未知
+    setOptional('abiInfo', undefined);
+    assert.equal(current().encodingOverrideCapability(), 'unknown');
+
+    // 调用失败 / 负载无法解析：能力未知
+    setOptional('abiInfo', () => 13);
+    assert.equal(current().encodingOverrideCapability(), 'unknown');
+    setOptional('abiInfo', (out) => {
+      (out as unknown[])[0] = '{"abiVersion":"x"}';
+      return 0;
+    });
+    assert.equal(current().encodingOverrideCapability(), 'unknown');
+  });
+
   it('dll 路径与来源可供诊断', () => {
     assert.equal(current().dllPath, DLL_PATH);
     assert.notEqual(current().dllSource, null);

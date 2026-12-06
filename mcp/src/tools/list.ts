@@ -33,10 +33,14 @@ export type ListOutput = z.infer<typeof listOutputSchema>;
 export const listInputSchema = z
   .object({
     path: z.string().optional().describe('要打开的日志文件绝对路径；省略则查询当前驻留文档'),
+    encoding: z
+      .enum(['Utf8', 'Gbk'])
+      .optional()
+      .describe('显式指定文件编码（Utf8 或 Gbk）；省略时由引擎自动判定'),
   })
   .strict();
 
-export const listToolTitle = 'Open or inspect the log document';
+export const listToolTitle = 'Open or inspect the log document (optional explicit encoding)';
 
 /**
  * 工具描述（面向模型）。
@@ -57,8 +61,11 @@ export const listToolDescription =
   'read-only; this tool never modifies the file. UTF-8 and GBK text logs are supported: ' +
   'the log engine detects the file encoding and the "encoding" field reports it ("Utf8" ' +
   'or "Gbk"); GBK files are transcoded to UTF-8, so their Chinese text is returned ' +
-  'readable instead of garbled. Binary files are rejected. Opening a large file may take ' +
-  'a while (progress is reported when supported); cancellation is honored.';
+  'readable instead of garbled. To override detection, pass "encoding" ("Utf8" or ' +
+  '"Gbk"); when omitted the engine detects the encoding automatically. Explicit ' +
+  'encoding requires an engine that supports it. Binary files are rejected. Opening a ' +
+  'large file may take a while (progress is reported when supported); cancellation is ' +
+  'honored.';
 
 /** 构造 list 工具的元信息条目（无驻留文档时 docs 为空数组）。 */
 function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
@@ -90,7 +97,12 @@ export function createListTool(manager: DocumentManager): {
     async handle(args, ctx) {
       // schema 已把 path 校验为 string | undefined（null 在校验层拒绝），此处断言收窄。
       const path = args['path'] as string | undefined;
-      const openCtx: OpenContext = { signal: ctx.signal, progress: ctx.progress };
+      const encoding = args['encoding'] as 'Utf8' | 'Gbk' | undefined;
+      const openCtx: OpenContext = {
+        signal: ctx.signal,
+        progress: ctx.progress,
+        ...(encoding !== undefined ? { encoding } : {}),
+      };
 
       if (path === undefined) {
         const current = manager.current();

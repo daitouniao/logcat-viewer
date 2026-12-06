@@ -30,6 +30,7 @@ const ABI_VERSION: u32 = 1;
 /// 本构建支持的增量能力标识（字典序、无重复）。
 const ABI_CAPABILITIES: &[&str] = &[
     "crashKinds",
+    "encodingOverride",
     "queryAggregate",
     "queryCrashes",
     "startupMaintain",
@@ -915,6 +916,22 @@ mod tests {
     }
 
     #[test]
+    fn plan_with_encoding_override_reports_descriptor_encoding() {
+        let dir = temp_dir("ffi-enc-override");
+        let file = text_file(&dir, "a.log", &["11-14 12:00:01.123  1  2 I Tag: ascii"]);
+        let base = file_request(&file, &dir, &dir, "logcore-ffi-enc", "", &[], 500, "Auto");
+        let mut req: Value = serde_json::from_str(&base).unwrap();
+        req["options"]["encoding"] = Value::from("Gbk");
+        let (code, handle, _plan) = plan(&req.to_string());
+        assert_eq!(code, OK);
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Loaded), "state={:?}", handle_ref(handle).state());
+        assert_eq!(descriptor(handle)["encoding"], "Gbk", "描述符编码轴取显式指定值");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
     fn ffi_panic_maps_to_error_code() {
         assert_eq!(logcore_test_panic(), INTERNAL);
         assert_eq!(take_error()["code"], INTERNAL);
@@ -956,6 +973,7 @@ mod tests {
             caps,
             vec![
                 "crashKinds",
+                "encodingOverride",
                 "queryAggregate",
                 "queryCrashes",
                 "startupMaintain",
@@ -966,6 +984,24 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(caps, sorted, "能力标识必须按字典序且无重复");
+    }
+
+    #[test]
+    fn abi_info_reports_encoding_override_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        assert_eq!(value["abiVersion"].as_u64(), Some(u64::from(ABI_VERSION)));
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            caps.contains(&"encodingOverride"),
+            "能力集须报告显式编码覆盖支持"
+        );
     }
 
     #[test]
