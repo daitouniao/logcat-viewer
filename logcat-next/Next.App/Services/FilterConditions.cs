@@ -12,6 +12,14 @@ public enum FilterField
     Pid,
     Tid,
     Minute,
+    Ecu,
+    Session,
+    Mcnt,
+    Noar,
+    Type,
+    Subtype,
+    Apid,
+    Ctid,
 }
 
 /// <summary>过滤行的原始输入（design D2/D3）：保留用户原文，归一化在 <see cref="FilterConditions.Parse"/> 完成。</summary>
@@ -22,7 +30,15 @@ public sealed record FilterInputs(
     string Tag,
     string Minute,
     int LevelMask,
-    bool MarkedOnly);
+    bool MarkedOnly,
+    string Ecu = "",
+    string Session = "",
+    string Mcnt = "",
+    string Noar = "",
+    string Type = "",
+    string Subtype = "",
+    string Apid = "",
+    string Ctid = "");
 
 /// <summary>归一化后的完整过滤条件；空集合表示该维度未启用。</summary>
 public sealed record FilterConditionSet(
@@ -32,7 +48,15 @@ public sealed record FilterConditionSet(
     IReadOnlyList<int> Minutes,
     IReadOnlyList<string> Tags,
     int LevelMask,
-    bool MarkedOnly)
+    bool MarkedOnly,
+    IReadOnlyList<string> Ecus,
+    IReadOnlyList<int> Sessions,
+    IReadOnlyList<int> MessageCounters,
+    IReadOnlyList<int> Noars,
+    IReadOnlyList<string> Types,
+    IReadOnlyList<string> Subtypes,
+    IReadOnlyList<string> Apids,
+    IReadOnlyList<string> Ctids)
 {
     public bool IsEmpty =>
         Message.Count == 0
@@ -41,9 +65,17 @@ public sealed record FilterConditionSet(
         && Minutes.Count == 0
         && Tags.Count == 0
         && LevelMask == 0
-        && !MarkedOnly;
+        && !MarkedOnly
+        && Ecus.Count == 0
+        && Sessions.Count == 0
+        && MessageCounters.Count == 0
+        && Noars.Count == 0
+        && Types.Count == 0
+        && Subtypes.Count == 0
+        && Apids.Count == 0
+        && Ctids.Count == 0;
 
-    /// <summary>查询载荷（design D2）：空维度省略键，Tag 固定子串 / 任一 / 忽略大小写。</summary>
+    /// <summary>查询载荷（design D2/D5）：空维度省略键，DLT 字符串维度固定子串 / 任一 / 忽略大小写。</summary>
     public string BuildPayload()
     {
         var root = new JsonObject();
@@ -76,12 +108,39 @@ public sealed record FilterConditionSet(
         }
         if (Tags.Count > 0)
         {
-            root["tags"] = new JsonObject
-            {
-                ["values"] = StringArray(Tags),
-                ["match"] = "substring",
-                ["op"] = "or",
-            };
+            root["tags"] = TagObject(Tags);
+        }
+        if (Ecus.Count > 0)
+        {
+            root["ecus"] = TagObject(Ecus);
+        }
+        if (Types.Count > 0)
+        {
+            root["types"] = TagObject(Types);
+        }
+        if (Subtypes.Count > 0)
+        {
+            root["subtypes"] = TagObject(Subtypes);
+        }
+        if (Apids.Count > 0)
+        {
+            root["apids"] = TagObject(Apids);
+        }
+        if (Ctids.Count > 0)
+        {
+            root["ctids"] = TagObject(Ctids);
+        }
+        if (Sessions.Count > 0)
+        {
+            root["sessions"] = ValuesObject(Sessions);
+        }
+        if (MessageCounters.Count > 0)
+        {
+            root["messageCounters"] = ValuesObject(MessageCounters);
+        }
+        if (Noars.Count > 0)
+        {
+            root["noars"] = ValuesObject(Noars);
         }
         if (Message.Count > 0)
         {
@@ -108,9 +167,24 @@ public sealed record FilterConditionSet(
         return Pids.SequenceEqual(other.Pids)
             && Tids.SequenceEqual(other.Tids)
             && Minutes.SequenceEqual(other.Minutes)
+            && Sessions.SequenceEqual(other.Sessions)
+            && MessageCounters.SequenceEqual(other.MessageCounters)
+            && Noars.SequenceEqual(other.Noars)
             && FilterKeywords.SameValues(Message, other.Message)
-            && FilterKeywords.SameValues(Tags, other.Tags);
+            && FilterKeywords.SameValues(Tags, other.Tags)
+            && FilterKeywords.SameValues(Ecus, other.Ecus)
+            && FilterKeywords.SameValues(Types, other.Types)
+            && FilterKeywords.SameValues(Subtypes, other.Subtypes)
+            && FilterKeywords.SameValues(Apids, other.Apids)
+            && FilterKeywords.SameValues(Ctids, other.Ctids);
     }
+
+    static JsonObject TagObject(IReadOnlyList<string> values) => new()
+    {
+        ["values"] = StringArray(values),
+        ["match"] = "substring",
+        ["op"] = "or",
+    };
 
     static JsonObject ValuesObject(IReadOnlyList<int> values)
     {
@@ -159,6 +233,11 @@ public static class FilterConditions
     public const string TidInvalid = "Filter.Reason.TidInvalid";
     public const string MinuteInvalid = "Filter.Reason.MinuteInvalid";
     public const string MinuteOutOfRange = "Filter.Reason.MinuteOutOfRange";
+    public const string SessionInvalid = "Filter.Reason.SessionInvalid";
+    public const string McntInvalid = "Filter.Reason.McntInvalid";
+    public const string McntOutOfRange = "Filter.Reason.McntOutOfRange";
+    public const string NoarInvalid = "Filter.Reason.NoarInvalid";
+    public const string NoarOutOfRange = "Filter.Reason.NoarOutOfRange";
 
     public static readonly IReadOnlyList<FilterLevel> Levels =
     [
@@ -186,6 +265,15 @@ public static class FilterConditions
             return FilterParseResult.Fail(tags.ErrorKey, FilterField.Tag);
         }
 
+        if (!TryNormalize(inputs.Ecu, FilterField.Ecu, out var ecus, out var stringError)
+            || !TryNormalize(inputs.Type, FilterField.Type, out var types, out stringError)
+            || !TryNormalize(inputs.Subtype, FilterField.Subtype, out var subtypes, out stringError)
+            || !TryNormalize(inputs.Apid, FilterField.Apid, out var apids, out stringError)
+            || !TryNormalize(inputs.Ctid, FilterField.Ctid, out var ctids, out stringError))
+        {
+            return stringError!;
+        }
+
         if (!TryParseIntegers(inputs.Pid, 0, int.MaxValue, PidInvalid, null, FilterField.Pid,
                 out var pids, out var error))
         {
@@ -201,6 +289,21 @@ public static class FilterConditions
         {
             return error!;
         }
+        if (!TryParseIntegers(inputs.Session, 0, int.MaxValue, SessionInvalid, null, FilterField.Session,
+                out var sessions, out error))
+        {
+            return error!;
+        }
+        if (!TryParseIntegers(inputs.Mcnt, 0, byte.MaxValue, McntInvalid, McntOutOfRange, FilterField.Mcnt,
+                out var messageCounters, out error))
+        {
+            return error!;
+        }
+        if (!TryParseIntegers(inputs.Noar, 0, byte.MaxValue, NoarInvalid, NoarOutOfRange, FilterField.Noar,
+                out var noars, out error))
+        {
+            return error!;
+        }
 
         var levels = inputs.LevelMask & AllLevelsMask;
         if (levels == AllLevelsMask)
@@ -208,7 +311,27 @@ public static class FilterConditions
             levels = 0;
         }
         return FilterParseResult.Ok(new FilterConditionSet(
-            message.Values, pids, tids, minutes, tags.Values, levels, inputs.MarkedOnly));
+            message.Values, pids, tids, minutes, tags.Values, levels, inputs.MarkedOnly,
+            ecus, sessions, messageCounters, noars, types, subtypes, apids, ctids));
+    }
+
+    /// <summary>字符串维度归一化：空白分隔多值、任一命中；失败给该字段的解析错误。</summary>
+    static bool TryNormalize(
+        string? text,
+        FilterField field,
+        out IReadOnlyList<string> values,
+        out FilterParseResult? error)
+    {
+        var normalized = FilterKeywords.Normalize(text);
+        if (normalized.ErrorKey is not null)
+        {
+            values = [];
+            error = FilterParseResult.Fail(normalized.ErrorKey, field);
+            return false;
+        }
+        values = normalized.Values;
+        error = null;
+        return true;
     }
 
     /// <summary>码 1–7 对应的位；越界返回 0。</summary>

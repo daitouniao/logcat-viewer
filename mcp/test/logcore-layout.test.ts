@@ -1,8 +1,8 @@
 /**
- * 页布局 v1 解码测试。
+ * 页布局 v2 解码测试。
  *
  * 直接按 `crates/core/src/page.rs` 的编码逻辑合成缓冲，验证解码器与引擎
- * 布局的逐字段对齐；幻数不符、缓冲截断、表计数不一致均须抛布局错误。
+ * 布局的逐字段对齐；幻数不符、版本不符、缓冲截断、表计数不一致均须抛布局错误。
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -27,6 +27,14 @@ interface EncodedRow {
   tag: number;
   exc: number;
   pkg: number;
+  ecu?: number;
+  apid?: number;
+  ctid?: number;
+  type?: number;
+  subtype?: number;
+  session?: number | null;
+  mcnt?: number;
+  noar?: number;
 }
 
 const NO_REF = 0xffff_ffff;
@@ -36,6 +44,11 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
   const tagTable = collectTable(rows.map((r) => r.tag));
   const excTable = collectTable(rows.map((r) => r.exc));
   const pkgTable = collectTable(rows.map((r) => r.pkg));
+  const ecuTable = collectTable(rows.map((r) => r.ecu ?? NO_REF));
+  const apidTable = collectTable(rows.map((r) => r.apid ?? NO_REF));
+  const ctidTable = collectTable(rows.map((r) => r.ctid ?? NO_REF));
+  const typeTable = collectTable(rows.map((r) => r.type ?? NO_REF));
+  const subtypeTable = collectTable(rows.map((r) => r.subtype ?? NO_REF));
   const encoder = new TextEncoder();
   const texts = rows.map((r) => encoder.encode(r.text));
   const textBytes = texts.reduce((sum, t) => sum + t.length, 0);
@@ -43,13 +56,18 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
   const header = new Uint8Array(HEADER_BYTES);
   const view = new DataView(header.buffer);
   header.set(MAGIC_LE, 0);
-  view.setUint32(4, 1, true); // version
+  view.setUint32(4, 2, true); // version
   view.setUint32(8, rows.length, true);
   view.setUint32(12, rows.length > 0 ? 0 : 0, true); // ordStart
   view.setUint32(16, tagTable.length, true);
   view.setUint32(20, excTable.length, true);
   view.setUint32(24, pkgTable.length, true);
   view.setBigUint64(28, BigInt(textBytes), true);
+  view.setUint32(36, ecuTable.length, true);
+  view.setUint32(40, apidTable.length, true);
+  view.setUint32(44, ctidTable.length, true);
+  view.setUint32(48, typeTable.length, true);
+  view.setUint32(52, subtypeTable.length, true);
 
   const records = new Uint8Array(rows.length * ROW_RECORD_BYTES);
   const recordView = new DataView(records.buffer);
@@ -58,7 +76,8 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
     const base = index * ROW_RECORD_BYTES;
     recordView.setUint32(base, row.docRow, true);
     records[base + 4] = row.level;
-    records[base + 5] = row.crashKind === null ? 0 : 1;
+    records[base + 5] =
+      (row.crashKind === null ? 0 : 0x01) | (row.session == null ? 0 : 0x04);
     records[base + 6] = row.crashKind ?? 0;
     records[base + 7] = 0;
     recordView.setInt32(base + 8, row.pid, true);
@@ -71,6 +90,14 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
     recordView.setUint32(base + 40, row.tag, true);
     recordView.setUint32(base + 44, row.exc, true);
     recordView.setUint32(base + 48, row.pkg, true);
+    recordView.setUint32(base + 52, row.ecu ?? NO_REF, true);
+    recordView.setUint32(base + 56, row.apid ?? NO_REF, true);
+    recordView.setUint32(base + 60, row.ctid ?? NO_REF, true);
+    recordView.setUint32(base + 64, row.type ?? NO_REF, true);
+    recordView.setUint32(base + 68, row.subtype ?? NO_REF, true);
+    recordView.setUint32(base + 72, row.session ?? 0, true);
+    records[base + 76] = row.mcnt ?? 0;
+    records[base + 77] = row.noar ?? 0;
     textOff += texts[index]!.length;
   });
 
@@ -87,7 +114,19 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
   };
 
   const textBlob = concat(texts);
-  return concat([header, records, table(tagTable.values), table(excTable.values), table(pkgTable.values), textBlob]);
+  return concat([
+    header,
+    records,
+    table(tagTable.values),
+    table(excTable.values),
+    table(pkgTable.values),
+    table(ecuTable.values),
+    table(apidTable.values),
+    table(ctidTable.values),
+    table(typeTable.values),
+    table(subtypeTable.values),
+    textBlob,
+  ]);
 }
 
 function collectTable(refs: number[]): { length: number; values: (string | null)[] } {
@@ -109,7 +148,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-describe('页布局 v1 解码', () => {
+describe('页布局 v2 解码', () => {
   it('逐字段解码引擎编码的一页', () => {
     const page = encodePage([
       {
@@ -157,6 +196,85 @@ describe('页布局 v1 解码', () => {
     assert.equal(rows[1]?.exception, 'value-0');
     assert.equal(rows[1]?.pkg, 'value-0');
     assert.match(rows[1]?.text ?? '', /FATAL EXCEPTION$/);
+
+    // 非 DLT 行：新增字段缺省
+    assert.equal(rows[0]?.ecu, null);
+    assert.equal(rows[0]?.apid, null);
+    assert.equal(rows[0]?.ctid, null);
+    assert.equal(rows[0]?.type, null);
+    assert.equal(rows[0]?.subtype, null);
+    assert.equal(rows[0]?.session, null);
+    assert.equal(rows[0]?.mcnt, 0);
+    assert.equal(rows[0]?.noar, 0);
+  });
+
+  it('decodePage v2 full DLT row', () => {
+    const rows = decodePage(encodePage([
+      {
+        docRow: 7,
+        level: 3,
+        pid: -1,
+        tid: -1,
+        moff: 40,
+        crashKind: null,
+        text: '2023-11-14 22:13:20.000000 [MGUL] [100] [77] [1] [MON] [CPUS] [log] [info] ready',
+        tag: NO_REF,
+        exc: NO_REF,
+        pkg: NO_REF,
+        ecu: 0,
+        apid: 0,
+        ctid: 0,
+        type: 0,
+        subtype: 0,
+        session: 100,
+        mcnt: 77,
+        noar: 1,
+      },
+    ]));
+
+    const row = rows[0];
+    assert.equal(row?.ecu, 'value-0');
+    assert.equal(row?.apid, 'value-0');
+    assert.equal(row?.ctid, 'value-0');
+    assert.equal(row?.type, 'value-0');
+    assert.equal(row?.subtype, 'value-0');
+    assert.equal(row?.session, 100);
+    assert.equal(row?.mcnt, 77);
+    assert.equal(row?.noar, 1);
+    assert.match(row?.text ?? '', /\[MGUL\] \[100\]/);
+  });
+
+  it('decodePage v2 non-DLT defaults', () => {
+    const rows = decodePage(encodePage([
+      {
+        docRow: 0,
+        level: 3,
+        pid: 1,
+        tid: 2,
+        moff: 0,
+        crashKind: null,
+        text: 'plain line',
+        tag: NO_REF,
+        exc: NO_REF,
+        pkg: NO_REF,
+      },
+    ]));
+
+    assert.equal(rows[0]?.ecu, null);
+    assert.equal(rows[0]?.apid, null);
+    assert.equal(rows[0]?.ctid, null);
+    assert.equal(rows[0]?.type, null);
+    assert.equal(rows[0]?.subtype, null);
+    assert.equal(rows[0]?.session, null);
+    assert.equal(rows[0]?.mcnt, 0);
+    assert.equal(rows[0]?.noar, 0);
+  });
+
+  it('decodePage rejects unknown version', () => {
+    const page = encodePage([]);
+    const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+    view.setUint32(4, 1, true);
+    assert.throws(() => decodePage(page), PageLayoutError);
   });
 
   it('空页返回空数组', () => {

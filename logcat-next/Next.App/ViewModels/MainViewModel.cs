@@ -494,6 +494,76 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    /// <summary>DLT ECU 条件原文。</summary>
+    public string EcuText
+    {
+        get => _filter.EcuInput;
+        set => SetFilterInput(_filter.EcuInput, value, v => _filter.EcuInput = v);
+    }
+
+    /// <summary>DLT 会话标识条件原文。</summary>
+    public string SessionText
+    {
+        get => _filter.SessionInput;
+        set => SetFilterInput(_filter.SessionInput, value, v => _filter.SessionInput = v);
+    }
+
+    /// <summary>DLT 消息计数条件原文。</summary>
+    public string McntText
+    {
+        get => _filter.McntInput;
+        set => SetFilterInput(_filter.McntInput, value, v => _filter.McntInput = v);
+    }
+
+    /// <summary>DLT Noar 条件原文。</summary>
+    public string NoarText
+    {
+        get => _filter.NoarInput;
+        set => SetFilterInput(_filter.NoarInput, value, v => _filter.NoarInput = v);
+    }
+
+    /// <summary>DLT Type 条件原文。</summary>
+    public string TypeText
+    {
+        get => _filter.TypeInput;
+        set => SetFilterInput(_filter.TypeInput, value, v => _filter.TypeInput = v);
+    }
+
+    /// <summary>DLT Subtype 条件原文。</summary>
+    public string SubtypeText
+    {
+        get => _filter.SubtypeInput;
+        set => SetFilterInput(_filter.SubtypeInput, value, v => _filter.SubtypeInput = v);
+    }
+
+    /// <summary>DLT APID 条件原文。</summary>
+    public string ApidText
+    {
+        get => _filter.ApidInput;
+        set => SetFilterInput(_filter.ApidInput, value, v => _filter.ApidInput = v);
+    }
+
+    /// <summary>DLT CTID 条件原文。</summary>
+    public string CtidText
+    {
+        get => _filter.CtidInput;
+        set => SetFilterInput(_filter.CtidInput, value, v => _filter.CtidInput = v);
+    }
+
+    /// <summary>条件原文的共同写入路径：变化时清错误、通知并安排自动生效。</summary>
+    void SetFilterInput(string current, string? value, Action<string> set)
+    {
+        var next = value ?? "";
+        if (current == next)
+        {
+            return;
+        }
+        set(next);
+        _filter.ClearErrorOnInputChange();
+        Raise();
+        ScheduleAutoApply();
+    }
+
     /// <summary>级别位掩码（双向绑定）；面板内切换只改这里，不发起查询。</summary>
     public int LevelMask
     {
@@ -672,12 +742,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 .Select(c => c.Id)
                 .Where(id => id != ColumnLayout.MessageColumnId && id != ColumnLayout.RowColumnId)
                 .ToArray();
-            var declaredSet = declared.ToHashSet(StringComparer.Ordinal);
-            var ordered = ColumnLayout.KnownColumnOrder
-                .Where(declaredSet.Contains)
-                .ToList();
-            ordered.AddRange(declared.Where(id => !ColumnLayout.KnownColumnOrder.Contains(id)));
-            dataColumns = ordered;
+            if (ColumnLayout.IsDltFormat(format))
+            {
+                // DLT 列序取引擎声明序（design D4）：与 dlt-viewer 主表一致，未知 id 原地保留。
+                dataColumns = declared;
+            }
+            else
+            {
+                var declaredSet = declared.ToHashSet(StringComparer.Ordinal);
+                var ordered = ColumnLayout.KnownColumnOrder
+                    .Where(declaredSet.Contains)
+                    .ToList();
+                ordered.AddRange(declared.Where(id => !ColumnLayout.KnownColumnOrder.Contains(id)));
+                dataColumns = ordered;
+            }
         }
         catch (Exception)
         {
@@ -1837,6 +1915,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(TidText));
         Raise(nameof(TagText));
         Raise(nameof(MinuteText));
+        Raise(nameof(EcuText));
+        Raise(nameof(SessionText));
+        Raise(nameof(McntText));
+        Raise(nameof(NoarText));
+        Raise(nameof(TypeText));
+        Raise(nameof(SubtypeText));
+        Raise(nameof(ApidText));
+        Raise(nameof(CtidText));
         Raise(nameof(LevelMask));
         Raise(nameof(AppliedLevelMask));
         Raise(nameof(LevelSummary));

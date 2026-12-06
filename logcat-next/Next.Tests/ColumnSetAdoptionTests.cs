@@ -35,6 +35,20 @@ public class ColumnSetAdoptionTests
         Assert.Equal("Dlt", applied[0].Format);
     }
 
+    /// <summary>DLT 描述符按引擎声明序落定十一列，不套用 logcat 界面序（spec 列集与列序随源格式）。</summary>
+    [Fact]
+    public void DltDescriptorPreservesDeclaredColumnOrder()
+    {
+        var vm = new MainViewModel(MarkTestSupport.Loc());
+        vm.ApplyColumnSetForTest(Descriptor(
+            "Dlt", "time", "ecu", "session", "mcnt", "noar", "type", "subtype",
+            "apid", "ctid", "level", "message"));
+
+        Assert.Equal(
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level"],
+            vm.DataColumnIdsForTest);
+    }
+
     /// <summary>logcat 描述符落定 5 个数据列；呈现序按宿主既有界面（Time PID TID Lv Tag），非引擎契约序。</summary>
     [Fact]
     public void LogcatDescriptorKeepsFiveDataColumns()

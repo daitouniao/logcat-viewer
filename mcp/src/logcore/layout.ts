@@ -1,8 +1,8 @@
 /**
- * 引擎页缓冲（布局 v1）解码。
+ * 引擎页缓冲（布局 v2）解码。
  *
  * `logcore_page` / `logcore_query_page` 产出的不是 JSON，而是引擎分配的
- * 二进制缓冲：36 字节头 + 每行 52 字节记录 + 三段字符串表 + 文本块。
+ * 二进制缓冲：56 字节头 + 每行 80 字节记录 + 八段字符串表 + 文本块。
  * 布局由 `crates/core/src/page.rs` 定义，本文件是对应的宿主侧解码。
  *
  * 行记录里的 `textOff` 指向末尾文本块中该行的原始行内容（从源文件按装载
@@ -10,9 +10,14 @@
  */
 
 export const MAGIC = 0x4741504c; // "LPAG" 小端
-export const VERSION = 1;
-export const HEADER_BYTES = 36;
-export const ROW_RECORD_BYTES = 52;
+export const VERSION = 2;
+export const HEADER_BYTES = 56;
+export const ROW_RECORD_BYTES = 80;
+
+/** 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。 */
+const FLAG_CRASH = 0x01;
+const FLAG_MARKED = 0x02;
+const FLAG_SESSION = 0x04;
 
 /** 解码出的单行记录：引擎列字段 + 该行原始文本。 */
 export interface DecodedRow {
@@ -31,6 +36,22 @@ export interface DecodedRow {
   exception: string | null;
   /** 进程名；引擎未承载时为 null。 */
   pkg: string | null;
+  /** DLT 存储头 ECU；非 DLT 行或缺失为 null。 */
+  ecu: string | null;
+  /** DLT 应用标识；非 DLT 行或缺失为 null。 */
+  apid: string | null;
+  /** DLT 上下文标识；非 DLT 行或缺失为 null。 */
+  ctid: string | null;
+  /** DLT 消息类型名；非 DLT 行或缺失为 null。 */
+  type: string | null;
+  /** DLT 消息子类型名；非 DLT 行或缺失为 null。 */
+  subtype: string | null;
+  /** DLT 会话号；无扩展头或非 DLT 行为 null（0 是有效会话号）。 */
+  session: number | null;
+  /** DLT 消息计数；非 DLT 行为 0。 */
+  mcnt: number;
+  /** DLT Noar；非 DLT 行为 0。 */
+  noar: number;
   /** 该行原始文本（整行，不含行尾符）。 */
   text: string;
 }
@@ -90,7 +111,7 @@ function decodeStringTable(
  */
 export function decodePage(bytes: Uint8Array): DecodedRow[] {
   if (bytes.length < HEADER_BYTES) {
-    throw new PageLayoutError('Page buffer shorter than layout v1 header');
+    throw new PageLayoutError('Page buffer shorter than layout v2 header');
   }
   if (readU32(bytes, 0) !== MAGIC) {
     throw new PageLayoutError('Page buffer magic mismatch');
@@ -104,6 +125,11 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
   const excCount = readU32(bytes, 20);
   const pkgCount = readU32(bytes, 24);
   const textBytes = readU64(bytes, 28);
+  const ecuCount = readU32(bytes, 36);
+  const apidCount = readU32(bytes, 40);
+  const ctidCount = readU32(bytes, 44);
+  const typeCount = readU32(bytes, 48);
+  const subtypeCount = readU32(bytes, 52);
 
   const expected =
     HEADER_BYTES + rowCount * ROW_RECORD_BYTES + Number(textBytes);
@@ -118,6 +144,11 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
   const tags = decodeStringTable(bytes, cursor, tagCount);
   const excs = decodeStringTable(bytes, cursor, excCount);
   const pkgs = decodeStringTable(bytes, cursor, pkgCount);
+  const ecus = decodeStringTable(bytes, cursor, ecuCount);
+  const apids = decodeStringTable(bytes, cursor, apidCount);
+  const ctids = decodeStringTable(bytes, cursor, ctidCount);
+  const types = decodeStringTable(bytes, cursor, typeCount);
+  const subtypes = decodeStringTable(bytes, cursor, subtypeCount);
   const textStart = cursor.offset;
 
   if (bytes.length !== textStart + Number(textBytes)) {
@@ -131,8 +162,8 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
     const base = rowsStart + index * ROW_RECORD_BYTES;
     const docRow = readU32(bytes, base);
     const level = bytes[base + 4]!;
-    const hasCrash = bytes[base + 5] !== 0;
-    const crashKind = hasCrash ? bytes[base + 6]! : null;
+    const flags = bytes[base + 5]!;
+    const crashKind = (flags & FLAG_CRASH) !== 0 ? bytes[base + 6]! : null;
     const pid = readI32(bytes, base + 8);
     const tid = readI32(bytes, base + 12);
     const messageOffset = readU32(bytes, base + 16);
@@ -141,7 +172,12 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
     const tagRef = readU32(bytes, base + 40);
     const excRef = readU32(bytes, base + 44);
     const pkgRef = readU32(bytes, base + 48);
-
+    const ecuRef = readU32(bytes, base + 52);
+    const apidRef = readU32(bytes, base + 56);
+    const ctidRef = readU32(bytes, base + 60);
+    const typeRef = readU32(bytes, base + 64);
+    const subtypeRef = readU32(bytes, base + 68);
+    const sessionValue = readU32(bytes, base + 72);
     const textStartAt = textStart + Number(textOff);
     rows.push({
       engineRow: docRow,
@@ -153,6 +189,14 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
       crashKind,
       exception: excRef === NO_REF ? null : (excs[excRef] ?? null),
       pkg: pkgRef === NO_REF ? null : (pkgs[pkgRef] ?? null),
+      ecu: ecuRef === NO_REF ? null : (ecus[ecuRef] ?? null),
+      apid: apidRef === NO_REF ? null : (apids[apidRef] ?? null),
+      ctid: ctidRef === NO_REF ? null : (ctids[ctidRef] ?? null),
+      type: typeRef === NO_REF ? null : (types[typeRef] ?? null),
+      subtype: subtypeRef === NO_REF ? null : (subtypes[subtypeRef] ?? null),
+      session: (flags & FLAG_SESSION) !== 0 ? sessionValue : null,
+      mcnt: bytes[base + 76]!,
+      noar: bytes[base + 77]!,
       text: decoder.decode(bytes.subarray(textStartAt, textStartAt + textLen)),
     });
   }

@@ -112,12 +112,18 @@ pub const COLUMNS: [ColumnDef; 6] = [
     ColumnDef { id: "message", label_key: "column.message", width: 600 },
 ];
 
-/// DLT 列集（design D6）：4 数据列，无 pid/tid，行号不作为数据列下发。
-/// id 复用 logcat 现有 id 与 label_key，宿主文案零新增。
-pub const DLT_COLUMNS: [ColumnDef; 4] = [
+/// DLT 列集（design D4）：11 数据列，无 pid/tid 与复合 Tag，行号不作为数据列下发。
+pub const DLT_COLUMNS: [ColumnDef; 11] = [
     ColumnDef { id: "time", label_key: "column.time", width: 150 },
+    ColumnDef { id: "ecu", label_key: "column.ecu", width: 70 },
+    ColumnDef { id: "session", label_key: "column.session", width: 70 },
+    ColumnDef { id: "mcnt", label_key: "column.mcnt", width: 60 },
+    ColumnDef { id: "noar", label_key: "column.noar", width: 60 },
+    ColumnDef { id: "type", label_key: "column.type", width: 80 },
+    ColumnDef { id: "subtype", label_key: "column.subtype", width: 90 },
+    ColumnDef { id: "apid", label_key: "column.apid", width: 70 },
+    ColumnDef { id: "ctid", label_key: "column.ctid", width: 70 },
     ColumnDef { id: "level", label_key: "column.level", width: 90 },
-    ColumnDef { id: "tag", label_key: "column.tag", width: 160 },
     ColumnDef { id: "message", label_key: "column.message", width: 600 },
 ];
 
@@ -279,7 +285,10 @@ impl Descriptor {
         let ids: Vec<&str> = columns.iter().map(|c| c.id).collect();
         let expected: &[&str] = match self.format {
             Format::Logcat => &["time", "level", "pid", "tid", "tag", "message"],
-            Format::Dlt => &["time", "level", "tag", "message"],
+            Format::Dlt => &[
+                "time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid",
+                "level", "message",
+            ],
         };
         if ids != expected {
             return Err("列 id 顺序漂移".to_string());
@@ -500,9 +509,12 @@ mod tests {
         // logcat：现有 6 列 id 与顺序不变（跨版本稳定承诺）
         let logcat_ids: Vec<&str> = columns_for(Format::Logcat).iter().map(|c| c.id).collect();
         assert_eq!(logcat_ids, ["time", "level", "pid", "tid", "tag", "message"]);
-        // DLT：4 数据列，无 pid/tid，行号不作为数据列
+        // DLT：11 数据列，无 pid/tid 与复合 Tag，行号不作为数据列
         let dlt_ids: Vec<&str> = columns_for(Format::Dlt).iter().map(|c| c.id).collect();
-        assert_eq!(dlt_ids, ["time", "level", "tag", "message"]);
+        assert_eq!(
+            dlt_ids,
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+        );
         // 两列集 id 均稳定、labelKey 复用、validate 均通过
         for fmt in [Format::Logcat, Format::Dlt] {
             let mut desc = d(Route::LocalDirect);
@@ -557,17 +569,60 @@ mod tests {
         assert_eq!(json["displayPath"], "C:\\logs\\a.dlt");
         assert_eq!(json["sourcePath"], "C:\\temp\\logcat_dlt_1.txt");
         assert_ne!(json["displayPath"], json["sourcePath"]);
-        // 列集为 DLT 4 列
+        // 列集为 DLT 11 列
         let ids: Vec<&str> = json["columns"]
             .as_array()
             .unwrap()
             .iter()
             .map(|c| c["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["time", "level", "tag", "message"]);
+        assert_eq!(
+            ids,
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+        );
         desc.validate_columns().unwrap();
         // 身份随骨架可读（受理即给全）
         assert!(json["identity"].is_object());
+    }
+
+    #[test]
+    fn dlt_columns_full_set() {
+        let columns = columns_for(Format::Dlt);
+        let ids: Vec<&str> = columns.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+        );
+        for c in columns {
+            assert!(c.label_key.starts_with("column."), "列名文案键：{}", c.id);
+            assert!(c.width > 0, "默认宽必须为正：{}", c.id);
+        }
+        let keys: Vec<&str> = columns.iter().map(|c| c.label_key).collect();
+        for key in ["column.ecu", "column.session", "column.mcnt", "column.noar", "column.type", "column.subtype", "column.apid", "column.ctid"] {
+            assert!(keys.contains(&key), "缺列名文案键：{key}");
+        }
+        assert!(!ids.contains(&"tag"), "DLT 不再呈现复合 Tag 列");
+        assert!(!ids.contains(&"pid") && !ids.contains(&"tid"));
+    }
+
+    #[test]
+    fn column_ids_stable() {
+        // logcat 列集与既有承诺一致；DLT 列标识简短稳定、无位置耦合
+        let logcat: Vec<&str> = columns_for(Format::Logcat).iter().map(|c| c.id).collect();
+        assert_eq!(logcat, ["time", "level", "pid", "tid", "tag", "message"]);
+        let mut desc = dlt_desc();
+        desc.validate_columns().unwrap();
+        let json = desc.to_json();
+        let widths: Vec<u64> = json["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["width"].as_u64().unwrap())
+            .collect();
+        assert_eq!(widths.len(), 11);
+        // 数值列取较窄默认宽
+        assert_eq!(widths[3], 60, "mcnt 窄列");
+        assert_eq!(widths[4], 60, "noar 窄列");
     }
 
     #[test]

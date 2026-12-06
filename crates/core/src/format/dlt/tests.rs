@@ -24,7 +24,7 @@ fn decode_magic_hit_and_layering() {
     assert_eq!(out.len(), 1);
     assert_eq!(
         out[0],
-        "2023-11-14 22:13:20.999999 [TAPP/TCTX] [log] [info] Hello"
+        "2023-11-14 22:13:20.999999 [ECU1] [-] [1] [1] [TAPP] [TCTX] [log] [info] Hello"
     );
 }
 
@@ -39,8 +39,8 @@ fn decode_record_boundary_across_chunks() {
     assert_eq!(whole, by_one);
     assert_eq!((s1, s2), (DecodeStats::default(), DecodeStats::default()));
     assert_eq!(whole.len(), 2);
-    assert_eq!(whole[0], "1970-01-01 00:01:40.000001 [A/B] [log] [warn] 7");
-    assert_eq!(whole[1], "1970-01-01 00:03:20.000002 [C/D] [log] [debug] x");
+    assert_eq!(whole[0], "1970-01-01 00:01:40.000001 [ECU1] [-] [1] [1] [A] [B] [log] [warn] 7");
+    assert_eq!(whole[1], "1970-01-01 00:03:20.000002 [ECU1] [-] [2] [1] [C] [D] [log] [debug] x");
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn decode_extra_fields_in_bit_order() {
         Some((1 | (4 << 5), 1, "A", "B")), &gen::bool_param(true));
     let (out, stats) = decode_all(&rec, 64);
     assert_eq!(stats, DecodeStats::default());
-    assert_eq!(out[0], "1970-01-01 00:00:50.000000 [A/B] [log] [info] true");
+    assert_eq!(out[0], "1970-01-01 00:00:50.000000 [E] [-] [1] [1] [A] [B] [log] [info] true");
     // WTMS extra 不影响时间列（时间取存储头）
 }
 
@@ -63,7 +63,7 @@ fn decode_resync_after_corrupt_len() {
     bytes.extend_from_slice(&good);
     let (out, stats) = decode_all(&bytes, 1024);
     assert_eq!(out.len(), 1, "损坏记录被丢弃，后续记录正常产出");
-    assert_eq!(out[0], "1970-01-01 00:00:10.000000 [A/B] [log] [info] 1");
+    assert_eq!(out[0], "1970-01-01 00:00:10.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] 1");
     assert_eq!(stats.corrupt_skips, 1);
     assert_eq!(stats.truncated_skips, 0);
 }
@@ -111,7 +111,7 @@ fn decode_payload_dispatch_all_types() {
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(
         out[0],
-        "1970-01-01 00:00:00.000000 [TAPP/TCTX] [log] [info] Hello DLT -42 65500 1.5 false de ad"
+        "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [6] [TAPP] [TCTX] [log] [info] Hello DLT -42 65500 1.5 false de ad"
     );
 }
 
@@ -128,7 +128,7 @@ fn decode_unknown_param_type_degrades_to_hex() {
     let (out, stats) = decode_all(&rec, 256);
     assert_eq!(stats, DecodeStats::default(), "未知类型不判损坏");
     // 未知类型后的剩余 payload（含被并入的后续参数编码 TI=0x41）整体 hex，如实降级
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] 1 aa bb 41 00 00 00 02");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [3] [A] [B] [log] [info] 1 aa bb 41 00 00 00 02");
 }
 
 #[test]
@@ -143,15 +143,15 @@ fn decode_strg_trailing_nul_stripped() {
     // 长度含终止符："abc\0"（slen=4）→ 正文 "abc"
     let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"abc\0"), 1);
     let (out, _) = decode_all(&rec, 256);
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] abc");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] abc");
     // 尾部连续 NUL："ab\0\0"（slen=4）→ 正文 "ab"
     let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"ab\0\0"), 1);
     let (out, _) = decode_all(&rec, 256);
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] ab");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] ab");
     // 无终止符："abc"（slen=3）→ 原样 "abc"
     let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &strg(b"abc"), 1);
     let (out, _) = decode_all(&rec, 256);
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] abc");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] abc");
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn decode_real_sample_strg_record() {
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(
         out[0],
-        "2020-03-26 16:42:29.483000 [MON/CPUS] [log] [error] CPU usage in interval : 1.79257% iowait: 0% cpu since boot : 12.8926% Total thread cpu load : 1.09999%\\n"
+        "2020-03-26 16:42:29.483000 [MGUL] [-] [77] [1] [MON] [CPUS] [log] [error] CPU usage in interval : 1.79257% iowait: 0% cpu since boot : 12.8926% Total thread cpu load : 1.09999%\\n"
     );
 }
 
@@ -193,18 +193,18 @@ fn decode_nonverbose_and_control() {
     let rec = gen::nonverbose_record(0, 1, 4660, &[0xe8, 0x03, 0x00, 0x00, 0x07]);
     let (out, stats) = decode_all(&rec, 256);
     assert_eq!(stats, DecodeStats::default());
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [TAPP/TCTX] [log] [info] [4660] e8 03 00 00 07");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [0] [TAPP] [TCTX] [log] [info] [4660] e8 03 00 00 07");
     // control 已知服务：[服务名] hex
     let mut payload = 1u32.to_le_bytes().to_vec();
     payload.extend_from_slice(&[0x00, 0x54, 0x41]);
     let rec = gen::control_record(0, 2, &payload);
     let (out, stats) = decode_all(&rec, 256);
     assert_eq!(stats, DecodeStats::default());
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [CM/TST] [control] [request] [set_log_level] 00 54 41");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [2] [0] [CM] [TST] [control] [request] [set_log_level] 00 54 41");
     // control 未知服务：[十进制 id]
     let rec = gen::control_record(0, 3, &[0xFF, 0x00, 0x00, 0x00, 0x01]);
     let (out, _) = decode_all(&rec, 256);
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [CM/TST] [control] [request] [255] 01");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [3] [0] [CM] [TST] [control] [request] [255] 01");
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn decode_level_mapping() {
         let (out, _) = decode_all(&rec, 256);
         assert_eq!(
             out[0],
-            format!("1970-01-01 00:00:00.000000 [A/B] [log] [{}] true", name)
+            format!("1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [{}] true", name)
         );
         // 级别列映射（parse 侧共用映射表）
         assert_eq!(subtype_level(name), 7 - mtin);
@@ -234,25 +234,71 @@ fn decode_level_mapping() {
 
 #[test]
 fn decode_tag_composite_and_no_ueh() {
-    // Tag = APID/CTID 复合；无 UEH 时 Tag 为空（无字段段，payload hex 为正文）
+    // 无 UEH 时八段前缀照常产出：APID/CTID/Type/Subtype 为 `-`，Noar=0，payload hex 为正文
     let rec = gen::record(0, 0, "E", 1, false, None, None, None, None, &[0x01, 0x02]);
     let (out, stats) = decode_all(&rec, 256);
     assert_eq!(stats, DecodeStats::default());
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 01 02");
-    assert!(!out[0].contains('['));
-    // 单边缺省复合
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [E] [-] [1] [0] [-] [-] [-] [-] 01 02");
+    // 单边缺省复合（复合 Tag 仍作为行元数据保留）
     assert_eq!(composite_tag("", "TCTX"), "TCTX");
     assert_eq!(composite_tag("TAPP", ""), "TAPP");
 }
 
 #[test]
-fn decode_newline_escaping() {
+fn dlt_multiline_escape_preserved() {
     // 真实换行转义为字面转义序列，行边界不破坏
     let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
         &gen::str_param("line1\nline2\r\nend", false), 1);
     let (out, _) = decode_all(&rec, 256);
     assert_eq!(out.len(), 1, "换行转义后仍一行一消息");
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [A/B] [log] [info] line1\\nline2\\r\\nend");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] line1\\nline2\\r\\nend");
+}
+
+#[test]
+fn dlt_time_not_converted() {
+    // 时间取存储头 UTC 原值，前缀扩展不做时区换算
+    let rec = gen::log_record(1_700_000_000, 123_456, 9, 0, 4, true, "A", "B",
+        &gen::str_param("x", false), 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert!(
+        out[0].starts_with("2023-11-14 22:13:20.123456 "),
+        "时间列按存储头原值：{}",
+        out[0]
+    );
+}
+
+#[test]
+fn dlt_full_prefix() {
+    // 完整记录：ECU（存储头）、Session（WSID extra）、MCNT、Noar、APID、CTID、类型、子类型
+    let rec = gen::record(
+        0,
+        0,
+        "ECU7",
+        77,
+        false,
+        None,
+        Some(1234),
+        None,
+        Some((1 | (0 << 1) | (4 << 5), 1, "MON", "CPUS")),
+        &gen::str_param("hello", false),
+    );
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(
+        out[0],
+        "1970-01-01 00:00:00.000000 [ECU7] [1234] [77] [1] [MON] [CPUS] [log] [info] hello"
+    );
+}
+
+#[test]
+fn dlt_no_ueh_prefix_placeholders() {
+    // 无扩展头：八段仍在，Session/APID/CTID/Type/Subtype 为 `-`、Noar 为 0
+    let rec = gen::record(0, 0, "MGUL", 5, false, None, None, None, None, &[0xaa, 0xbb]);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(
+        out[0],
+        "1970-01-01 00:00:00.000000 [MGUL] [-] [5] [0] [-] [-] [-] [-] aa bb"
+    );
 }
 
 #[test]

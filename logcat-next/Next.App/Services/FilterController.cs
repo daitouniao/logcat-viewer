@@ -51,6 +51,30 @@ public sealed class FilterController
     /// <summary>分钟条件原文（0–59）。</summary>
     public string MinuteInput { get; set; } = "";
 
+    /// <summary>DLT ECU 条件原文。</summary>
+    public string EcuInput { get; set; } = "";
+
+    /// <summary>DLT 会话标识条件原文。</summary>
+    public string SessionInput { get; set; } = "";
+
+    /// <summary>DLT 消息计数条件原文（0–255）。</summary>
+    public string McntInput { get; set; } = "";
+
+    /// <summary>DLT Noar 条件原文（0–255）。</summary>
+    public string NoarInput { get; set; } = "";
+
+    /// <summary>DLT Type 条件原文。</summary>
+    public string TypeInput { get; set; } = "";
+
+    /// <summary>DLT Subtype 条件原文。</summary>
+    public string SubtypeInput { get; set; } = "";
+
+    /// <summary>DLT APID 条件原文。</summary>
+    public string ApidInput { get; set; } = "";
+
+    /// <summary>DLT CTID 条件原文。</summary>
+    public string CtidInput { get; set; } = "";
+
     /// <summary>级别位掩码（码 1–7 对应位 0–6）；空集或全集视为未启用。</summary>
     public int LevelMask { get; set; }
 
@@ -112,7 +136,8 @@ public sealed class FilterController
             return FilterAction.Busy;
         }
         var parsed = FilterConditions.Parse(new FilterInputs(
-            Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly));
+            Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly,
+            EcuInput, SessionInput, McntInput, NoarInput, TypeInput, SubtypeInput, ApidInput, CtidInput));
         if (parsed.ErrorKey is not null)
         {
             SetError(parsed.ErrorKey, parsed.ErrorField);
@@ -231,6 +256,14 @@ public sealed class FilterController
         TidInput = "";
         TagInput = "";
         MinuteInput = "";
+        EcuInput = "";
+        SessionInput = "";
+        McntInput = "";
+        NoarInput = "";
+        TypeInput = "";
+        SubtypeInput = "";
+        ApidInput = "";
+        CtidInput = "";
         LevelMask = 0;
         MarkedOnly = false;
         _appliedConditions = null;
@@ -264,6 +297,14 @@ public sealed class FilterController
         TidInput = "";
         TagInput = "";
         MinuteInput = "";
+        EcuInput = "";
+        SessionInput = "";
+        McntInput = "";
+        NoarInput = "";
+        TypeInput = "";
+        SubtypeInput = "";
+        ApidInput = "";
+        CtidInput = "";
         LevelMask = 0;
         HitCount = 0;
         Elapsed = null;
@@ -339,6 +380,14 @@ public sealed class FilterController
         && TidInput.Length == 0
         && TagInput.Length == 0
         && MinuteInput.Length == 0
+        && EcuInput.Length == 0
+        && SessionInput.Length == 0
+        && McntInput.Length == 0
+        && NoarInput.Length == 0
+        && TypeInput.Length == 0
+        && SubtypeInput.Length == 0
+        && ApidInput.Length == 0
+        && CtidInput.Length == 0
         && LevelMask == 0
         && !MarkedOnly;
 

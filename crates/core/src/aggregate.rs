@@ -328,6 +328,7 @@ mod tests {
             exc_types: Vec::new(),
             pkgs: Vec::new(),
             crashes: Vec::new(),
+            dlt: None,
         }
     }
 

@@ -151,7 +151,7 @@ public sealed class LogcoreSource : IDisposable
         return rows;
     }
 
-    /// <summary>取页：解析布局 v1 为托管数组；原生缓冲无论成败都立即释放。</summary>
+    /// <summary>取页：解析布局 v2 为托管数组；原生缓冲无论成败都立即释放。</summary>
     public IReadOnlyList<LogcorePageRow> GetPage(long start, int count)
     {
         var code = _native.Page(Handle, start, count, out var buffer, out var length);
@@ -186,8 +186,8 @@ public sealed class LogcoreSource : IDisposable
         }
     }
 
-    const int PageHeaderBytes = 36;
-    const int PageRowBytes = 52;
+    const int PageHeaderBytes = 56;
+    const int PageRowBytes = 80;
     const uint NoRef = uint.MaxValue;
 
     internal static IReadOnlyList<LogcorePageRow> ParsePage(IntPtr buffer, UIntPtr length)
@@ -200,10 +200,21 @@ public sealed class LogcoreSource : IDisposable
         var excCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[20..]);
         var pkgCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
         var textBytes = (int)BinaryPrimitives.ReadUInt64LittleEndian(span[28..]);
+        var ecuCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[36..]);
+        var apidCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[40..]);
+        var ctidCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[44..]);
+        var typeCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[48..]);
+        var subtypeCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(span[52..]);
         var at = PageHeaderBytes + rows * PageRowBytes;
         var tags = ReadTable(span, ref at, tagCount);
         var excs = ReadTable(span, ref at, excCount);
         var pkgs = ReadTable(span, ref at, pkgCount);
+        // DLT 专属字符串表：旧版视图不展示，按长度前缀跳过以对齐正文块。
+        _ = ReadTable(span, ref at, ecuCount);
+        _ = ReadTable(span, ref at, apidCount);
+        _ = ReadTable(span, ref at, ctidCount);
+        _ = ReadTable(span, ref at, typeCount);
+        _ = ReadTable(span, ref at, subtypeCount);
         var blob = span.Slice(at, textBytes);
 
         var result = new LogcorePageRow[rows];

@@ -15,15 +15,65 @@ public class FilterRowColumnSetTests
         FilterRowLayout.PlaceFor(layout, columnId, LogCanvas.TextPadding);
 
     [Fact]
-    public void DltColumnSetHidesPidAndTid()
+    public void DltColumnSetHidesPidTidAndTag()
     {
-        var layout = new ColumnLayout(["time", "level", "tag"]);
+        var layout = new ColumnLayout(ColumnLayout.DltDataColumns);
 
         Assert.False(Place(layout, "pid").Visible);
         Assert.False(Place(layout, "tid").Visible);
+        Assert.False(Place(layout, "tag").Visible);
         Assert.True(Place(layout, "time").Visible);
         Assert.True(Place(layout, "level").Visible);
-        Assert.True(Place(layout, "tag").Visible);
+        foreach (var id in new[] { "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid" })
+        {
+            Assert.True(Place(layout, id).Visible, id);
+        }
+    }
+
+    /// <summary>DLT 下八个新控件与时间/级别控件都按各自列起点对齐（不错位）。</summary>
+    [Fact]
+    public void FilterRow_dlt_controls_aligned()
+    {
+        var layout = new ColumnLayout(ColumnLayout.DltDataColumns);
+
+        foreach (var id in ColumnLayout.DltDataColumns)
+        {
+            var placement = Place(layout, id);
+            Assert.True(placement.Visible, id);
+            Assert.Equal(LogCanvas.TextPadding + layout.Start(layout.IndexOf(id)), placement.Left);
+            Assert.Equal(layout.Widths[layout.IndexOf(id)], placement.Width);
+        }
+    }
+
+    /// <summary>各格式只呈现自身声明维度：DLT 无 pid/tid/tag，logcat 无 DLT 八维。</summary>
+    [Fact]
+    public void FilterRow_hides_absent_dimensions()
+    {
+        var dlt = new ColumnLayout(ColumnLayout.DltDataColumns);
+        var logcat = ColumnLayout.LogcatDefault();
+
+        foreach (var id in new[] { "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid" })
+        {
+            Assert.False(Place(logcat, id).Visible, id);
+        }
+        Assert.False(Place(dlt, "pid").Visible);
+        Assert.False(Place(dlt, "tag").Visible);
+    }
+
+    /// <summary>拖动列宽后控件位置与宽度跟随新列宽（同源于 ColumnLayout）。</summary>
+    [Fact]
+    public void FilterRow_follows_column_resize()
+    {
+        var layout = new ColumnLayout(ColumnLayout.DltDataColumns);
+        var before = Place(layout, "ctid");
+        var index = layout.IndexOf("ctid");
+
+        Assert.True(layout.SetWidth(layout.IndexOf("ecu"), 120, 2000));
+
+        var after = Place(layout, "ctid");
+        Assert.Equal(before.Width, after.Width);
+        Assert.Equal(before.Left + 50, after.Left);
+        Assert.Equal(LogCanvas.TextPadding + layout.Start(index), after.Left);
     }
 
     /// <summary>可见控件左缘 = 内边距 + 对应列起点、宽 = 列宽：与自绘列对齐不错位。</summary>

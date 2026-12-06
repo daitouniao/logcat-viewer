@@ -170,14 +170,14 @@ public class DltFileLoadIT
     // ── 断言 ──
 
     [Fact]
-    public async Task DescriptorDeclaresDltWithFourDataColumns()
+    public async Task DescriptorDeclaresDltWithElevenDataColumns()
     {
         using var ctx = await LoadAsync(WriteSample());
         var descriptor = ctx.Source.GetDescriptor();
 
         Assert.Equal("Dlt", descriptor.Format);
         Assert.Equal(
-            ["time", "level", "tag", "message"],
+            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"],
             descriptor.Columns.Select(c => c.Id).ToArray());
         Assert.Equal(3ul, ctx.Source.RowCount());
     }
@@ -194,7 +194,7 @@ public class DltFileLoadIT
         Assert.DoesNotContain(descriptor.Warnings, w => w.Code == "DLT_TRUNCATED");
     }
 
-    /// <summary>解码产物重走文本解析后按列填充：时间、标签（APID/CTID）、消息各列就位。</summary>
+    /// <summary>解码产物重走文本解析后按列填充：时间、八个 DLT 头部字段与消息各列就位。</summary>
     [Fact]
     public async Task RowsPresentDecodedCanonicalLines()
     {
@@ -204,13 +204,26 @@ public class DltFileLoadIT
         Assert.Equal([0u, 1u, 2u], rows.Select(r => r.Ord));
         Assert.StartsWith("2023-11-14", rows[0].Time);
         Assert.Equal("engine ready", rows[0].Message);
-        Assert.Equal("DAPP/DCTX", rows[0].Tag);
+        Assert.Equal("ECU1", rows[0].Ecu);
+        Assert.Null(rows[0].Session);
+        Assert.Equal((byte)14, rows[0].MessageCounter);
+        Assert.Equal((byte)1, rows[0].Noar);
+        Assert.Equal("log", rows[0].TypeName);
+        Assert.Equal("info", rows[0].SubtypeName);
+        Assert.Equal("DAPP", rows[0].Apid);
+        Assert.Equal("DCTX", rows[0].Ctid);
+        Assert.Equal((byte)3, rows[0].Level);
+        Assert.Equal("error", rows[1].SubtypeName);
+        Assert.Equal((byte)5, rows[1].Level);
         Assert.Equal("sensor lost", rows[1].Message);
+        Assert.Equal("fatal", rows[2].SubtypeName);
+        Assert.Equal((byte)6, rows[2].Level);
         Assert.Equal("shutdown now", rows[2].Message);
         // 解码型格式的「源记录原文」= 解码后的规范文本行（spec 口径）
         var raw = Encoding.UTF8.GetString(rows[0].Raw);
         Assert.StartsWith("2023-11-14 22:13:20", raw);
-        Assert.Contains("[DAPP/DCTX]", raw);
+        Assert.Contains("[ECU1] [-] [14] [1]", raw);
+        Assert.Contains("[DAPP] [DCTX]", raw);
         Assert.Contains("[log]", raw);
         Assert.Contains("[info]", raw);
         Assert.EndsWith("engine ready", raw);

@@ -13,8 +13,11 @@ public class FilterConditionsTests
 
     static FilterParseResult Parse(
         string message = "", string pid = "", string tid = "", string tag = "", string minute = "",
-        int levels = 0, bool marked = false) =>
-        FilterConditions.Parse(new FilterInputs(message, pid, tid, tag, minute, levels, marked));
+        int levels = 0, bool marked = false,
+        string ecu = "", string session = "", string mcnt = "", string noar = "",
+        string type = "", string subtype = "", string apid = "", string ctid = "") =>
+        FilterConditions.Parse(new FilterInputs(message, pid, tid, tag, minute, levels, marked,
+            ecu, session, mcnt, noar, type, subtype, apid, ctid));
 
     static JsonDocument Payload(FilterConditionSet conditions) =>
         JsonDocument.Parse(conditions.BuildPayload(), JsonOptions);
@@ -202,5 +205,64 @@ public class FilterConditionsTests
         var error = Parse(levels: FilterConditions.MaskForCode(5)).Conditions!;
 
         Assert.False(warn.SameAs(error));
+    }
+
+    // ── DLT 维度 ──
+
+    /// <summary>五个字符串维度与三个数值维度归一化并进入载荷（字符串复用 Tag 形状）。</summary>
+    [Fact]
+    public void FilterConditions_builds_dlt_dimensions()
+    {
+        var result = Parse(
+            ecu: "MGUL MON", session: "100 200", mcnt: "1 14", noar: "1",
+            type: "log", subtype: "info error", apid: "MON", ctid: "CPUS");
+
+        Assert.Null(result.ErrorKey);
+        var conditions = result.Conditions!;
+        Assert.Equal(["MGUL", "MON"], conditions.Ecus);
+        Assert.Equal([100, 200], conditions.Sessions);
+        Assert.Equal([1, 14], conditions.MessageCounters);
+        Assert.Equal([1], conditions.Noars);
+        Assert.Equal(["log"], conditions.Types);
+        Assert.Equal(["info", "error"], conditions.Subtypes);
+        Assert.Equal(["MON"], conditions.Apids);
+        Assert.Equal(["CPUS"], conditions.Ctids);
+        Assert.False(conditions.IsEmpty);
+
+        using var doc = Payload(conditions);
+        Assert.Equal("substring", doc.RootElement.GetProperty("ecus").GetProperty("match").GetString());
+        Assert.Equal(["MGUL", "MON"], doc.RootElement.GetProperty("ecus").GetProperty("values")
+            .EnumerateArray().Select(v => v.GetString()!).ToArray());
+        Assert.Equal([100, 200], doc.RootElement.GetProperty("sessions").GetProperty("values")
+            .EnumerateArray().Select(v => v.GetInt64()).ToArray());
+        Assert.Equal([1, 14], doc.RootElement.GetProperty("messageCounters").GetProperty("values")
+            .EnumerateArray().Select(v => v.GetInt64()).ToArray());
+        Assert.Equal([1], doc.RootElement.GetProperty("noars").GetProperty("values")
+            .EnumerateArray().Select(v => v.GetInt64()).ToArray());
+    }
+
+    /// <summary>数值维度负数在解析阶段拒绝，并指向对应字段。</summary>
+    [Fact]
+    public void FilterConditions_rejects_negative_numeric()
+    {
+        var session = Parse(session: "-1");
+        Assert.Equal(FilterConditions.SessionInvalid, session.ErrorKey);
+        Assert.Equal(FilterField.Session, session.ErrorField);
+
+        var mcnt = Parse(mcnt: "-1");
+        Assert.Equal(FilterConditions.McntInvalid, mcnt.ErrorKey);
+        Assert.Equal(FilterField.Mcnt, mcnt.ErrorField);
+
+        var noar = Parse(noar: "-1");
+        Assert.Equal(FilterConditions.NoarInvalid, noar.ErrorKey);
+        Assert.Equal(FilterField.Noar, noar.ErrorField);
+    }
+
+    /// <summary>消息计数与 Noar 超出 0–255 拒绝。</summary>
+    [Fact]
+    public void DltNumericRangeRejected()
+    {
+        Assert.Equal(FilterConditions.McntOutOfRange, Parse(mcnt: "256").ErrorKey);
+        Assert.Equal(FilterConditions.NoarOutOfRange, Parse(noar: "256").ErrorKey);
     }
 }

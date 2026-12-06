@@ -6,7 +6,7 @@ using Next.Interop;
 
 namespace Next.Tests;
 
-/// <summary>页布局 v1 解码与释放契约（tasks 2.2）。</summary>
+/// <summary>页布局 v2 解码与释放契约（tasks 6.2）。</summary>
 public class PageDecodeTests
 {
     /// <summary>解码后释放恰好一次，释放参数与传入一致（design D6：不跨帧持有）。</summary>
@@ -89,7 +89,7 @@ public class PageDecodeTests
         Assert.Equal(0u, LogcorePageDecoder.DecodePage(BuildPage(rowCount: 0)).FirstOrd);
     }
 
-    /// <summary>长度不足 36 字节头的缓冲抛明确异常。</summary>
+    /// <summary>长度不足 56 字节头的缓冲抛明确异常。</summary>
     [Fact]
     public void RejectsTruncatedHeader()
     {
@@ -152,13 +152,66 @@ public class PageDecodeTests
         Assert.Equal((byte?)9, rows[0].CrashKind);
     }
 
+    /// <summary>v2 完整 DLT 行：八个字段与会话存在位一起解码。</summary>
+    [Fact]
+    public void DecodePage_v2_full_dlt_row()
+    {
+        var page = LogcorePageDecoder.DecodePage(BuildPage(
+            rowCount: 1, firstOrd: 5, dltRow: 0,
+            ecu: "MGUL", apid: "MON", ctid: "CPUS",
+            typeName: "dlt", subtypeName: "log",
+            session: 0x12345678, messageCounter: 77, noar: 1));
+
+        var row = page.Rows[0];
+        Assert.Equal(5u, page.FirstOrd);
+        Assert.Equal("MGUL", row.Ecu);
+        Assert.Equal("MON", row.Apid);
+        Assert.Equal("CPUS", row.Ctid);
+        Assert.Equal("dlt", row.TypeName);
+        Assert.Equal("log", row.SubtypeName);
+        Assert.Equal(0x12345678u, row.Session);
+        Assert.Equal((byte)77, row.MessageCounter);
+        Assert.Equal((byte)1, row.Noar);
+        Assert.Equal("12:00:01.123", row.Time);
+        Assert.Equal("msg-0", row.Message);
+    }
+
+    /// <summary>v2 非 DLT 行：DLT 字段为空、无会话、消息计数与 Noar 为零。</summary>
+    [Fact]
+    public void DecodePage_v2_non_dlt_defaults()
+    {
+        var row = LogcorePageDecoder.DecodePage(BuildPage(rowCount: 1)).Rows[0];
+
+        Assert.Null(row.Ecu);
+        Assert.Null(row.Apid);
+        Assert.Null(row.Ctid);
+        Assert.Null(row.TypeName);
+        Assert.Null(row.SubtypeName);
+        Assert.Null(row.Session);
+        Assert.Equal((byte)0, row.MessageCounter);
+        Assert.Equal((byte)0, row.Noar);
+    }
+
+    /// <summary>未知页布局版本被显式拒绝，不按 v2 误读。</summary>
+    [Fact]
+    public void DecodePage_rejects_unknown_version()
+    {
+        var data = BuildPage(rowCount: 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 3);
+        Assert.ThrowsAny<ArgumentException>(() => LogcorePageDecoder.DecodePage(data));
+    }
+
     /// <summary>
-    /// 手工构造布局 v1 页缓冲（手写期望，不用实现回填）：头 36 + 行 52×n +
-    /// tag 表（可选）+ 异常表 / 包名表（可选）+ 正文 blob。行文本 = 时间 + 空格 + 消息。
+    /// 手工构造布局 v2 页缓冲（手写期望，不用实现回填）：头 56 + 行 80×n +
+    /// tag / 异常 / 包名 / ECU / APID / CTID / Type / Subtype 八张字符串表（可选）+ 正文 blob。
+    /// 行文本 = 时间 + 空格 + 消息。
     /// </summary>
     public static byte[] BuildPage(
         int rowCount, bool noTag = false, uint firstOrd = 0,
-        int crashRow = -1, byte crashKind = 0, string? exception = null, string? package = null)
+        int crashRow = -1, byte crashKind = 0, string? exception = null, string? package = null,
+        int dltRow = -1, string? ecu = null, string? apid = null, string? ctid = null,
+        string? typeName = null, string? subtypeName = null, uint? session = null,
+        byte messageCounter = 0, byte noar = 0)
     {
         string[] tags = ["Alpha", "Beta"];
         var lines = new string[rowCount];
@@ -169,51 +222,62 @@ public class PageDecodeTests
         var tagBytes = noTag ? [] : tags.Select(Encoding.UTF8.GetBytes).ToArray();
         byte[][] excBytes = exception is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(exception)];
         byte[][] pkgBytes = package is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(package)];
+        byte[][] ecuBytes = ecu is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(ecu)];
+        byte[][] apidBytes = apid is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(apid)];
+        byte[][] ctidBytes = ctid is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(ctid)];
+        byte[][] typeBytes = typeName is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(typeName)];
+        byte[][] subtypeBytes = subtypeName is null ? Array.Empty<byte[]>() : [Encoding.UTF8.GetBytes(subtypeName)];
         var lineBytes = lines.Select(Encoding.UTF8.GetBytes).ToArray();
         var textBytes = lineBytes.Sum(l => l.Length);
 
-        var header = 36;
-        var rowsArea = rowCount * 52;
-        var tableArea = tagBytes.Sum(b => 4 + b.Length)
-            + excBytes.Sum(b => 4 + b.Length)
-            + pkgBytes.Sum(b => 4 + b.Length);
+        var header = 56;
+        var rowsArea = rowCount * 80;
+        byte[][][] tables =
+        [
+            tagBytes, excBytes, pkgBytes, ecuBytes, apidBytes, ctidBytes, typeBytes, subtypeBytes,
+        ];
+        var tableArea = tables.Sum(t => t.Sum(b => 4 + b.Length));
         var data = new byte[header + rowsArea + tableArea + textBytes];
 
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 2);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), (uint)rowCount);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), firstOrd);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(16), (uint)tagBytes.Length);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(20), (uint)excBytes.Length);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(24), (uint)pkgBytes.Length);
         BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(28), (ulong)textBytes);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(36), (uint)ecuBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(40), (uint)apidBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(44), (uint)ctidBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(48), (uint)typeBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(52), (uint)subtypeBytes.Length);
 
         var tableAt = header + rowsArea;
-        foreach (var tag in tagBytes)
+        foreach (var table in tables)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(tableAt), (uint)tag.Length);
-            tableAt += 4;
-            tag.CopyTo(data, tableAt);
-            tableAt += tag.Length;
-        }
-        foreach (var value in excBytes.Concat(pkgBytes))
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(tableAt), (uint)value.Length);
-            tableAt += 4;
-            value.CopyTo(data, tableAt);
-            tableAt += value.Length;
+            foreach (var value in table)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(tableAt), (uint)value.Length);
+                tableAt += 4;
+                value.CopyTo(data, tableAt);
+                tableAt += value.Length;
+            }
         }
         var blobStart = tableAt;
 
         for (var i = 0; i < rowCount; i++)
         {
-            var rec = data.AsSpan(header + i * 52, 52);
+            var rec = data.AsSpan(header + i * 80, 80);
             var line = lineBytes[i];
             const int timeLen = 12;   // "12:00:01.123" 定长
             var msgOff = timeLen + 1; // 空格之后
             var isCrash = i == crashRow;
+            var isDlt = i == dltRow;
+            var flags = (byte)((isCrash ? 0x01 : 0) | (isDlt && session is not null ? 0x04 : 0));
 
             BinaryPrimitives.WriteUInt32LittleEndian(rec, (uint)(10 + i));          // ord
             rec[4] = (byte)(3 + i * 2);                                             // level
-            rec[5] = isCrash ? (byte)0x01 : (byte)0;                                // flags
+            rec[5] = flags;
             rec[6] = isCrash ? crashKind : (byte)0;                                 // crash kind
             BinaryPrimitives.WriteInt32LittleEndian(rec[8..], 1000 + i);            // pid
             BinaryPrimitives.WriteInt32LittleEndian(rec[12..], 2000 + i);           // tid
@@ -229,6 +293,20 @@ public class PageDecodeTests
                 isCrash && exception is not null ? 0u : uint.MaxValue);
             BinaryPrimitives.WriteUInt32LittleEndian(rec[48..],                     // pkgRef
                 isCrash && package is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[52..],                     // ecuRef
+                isDlt && ecu is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[56..],                     // apidRef
+                isDlt && apid is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[60..],                     // ctidRef
+                isDlt && ctid is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[64..],                     // typeRef
+                isDlt && typeName is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[68..],                     // subtypeRef
+                isDlt && subtypeName is not null ? 0u : uint.MaxValue);
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[72..],                     // session
+                isDlt ? session ?? 0u : 0u);
+            rec[76] = isDlt ? messageCounter : (byte)0;
+            rec[77] = isDlt ? noar : (byte)0;
             line.CopyTo(data, blobStart + lineBytes.Take(i).Sum(l => l.Length));
         }
         return data;

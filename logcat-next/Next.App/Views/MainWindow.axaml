@@ -178,6 +178,62 @@
                  Height="24" MinHeight="0"
                  VerticalContentAlignment="Center"
                  Padding="6,0" />
+        <TextBox x:Name="EcuBox" Canvas.Top="0"
+                 Text="{Binding EcuText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Ecu}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="SessionBox" Canvas.Top="0"
+                 Text="{Binding SessionText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Session}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="McntBox" Canvas.Top="0"
+                 Text="{Binding McntText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Mcnt}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="NoarBox" Canvas.Top="0"
+                 Text="{Binding NoarText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Noar}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="TypeBox" Canvas.Top="0"
+                 Text="{Binding TypeText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Type}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="SubtypeBox" Canvas.Top="0"
+                 Text="{Binding SubtypeText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Subtype}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="ApidBox" Canvas.Top="0"
+                 Text="{Binding ApidText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Apid}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
+        <TextBox x:Name="CtidBox" Canvas.Top="0"
+                 Text="{Binding CtidText, Mode=TwoWay}"
+                 IsEnabled="{Binding TextFilterEnabled}"
+                 Watermark="{loc:Loc Key=Filter.Placeholder.Ctid}"
+                 Height="24" MinHeight="0"
+                 VerticalContentAlignment="Center"
+                 Padding="6,0" />
         <TextBox x:Name="FilterBox" Canvas.Top="0"
                  Text="{Binding FilterText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"
@@ -199,6 +255,14 @@
         <TextBlock x:Name="HeaderTid" Canvas.Top="4" Text="TID" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderLevel" Canvas.Top="4" Text="Lv" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderTag" Canvas.Top="4" Text="Tag" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderEcu" Canvas.Top="4" Text="ECU" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderSession" Canvas.Top="4" Text="Session" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderMcnt" Canvas.Top="4" Text="MCnt" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderNoar" Canvas.Top="4" Text="Noar" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderType" Canvas.Top="4" Text="Type" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderSubtype" Canvas.Top="4" Text="Subtype" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderApid" Canvas.Top="4" Text="APID" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderCtid" Canvas.Top="4" Text="CTID" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderMessage" Canvas.Top="4" Text="Message" Foreground="{DynamicResource Text.Muted}" />
       </Canvas>
     </Border>

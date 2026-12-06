@@ -260,7 +260,7 @@ public readonly record struct LogcorePage(LogcorePageRow[] Rows, uint FirstOrd)
     public static readonly LogcorePage Empty = new([], 0);
 }
 
-/// <summary>页行（布局 v1）：原文与按字节区间切片后的时间 / 消息。</summary>
+/// <summary>页行（布局 v2）：原文与按字节区间切片后的时间 / 消息，以及 DLT 头部字段。</summary>
 public sealed class LogcorePageRow
 {
     public uint Ord { get; init; }
@@ -272,6 +272,30 @@ public sealed class LogcorePageRow
     public string Time { get; init; } = "";
     public string Message { get; init; } = "";
     public bool IsMarked { get; init; }
+
+    /// <summary>DLT 存储头 ECU 名；非 DLT 行或缺失为 null。</summary>
+    public string? Ecu { get; init; }
+
+    /// <summary>DLT 应用标识；非 DLT 行或缺失为 null。</summary>
+    public string? Apid { get; init; }
+
+    /// <summary>DLT 上下文标识；非 DLT 行或缺失为 null。</summary>
+    public string? Ctid { get; init; }
+
+    /// <summary>DLT 消息类型名；非 DLT 行或缺失为 null。</summary>
+    public string? TypeName { get; init; }
+
+    /// <summary>DLT 消息子类型名；非 DLT 行或缺失为 null。</summary>
+    public string? SubtypeName { get; init; }
+
+    /// <summary>DLT 会话号；无扩展头或无会话时为 null（0 是有效会话号）。</summary>
+    public uint? Session { get; init; }
+
+    /// <summary>DLT 消息计数；非 DLT 行为 0。</summary>
+    public byte MessageCounter { get; init; }
+
+    /// <summary>DLT 无 AR 标志；非 DLT 行为 0。</summary>
+    public byte Noar { get; init; }
 
     /// <summary>崩溃类别（core 取值 0=Java、1=原生、2=ANR、3=Tombstone）；非崩溃为 null。</summary>
     public byte? CrashKind { get; init; }

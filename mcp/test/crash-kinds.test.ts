@@ -53,7 +53,7 @@ const CORE_KIND_TO_NAME: Record<string, (typeof CRASH_KIND_NAMES)[number]> = {
   KIND_TOMBSTONE: 'tombstone',
 };
 
-/** 一条不含崩溃字段的普通行。 */
+/** 一条不含崩溃字段的普通行（含 DLT 字段缺省形状：null / 0）。 */
 const PLAIN_ROW = {
   line: 1,
   level: 3,
@@ -62,6 +62,14 @@ const PLAIN_ROW = {
   tag: 'ExampleApp',
   text: 'routine event processed',
   marked: false,
+  ecu: null,
+  session: null,
+  mcnt: 0,
+  noar: 0,
+  type: null,
+  subtype: null,
+  apid: null,
+  ctid: null,
 };
 
 describe('崩溃类别对照表', () => {

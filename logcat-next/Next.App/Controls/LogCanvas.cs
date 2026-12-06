@@ -211,12 +211,8 @@ public class LogCanvas : Control
         var selection = Selection;
         var markView = MarkView;
         var layout = Layout ?? DefaultLayout;
-        // 列集驱动绘制（本 change D1）：按列 id 映射行字段，未声明的维度不画
-        var timeIndex = layout.IndexOf(ColumnLayout.RowColumnId) == 0 ? layout.IndexOf("time") : -1;
-        var pidIndex = layout.IndexOf("pid");
-        var tidIndex = layout.IndexOf("tid");
-        var levelIndex = layout.IndexOf("level");
-        var tagIndex = layout.IndexOf("tag");
+        // 列集驱动绘制（本 change D1/D4）：按列 id 映射行字段，未声明的维度不画
+        var dltLayout = IsDltLayout(layout);
         var messageIndex = layout.ColumnCount - 1;
         var firstRow = Math.Max(0, (long)(OffsetY / RowHeight));
         var visible = (int)(ViewportHeight / RowHeight) + 2;
@@ -276,25 +272,10 @@ public class LogCanvas : Control
             var ordText = CrashPaint.NumberLabel(marked, row.Ord);
             DrawCell(context, layout, 0, y, ordText,
                 marked ? TryBrush(rowPaint.NumberBrushKey) ?? markTextBrush : levelBrush, NumberTextInset);
-            if (timeIndex >= 0)
+            for (var column = 1; column < layout.FixedColumnCount; column++)
             {
-                DrawCell(context, layout, timeIndex, y, row.Time, levelBrush);
-            }
-            if (pidIndex >= 0)
-            {
-                DrawCell(context, layout, pidIndex, y, row.Pid.ToString(), levelBrush);
-            }
-            if (tidIndex >= 0)
-            {
-                DrawCell(context, layout, tidIndex, y, row.Tid.ToString(), levelBrush);
-            }
-            if (levelIndex >= 0)
-            {
-                DrawCell(context, layout, levelIndex, y, LevelLetter(row.Level), levelBrush);
-            }
-            if (tagIndex >= 0)
-            {
-                DrawCell(context, layout, tagIndex, y, row.Tag ?? "", levelBrush);
+                DrawCell(context, layout, column, y,
+                    CellText(row, layout.ColumnIds[column], dltLayout), levelBrush);
             }
             DrawCell(context, layout, messageIndex, y, row.Message, levelBrush);
         }
@@ -345,6 +326,33 @@ public class LogCanvas : Control
             brush);
         context.DrawText(formatted, new Point(leftInset + x, y + PadTop));
     }
+
+    /// <summary>
+    /// 列 id → 行单元格文本（design D7）：按列标识取值，缺失字段返回空串。
+    /// DLT 非日志类消息级别码为 0，级别列留空；logcat 未知级别仍显示 `?`。
+    /// </summary>
+    public static string CellText(LogcorePageRow row, string columnId, bool dltLayout) => columnId switch
+    {
+        "time" => row.Time,
+        "level" => dltLayout && row.Level == 0 ? "" : LevelLetter(row.Level),
+        "pid" => row.Pid.ToString(),
+        "tid" => row.Tid.ToString(),
+        "tag" => row.Tag ?? "",
+        "ecu" => row.Ecu ?? "",
+        "session" => row.Session?.ToString() ?? "",
+        "mcnt" => row.MessageCounter.ToString(),
+        "noar" => row.Noar.ToString(),
+        "type" => row.TypeName ?? "",
+        "subtype" => row.SubtypeName ?? "",
+        "apid" => row.Apid ?? "",
+        "ctid" => row.Ctid ?? "",
+        "message" => row.Message,
+        _ => "",
+    };
+
+    /// <summary>DLT 列集判据：不声明进程、线程与复合标签列。</summary>
+    public static bool IsDltLayout(ColumnLayout layout) =>
+        layout.IndexOf("pid") < 0 && layout.IndexOf("tid") < 0 && layout.IndexOf("tag") < 0;
 
     static string LevelLetter(byte level) =>
         level < LevelLetters.Length ? LevelLetters[level] : LevelQuestion;

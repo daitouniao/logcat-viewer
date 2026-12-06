@@ -70,7 +70,13 @@ export const searchToolDescription =
   'and crash kinds 0–3, and out-of-range values are rejected as invalid arguments; ' +
   '"crashKinds" accepts 0 (Java), 1 (Native), ' +
   '2 (ANR), 3 (Tombstone) and matches only rows carrying one of those crash categories ' +
-  '(an empty array is treated as absent); "markedOnly" — boolean; true matches rows ' +
+  '(an empty array is treated as absent); DLT dimensions: "ecus"/"types"/"subtypes"/' +
+  '"apids"/"ctids" — same shape as "tags" ("match":"exact"|"substring"); "sessions"/' +
+  '"messageCounters"/"noars" — {"values":[numbers],"exclude":bool} with sessions ' +
+  '0–4294967295 and messageCounters / noars 0–255 (out-of-range values are rejected); a row ' +
+  'missing a DLT field does not match a positive DLT condition and is kept when that ' +
+  'condition is "exclude"; non-DLT rows are treated as missing every DLT field; ' +
+  '"markedOnly" — boolean; true matches rows ' +
   'marked in the document (marks restored at ' +
   'open plus marks written via the "marks" tool in this session). The query must contain ' +
   'at least one valid condition: an empty query or one whose every column is empty is ' +

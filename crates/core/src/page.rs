@@ -15,14 +15,16 @@ use crate::segment::{LiveMeta, Segment};
 use crate::sidecar::{CrashEntry, Payload};
 
 pub const MAGIC: [u8; 4] = *b"LPAG";
-pub const VERSION: u32 = 1;
-pub const HEADER_BYTES: usize = 36;
-pub const ROW_RECORD_BYTES: usize = 52;
+pub const VERSION: u32 = 2;
+pub const HEADER_BYTES: usize = 56;
+pub const ROW_RECORD_BYTES: usize = 80;
 pub const MAX_PAGE_ROWS: usize = 4096;
 const NO_REF: u32 = u32::MAX;
+/// 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。
+const FLAG_SESSION: u8 = 0x04;
 
 /// 页行中间结构：列值 + 展开后的字典字符串（`None` 表示空）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageRow {
     pub doc_row: u32,
     pub level: u8,
@@ -35,6 +37,51 @@ pub struct PageRow {
     pub pkg: Option<String>,
     /// 页装配开始时读取的标记状态（D2）；与崩溃位互不影响。
     pub marked: bool,
+    /// DLT 头部字段（非 DLT 行为 None；数值零是有效值）。
+    pub ecu: Option<String>,
+    pub apid: Option<String>,
+    pub ctid: Option<String>,
+    pub type_name: Option<String>,
+    pub subtype_name: Option<String>,
+    pub session: Option<u32>,
+    pub message_counter: u8,
+    pub noar: u8,
+}
+
+impl PageRow {
+    fn without_dlt(
+        doc_row: u32,
+        level: u8,
+        pid: i32,
+        tid: i32,
+        moff: u32,
+        tag: Option<String>,
+        crash_kind: Option<u8>,
+        exc: Option<String>,
+        pkg: Option<String>,
+        marked: bool,
+    ) -> Self {
+        Self {
+            doc_row,
+            level,
+            pid,
+            tid,
+            moff,
+            tag,
+            crash_kind,
+            exc,
+            pkg,
+            marked,
+            ecu: None,
+            apid: None,
+            ctid: None,
+            type_name: None,
+            subtype_name: None,
+            session: None,
+            message_counter: 0,
+            noar: 0,
+        }
+    }
 }
 
 /// 低层原语：取结果集 `[ord_start, ord_start + count)` 的连续一段。
@@ -109,18 +156,18 @@ pub fn live_page_rows(
         let seg = &segments[seg_idx];
         let i = doc_row - seg.start_row;
         let crash = crash_by_row.get(&(doc_row as i32)).copied();
-        out.push(PageRow {
-            doc_row: doc_row as u32,
-            level: seg.lvls[i],
-            pid: seg.pids[i],
-            tid: seg.tids[i],
-            moff: seg.moff[i].max(0) as u32,
-            tag: live_dict_get(&meta.tags, seg.tag_ids[i]),
-            crash_kind: crash.map(|c| c.kind),
-            exc: crash.and_then(|c| live_dict_get(&meta.exc_types, c.exc_id)),
-            pkg: crash.and_then(|c| live_dict_get(&meta.pkgs, c.pkg_id)),
-            marked: false,
-        });
+        out.push(PageRow::without_dlt(
+            doc_row as u32,
+            seg.lvls[i],
+            seg.pids[i],
+            seg.tids[i],
+            seg.moff[i].max(0) as u32,
+            live_dict_get(&meta.tags, seg.tag_ids[i]),
+            crash.map(|c| c.kind),
+            crash.and_then(|c| live_dict_get(&meta.exc_types, c.exc_id)),
+            crash.and_then(|c| live_dict_get(&meta.pkgs, c.pkg_id)),
+            false,
+        ));
     }
     out
 }
@@ -224,18 +271,29 @@ fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload, marks: Option<&Marks>)
         .map(|(&doc_row, marked)| {
             let i = doc_row as usize;
             let crash = crash_by_row.get(&(doc_row as i32)).copied();
-            PageRow {
+            let mut row = PageRow::without_dlt(
                 doc_row,
-                level: payload.lvls[i],
-                pid: payload.pids[i],
-                tid: payload.tids[i],
-                moff: payload.moff[i].max(0) as u32,
-                tag: dict_get(&payload.tags, payload.tag_ids[i]),
-                crash_kind: crash.map(|c| c.kind),
-                exc: crash.and_then(|c| dict_get(&payload.exc_types, c.exc_id)),
-                pkg: crash.and_then(|c| dict_get(&payload.pkgs, c.pkg_id)),
+                payload.lvls[i],
+                payload.pids[i],
+                payload.tids[i],
+                payload.moff[i].max(0) as u32,
+                dict_get(&payload.tags, payload.tag_ids[i]),
+                crash.map(|c| c.kind),
+                crash.and_then(|c| dict_get(&payload.exc_types, c.exc_id)),
+                crash.and_then(|c| dict_get(&payload.pkgs, c.pkg_id)),
                 marked,
+            );
+            if let Some(dlt) = payload.dlt.as_ref() {
+                row.ecu = dict_get(&dlt.ecus, dlt.ecu_ids[i]);
+                row.apid = dict_get(&dlt.apids, dlt.apid_ids[i]);
+                row.ctid = dict_get(&dlt.ctids, dlt.ctid_ids[i]);
+                row.type_name = dict_get(&dlt.types, dlt.type_ids[i]);
+                row.subtype_name = dict_get(&dlt.subtypes, dlt.subtype_ids[i]);
+                row.session = dlt.has_session.get(i).copied().unwrap_or(false).then(|| dlt.sessions[i]);
+                row.message_counter = dlt.mcnts.get(i).copied().unwrap_or(0);
+                row.noar = dlt.noars.get(i).copied().unwrap_or(0);
             }
+            row
         })
         .collect()
 }
@@ -279,24 +337,35 @@ impl PageRow {
     }
 }
 
-/// 编码布局 v1（小端）；空页只含 36 字节头部。
+/// 编码布局 v2（小端）；空页只含 56 字节头部。
 /// 页头第 4 字段写本页首行 `ord`；空页写 0，维持既有字节行为。
+/// 字符串表顺序：tags、exceptions、packages、ecus、apids、ctids、types、subtypes，其后为文本块。
 pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
     let mut tags = StringTable::default();
     let mut excs = StringTable::default();
     let mut pkgs = StringTable::default();
-    let refs: Vec<(u32, u32, u32)> = entries
+    let mut ecus = StringTable::default();
+    let mut apids = StringTable::default();
+    let mut ctids = StringTable::default();
+    let mut types = StringTable::default();
+    let mut subtypes = StringTable::default();
+    let refs: Vec<[u32; 8]> = entries
         .iter()
         .map(|e| {
-            (
+            [
                 tags.intern(e.row.tag.as_deref()),
                 excs.intern(e.row.exc.as_deref()),
                 pkgs.intern(e.row.pkg.as_deref()),
-            )
+                ecus.intern(e.row.ecu.as_deref()),
+                apids.intern(e.row.apid.as_deref()),
+                ctids.intern(e.row.ctid.as_deref()),
+                types.intern(e.row.type_name.as_deref()),
+                subtypes.intern(e.row.subtype_name.as_deref()),
+            ]
         })
         .collect();
     let text_bytes: usize = entries.iter().map(|e| e.text.len()).sum();
-    let string_bytes: usize = [&tags, &excs, &pkgs]
+    let string_bytes: usize = [&tags, &excs, &pkgs, &ecus, &apids, &ctids, &types, &subtypes]
         .iter()
         .flat_map(|t| t.values.iter())
         .map(|v| 4 + v.len())
@@ -313,12 +382,21 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
     put_u32(&mut out, excs.count());
     put_u32(&mut out, pkgs.count());
     put_u64(&mut out, text_bytes as u64);
+    // v2 追加：五张字符串表计数（原字段偏移不变）
+    put_u32(&mut out, ecus.count());
+    put_u32(&mut out, apids.count());
+    put_u32(&mut out, ctids.count());
+    put_u32(&mut out, types.count());
+    put_u32(&mut out, subtypes.count());
 
     let mut text_off = 0u64;
-    for (entry, (tag_ref, exc_ref, pkg_ref)) in entries.iter().zip(&refs) {
+    for (entry, refs) in entries.iter().zip(&refs) {
         put_u32(&mut out, entry.row.doc_row);
         out.push(entry.row.level);
-        out.push(u8::from(entry.row.crash_kind.is_some()) | (u8::from(entry.row.marked) << 1));
+        let flags = u8::from(entry.row.crash_kind.is_some())
+            | (u8::from(entry.row.marked) << 1)
+            | if entry.row.session.is_some() { FLAG_SESSION } else { 0 };
+        out.push(flags);
         out.push(entry.row.crash_kind.unwrap_or(0));
         out.push(0);
         put_i32(&mut out, entry.row.pid);
@@ -328,14 +406,23 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
         put_u32(&mut out, entry.time_len);
         put_u64(&mut out, text_off);
         put_u32(&mut out, entry.text.len() as u32);
-        put_u32(&mut out, *tag_ref);
-        put_u32(&mut out, *exc_ref);
-        put_u32(&mut out, *pkg_ref);
+        for r in refs {
+            put_u32(&mut out, *r);
+        }
+        put_u32(&mut out, entry.row.session.unwrap_or(0));
+        out.push(entry.row.message_counter);
+        out.push(entry.row.noar);
+        out.extend_from_slice(&[0u8; 2]); // 补齐到 80
         text_off += entry.text.len() as u64;
     }
     tags.write(&mut out);
     excs.write(&mut out);
     pkgs.write(&mut out);
+    ecus.write(&mut out);
+    apids.write(&mut out);
+    ctids.write(&mut out);
+    types.write(&mut out);
+    subtypes.write(&mut out);
     for entry in entries {
         out.extend_from_slice(&entry.text);
     }
@@ -466,13 +553,18 @@ mod tests {
         let buf = encode_page(&[], 0);
         let expected: [u8; HEADER_BYTES] = [
             b'L', b'P', b'A', b'G', // magic
-            1, 0, 0, 0, // version
+            2, 0, 0, 0, // version
             0, 0, 0, 0, // rows
             0, 0, 0, 0, // startOrd
             0, 0, 0, 0, // tagCount
             0, 0, 0, 0, // excCount
             0, 0, 0, 0, // pkgCount
             0, 0, 0, 0, 0, 0, 0, 0, // textBytes
+            0, 0, 0, 0, // ecuCount
+            0, 0, 0, 0, // apidCount
+            0, 0, 0, 0, // ctidCount
+            0, 0, 0, 0, // typeCount
+            0, 0, 0, 0, // subtypeCount
         ];
         assert_eq!(buf, expected);
     }
@@ -491,6 +583,7 @@ mod tests {
                 exc: None,
                 pkg: None,
                 marked: false,
+                ..Default::default()
             },
             text: b"abc".to_vec(),
             time_start: 2,
@@ -515,6 +608,15 @@ mod tests {
             0, 0, 0, 0, // tagRef
             255, 255, 255, 255, // excRef
             255, 255, 255, 255, // pkgRef
+            255, 255, 255, 255, // ecuRef
+            255, 255, 255, 255, // apidRef
+            255, 255, 255, 255, // ctidRef
+            255, 255, 255, 255, // typeRef
+            255, 255, 255, 255, // subtypeRef
+            0, 0, 0, 0, // session（无会话）
+            0, // messageCounter
+            0, // noar
+            0, 0, // pad
         ];
         assert_eq!(&buf[HEADER_BYTES..HEADER_BYTES + ROW_RECORD_BYTES], expected);
         let tail = HEADER_BYTES + ROW_RECORD_BYTES;
@@ -551,6 +653,7 @@ mod tests {
                 exc: None,
                 pkg: None,
                 marked: false,
+                ..Default::default()
             },
             text: Vec::new(),
             time_start: 0,
@@ -584,6 +687,7 @@ mod tests {
                 exc: None,
                 pkg: None,
                 marked: false,
+                ..Default::default()
             },
             text: text.to_vec(),
             time_start: 0,
@@ -686,6 +790,7 @@ mod tests {
                 exc: None,
                 pkg: None,
                 marked,
+                ..Default::default()
             },
             text: b"x".to_vec(),
             time_start: 0,
@@ -818,5 +923,101 @@ mod tests {
         }
         assert_eq!(page_text_blob(&buf), expect, "Utf8 源页原文保持源字节");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn u32_at(buf: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn page_v2_empty() {
+        let buf = encode_page(&[], 0);
+        assert_eq!(buf.len(), 56);
+        assert_eq!(HEADER_BYTES, 56);
+        assert_eq!(ROW_RECORD_BYTES, 80);
+        assert_eq!(u32_at(&buf, 8), 0, "空页行数 0");
+    }
+
+    #[test]
+    fn page_v2_version() {
+        let buf = encode_page(&[], 0);
+        assert_eq!(u32_at(&buf, 4), 2, "布局版本升为 2");
+        assert_eq!(VERSION, 2);
+    }
+
+    #[test]
+    fn page_v2_logcat_rows_without_dlt_fields() {
+        let data = sample();
+        let payload = parse_bytes(&data);
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let rows = page_rows_for(&set, &payload, None, 0, 1);
+        assert_eq!(rows[0].ecu, None);
+        assert_eq!(rows[0].session, None);
+        assert_eq!(rows[0].message_counter, 0);
+        assert_eq!(rows[0].noar, 0);
+        let entries = bind(&payload, rows, &data);
+        let buf = encode_page(&entries, 0);
+        assert_eq!(u32_at(&buf, 36), 0, "ecu 表空");
+        assert_eq!(u32_at(&buf, 40), 0, "apid 表空");
+        assert_eq!(u32_at(&buf, 44), 0, "ctid 表空");
+        assert_eq!(u32_at(&buf, 48), 0, "type 表空");
+        assert_eq!(u32_at(&buf, 52), 0, "subtype 表空");
+        let row = HEADER_BYTES;
+        assert_eq!(buf[row + 5] & FLAG_SESSION, 0, "无会话位");
+        assert_eq!(u32_at(&buf, row + 72), 0);
+        assert_eq!(buf[row + 76], 0);
+        assert_eq!(buf[row + 77], 0);
+    }
+
+    #[test]
+    fn page_v2_non_dlt_defaults() {
+        // 非 DLT 行：五张新表引用为 NO_REF，会话缺失、计数为零（零与无值语义分离）
+        let data = b"11-14 12:00:00.000  1  2 I Tag: x\n";
+        let payload = parse_bytes(data);
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let entries = bind(&payload, page_rows_for(&set, &payload, None, 0, 1), data);
+        let buf = encode_page(&entries, 0);
+        for at in [row_ref_offset(0), row_ref_offset(1), row_ref_offset(2), row_ref_offset(3), row_ref_offset(4)] {
+            assert_eq!(u32_at(&buf, at), u32::MAX, "空引用用 NO_REF");
+        }
+        assert_eq!(buf[HEADER_BYTES + 5] & FLAG_SESSION, 0);
+    }
+
+    fn row_ref_offset(i: usize) -> usize {
+        // 行内偏移 52 起为新增五张表引用（ecu/apid/ctid/type/subtype）
+        HEADER_BYTES + 52 + i * 4
+    }
+
+    #[test]
+    fn page_v2_dlt_rows_full_fields() {
+        let data = b"2026-10-13 08:00:00.000000 [MGUL] [1234] [77] [1] [MON] [CPUS] [log] [error] body\n";
+        let payload = parse_bytes(data);
+        assert!(payload.dlt.is_some(), "DLT 行应带元数据");
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let rows = page_rows_for(&set, &payload, None, 0, 1);
+        assert_eq!(rows[0].ecu.as_deref(), Some("MGUL"));
+        assert_eq!(rows[0].session, Some(1234));
+        assert_eq!(rows[0].message_counter, 77);
+        assert_eq!(rows[0].noar, 1);
+        assert_eq!(rows[0].apid.as_deref(), Some("MON"));
+        assert_eq!(rows[0].ctid.as_deref(), Some("CPUS"));
+        assert_eq!(rows[0].type_name.as_deref(), Some("log"));
+        assert_eq!(rows[0].subtype_name.as_deref(), Some("error"));
+
+        let entries = bind(&payload, rows, data);
+        let buf = encode_page(&entries, 0);
+        assert_eq!(u32_at(&buf, 36), 1, "ecu 表 1 条");
+        assert_eq!(u32_at(&buf, 40), 1, "apid 表 1 条");
+        assert_eq!(u32_at(&buf, 44), 1, "ctid 表 1 条");
+        assert_eq!(u32_at(&buf, 48), 1, "type 表 1 条");
+        assert_eq!(u32_at(&buf, 52), 1, "subtype 表 1 条");
+        let row = HEADER_BYTES;
+        assert_eq!(buf[row + 5] & FLAG_SESSION, FLAG_SESSION, "会话存在位");
+        assert_eq!(u32_at(&buf, row + 72), 1234);
+        assert_eq!(buf[row + 76], 77);
+        assert_eq!(buf[row + 77], 1);
+        for at in [row_ref_offset(0), row_ref_offset(1), row_ref_offset(2), row_ref_offset(3), row_ref_offset(4)] {
+            assert_eq!(u32_at(&buf, at), 0, "五张表各自首条引用 0");
+        }
     }
 }
