@@ -220,8 +220,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 过滤行布局（design D1）：各条件控件按对应列起点与列宽定位；正文框覆盖 Message 列，
-    /// 窄窗钳制到 0，保持右侧裁剪行为。行高固定 24 DIP。
+    /// 过滤行布局：各条件控件按对应列起点（列边界，与列头分隔线连续）与列宽定位；
+    /// 正文框覆盖 Message 列，窄窗钳制到 0，保持右侧裁剪行为。行高固定 24 DIP。
     /// 源格式不含对应维度列（如 DLT 无进程、线程）时控件不呈现（spec 条件输入可用性）。
     /// </summary>
     void LayoutFilterRow()
@@ -246,11 +246,8 @@ public partial class MainWindow : Window
         PlaceDimensionBox(CtidBox, "ctid");
         var messageIndex = _layout.ColumnCount - 1;
         // 正文选项钮（design D12）：内嵌输入框右缘（方案甲），输入框占满正文列；窄窗钳制保持右侧裁剪
-        var messageWidth = Math.Max(0, FilterRowLayout.ComputeInputWidth(
-            available,
-            _layout.FixedWidth,
-            LogCanvas.TextPadding));
-        var messageLeft = LogCanvas.TextPadding + _layout.Start(messageIndex);
+        var messageWidth = Math.Max(0, _layout.MessageWidth(available));
+        var messageLeft = _layout.Start(messageIndex);
         var messageBtnVisible = messageWidth >= OverlayButtonWidth;
         MessageOptionsButton.IsVisible = messageBtnVisible;
         if (messageBtnVisible)
@@ -280,7 +277,7 @@ public partial class MainWindow : Window
     /// </summary>
     void PlaceWithOverlayButton(Control box, Button button, string columnId)
     {
-        var placement = FilterRowLayout.PlaceFor(_layout, columnId, LogCanvas.TextPadding);
+        var placement = FilterRowLayout.PlaceFor(_layout, columnId);
         box.IsVisible = placement.Visible;
         button.IsVisible = placement.Visible;
         if (!placement.Visible)
@@ -296,7 +293,7 @@ public partial class MainWindow : Window
     /// <summary>按维度列 id 定位条件控件（决策在 FilterRowLayout.PlaceFor）；该维度未声明时不呈现。</summary>
     void PlaceDimensionBox(Control control, string columnId)
     {
-        var placement = FilterRowLayout.PlaceFor(_layout, columnId, LogCanvas.TextPadding);
+        var placement = FilterRowLayout.PlaceFor(_layout, columnId);
         control.IsVisible = placement.Visible;
         if (!placement.Visible)
         {

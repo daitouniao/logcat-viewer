@@ -12,7 +12,7 @@ namespace Next.Tests;
 public class FilterRowColumnSetTests
 {
     static FilterPlacement Place(ColumnLayout layout, string columnId) =>
-        FilterRowLayout.PlaceFor(layout, columnId, LogCanvas.TextPadding);
+        FilterRowLayout.PlaceFor(layout, columnId);
 
     [Fact]
     public void DltColumnSetHidesPidTidAndTag()
@@ -30,7 +30,7 @@ public class FilterRowColumnSetTests
         }
     }
 
-    /// <summary>DLT 下八个新控件与时间/级别控件都按各自列起点对齐（不错位）。</summary>
+    /// <summary>DLT 下八个新控件与时间/级别控件都按各自列起点（列边界）对齐（不错位）。</summary>
     [Fact]
     public void FilterRow_dlt_controls_aligned()
     {
@@ -40,7 +40,7 @@ public class FilterRowColumnSetTests
         {
             var placement = Place(layout, id);
             Assert.True(placement.Visible, id);
-            Assert.Equal(LogCanvas.TextPadding + layout.Start(layout.IndexOf(id)), placement.Left);
+            Assert.Equal(layout.Start(layout.IndexOf(id)), placement.Left);
             Assert.Equal(layout.Widths[layout.IndexOf(id)], placement.Width);
         }
     }
@@ -73,21 +73,21 @@ public class FilterRowColumnSetTests
         var after = Place(layout, "ctid");
         Assert.Equal(before.Width, after.Width);
         Assert.Equal(before.Left + 50, after.Left);
-        Assert.Equal(LogCanvas.TextPadding + layout.Start(index), after.Left);
+        Assert.Equal(layout.Start(index), after.Left);
     }
 
-    /// <summary>可见控件左缘 = 内边距 + 对应列起点、宽 = 列宽：与自绘列对齐不错位。</summary>
+    /// <summary>可见控件左缘 = 对应列起点（列边界，与列分隔线连续）、宽 = 列宽：与网格线对齐不错位。</summary>
     [Fact]
     public void VisibleControlsAlignToColumnStarts()
     {
         var layout = new ColumnLayout(["time", "level", "tag"]);
 
         var time = Place(layout, "time");
-        Assert.Equal(LogCanvas.TextPadding + layout.Start(layout.IndexOf("time")), time.Left);
+        Assert.Equal(layout.Start(layout.IndexOf("time")), time.Left);
         Assert.Equal(layout.Widths[layout.IndexOf("time")], time.Width);
 
         var tag = Place(layout, "tag");
-        Assert.Equal(LogCanvas.TextPadding + layout.Start(layout.IndexOf("tag")), tag.Left);
+        Assert.Equal(layout.Start(layout.IndexOf("tag")), tag.Left);
         Assert.Equal(layout.Widths[layout.IndexOf("tag")], tag.Width);
     }
 
@@ -100,7 +100,7 @@ public class FilterRowColumnSetTests
         var logcat = ColumnLayout.LogcatDefault();
         var pid = Place(logcat, "pid");
         Assert.True(pid.Visible);
-        Assert.Equal(LogCanvas.TextPadding + logcat.Start(logcat.IndexOf("pid")), pid.Left);
+        Assert.Equal(logcat.Start(logcat.IndexOf("pid")), pid.Left);
         Assert.Equal(logcat.Widths[logcat.IndexOf("pid")], pid.Width);
         Assert.True(Place(logcat, "tid").Visible);
     }
