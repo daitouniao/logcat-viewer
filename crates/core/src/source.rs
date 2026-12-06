@@ -44,6 +44,9 @@ use crate::state::{self, Op, State};
 
 pub const MAX_FEED_LINES: usize = 65536;
 
+/// 本代文档行数上限：与 sidecar 行号、崩溃表行号的 i32 承载范围一致。
+const MAX_ROWS: usize = i32::MAX as usize;
+
 type Batch = Vec<Vec<u8>>;
 
 /// 采集查询登记：空 / 初始化中（回填） / 活动三态；同一源至多一个活动查询。
@@ -164,6 +167,9 @@ pub(crate) struct Shared {
     read_cv: Condvar,
     #[cfg(any(test, feature = "test-support"))]
     read_started: AtomicU64,
+    /// 每句柄行数上限覆盖：仅测试用于以小值触发守卫（默认 `MAX_ROWS`）。
+    #[cfg(any(test, feature = "test-support"))]
+    row_limit: AtomicUsize,
 }
 
 impl Shared {
@@ -233,6 +239,8 @@ impl Shared {
             read_cv: Condvar::new(),
             #[cfg(any(test, feature = "test-support"))]
             read_started: AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            row_limit: AtomicUsize::new(MAX_ROWS),
         }
     }
 
@@ -363,6 +371,23 @@ impl Shared {
             crate::segment::FIRST_CHUNK_BYTES,
             crate::segment::STEADY_CHUNK_BYTES,
         )
+    }
+
+    /// 本句柄的行数上限：测试可覆盖为小值以触发守卫，生产恒为本代上限。
+    fn max_rows(&self) -> usize {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.row_limit.load(Ordering::SeqCst)
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        {
+            MAX_ROWS
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn set_row_limit(&self, limit: usize) {
+        self.row_limit.store(limit, Ordering::SeqCst);
     }
 
     pub(crate) fn release_live_query(&self, token: u64) {
@@ -1046,6 +1071,20 @@ impl SourceHandle {
         let indexer = tolerant_lock(&self.shared.settle)
             .take()
             .ok_or_else(|| CoreError::new(INVALID_STATE))?;
+        // 提升即物化为文件源：在 `into_payload` 前校核行数，超限与装载失败同口径收尾。
+        if let Err(e) = check_row_limit(
+            usize::try_from(indexer.row_count()).unwrap_or(usize::MAX),
+            self.shared.max_rows(),
+        ) {
+            drop(indexer);
+            {
+                let mut inner = lock_inner(&self.inner);
+                cleanup_resources(&mut inner);
+            }
+            self.set_state(State::Failed);
+            self.shared.events.push(Event::Error(CoreError::new(e.code)));
+            return Err(e);
+        }
         let payload = indexer.into_payload();
         {
             let mut g = lock_inner(&self.inner);
@@ -1467,6 +1506,11 @@ impl SourceHandle {
         self.shared.set_slow_parse(on);
     }
 
+    /// 测试钩子：覆盖本句柄的行数上限（默认本代上限）。
+    pub fn set_row_limit(&self, limit: usize) {
+        self.shared.set_row_limit(limit);
+    }
+
     pub fn set_slow_consume(&self, on: bool) {
         self.shared.set_slow_consume(on);
     }
@@ -1870,7 +1914,7 @@ fn load_local(
 
     check_cancel(shared)?;
     let for_restore = Arc::clone(&payload);
-    store_result(inner, shared, payload, doc_size, file);
+    store_result(inner, shared, payload, doc_size, file)?;
     if let Some(cache) = cache.as_ref() {
         let path = cache.marks_path(&display);
         marks_persist::load_into(&path, &identity, &for_restore, marks);
@@ -2005,8 +2049,17 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
     )?;
     shared.live.publish(segments, Arc::new(LiveMeta::default()));
     check_cancel(shared)?;
-    store_result(inner, shared, Arc::new(payload), size, file);
+    store_result(inner, shared, Arc::new(payload), size, file)?;
     Ok(())
+}
+
+/// 行数守卫：超过本代上限一律走既有失败通道，不新增公开错误码。
+fn check_row_limit(rows: usize, limit: usize) -> CoreResult<()> {
+    if rows > limit {
+        Err(CoreError::new(FAILED))
+    } else {
+        Ok(())
+    }
 }
 
 fn store_result(
@@ -2015,7 +2068,8 @@ fn store_result(
     payload: Arc<Payload>,
     doc_size: u64,
     source_file: Arc<File>,
-) {
+) -> CoreResult<()> {
+    check_row_limit(payload.row_count(), shared.max_rows())?;
     let rows = payload.row_count() as u64;
     shared.rows.store(rows, Ordering::SeqCst);
     shared.doc_size.store(doc_size, Ordering::SeqCst);
@@ -2026,6 +2080,7 @@ fn store_result(
     }
     g.payload = Some(payload);
     g.source_file = Some(source_file);
+    Ok(())
 }
 
 // ── 本地解码装载（design D5 / D12 / D14）──
@@ -2194,7 +2249,7 @@ fn load_decode(
     )?;
     shared.live.publish(segments, Arc::new(LiveMeta::default()));
     check_cancel(shared)?;
-    store_result(inner, shared, Arc::new(payload), size, file);
+    store_result(inner, shared, Arc::new(payload), size, file)?;
     Ok(())
 }
 

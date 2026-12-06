@@ -115,18 +115,18 @@ pub fn read_page_bytes(
     ord_start: usize,
     count: usize,
 ) -> CoreResult<Vec<u8>> {
-    debug_assert!(payload.row_count() <= u32::MAX as usize, "文档行数超出 u32");
-    let mut entries = Vec::new();
-    for row in page_rows_for(result, payload, Some(marks), ord_start, count) {
-        let i = row.doc_row as usize;
-        let off = payload.offs[i].max(0) as u64;
-        let len = payload.lens[i].max(0) as usize;
-        let mut raw = vec![0u8; len];
-        crate::identity::read_exact_at(file, &mut raw, off)
-            .map_err(|e| io_error(display.to_string(), &e))?;
-        // 页原文按源编码归一：`Utf8` 保持源字节，`Gbk` 转码；时间区间与 moff 同在归一文本上。
-        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
-    }
+    debug_assert!(payload.row_count() <= i32::MAX as usize, "文档行数超出 i32");
+    let rows = page_rows_for(result, payload, Some(marks), ord_start, count);
+    let doc_rows: Vec<u32> = rows.iter().map(|row| row.doc_row).collect();
+    let texts = read_texts_batched(&doc_rows, file, display, encoding, |doc_row| {
+        let i = doc_row as usize;
+        Some((payload.offs[i].max(0) as u64, payload.lens[i].max(0) as usize))
+    })?;
+    let entries: Vec<PageEntry> = rows
+        .into_iter()
+        .zip(texts)
+        .map(|(row, text)| row.with_text(text))
+        .collect();
     Ok(encode_page(&entries, ord_start as u32))
 }
 
@@ -182,19 +182,16 @@ pub fn read_page_bytes_live(
     ord_start: usize,
     count: usize,
 ) -> CoreResult<Vec<u8>> {
-    let mut entries = Vec::new();
-    for row in live_page_rows(segments, meta, ord_start, count) {
-        let (off, len) = live_row_slice(segments, row.doc_row as usize).ok_or_else(|| {
-            io_error(
-                display.to_string(),
-                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
-            )
-        })?;
-        let mut raw = vec![0u8; len];
-        crate::identity::read_exact_at(file, &mut raw, off)
-            .map_err(|e| io_error(display.to_string(), &e))?;
-        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
-    }
+    let rows = live_page_rows(segments, meta, ord_start, count);
+    let doc_rows: Vec<u32> = rows.iter().map(|row| row.doc_row).collect();
+    let texts = read_texts_batched(&doc_rows, file, display, encoding, |doc_row| {
+        live_row_slice(segments, doc_row as usize)
+    })?;
+    let entries: Vec<PageEntry> = rows
+        .into_iter()
+        .zip(texts)
+        .map(|(row, text)| row.with_text(text))
+        .collect();
     Ok(encode_page(&entries, ord_start as u32))
 }
 
@@ -209,29 +206,25 @@ pub fn read_page_bytes_live_doc_rows(
     encoding: Encoding,
     ord_start: usize,
 ) -> CoreResult<Vec<u8>> {
-    let mut entries = Vec::with_capacity(doc_rows.len());
+    let mut rows = Vec::with_capacity(doc_rows.len());
     for &doc_row in doc_rows {
-        let mut rows = live_page_rows(segments, meta, doc_row as usize, 1);
-        let row = rows
+        let mut one = live_page_rows(segments, meta, doc_row as usize, 1);
+        let row = one
             .pop()
-            .ok_or_else(|| io_error(display.to_string(), &std::io::Error::from(std::io::ErrorKind::UnexpectedEof)))?;
+            .ok_or_else(|| unexpected_eof(display))?;
         if row.doc_row != doc_row {
-            return Err(io_error(
-                display.to_string(),
-                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
-            ));
+            return Err(unexpected_eof(display));
         }
-        let (off, len) = live_row_slice(segments, doc_row as usize).ok_or_else(|| {
-            io_error(
-                display.to_string(),
-                &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
-            )
-        })?;
-        let mut raw = vec![0u8; len];
-        crate::identity::read_exact_at(file, &mut raw, off)
-            .map_err(|e| io_error(display.to_string(), &e))?;
-        entries.push(row.with_text(encoding.normalize(&raw).into_owned()));
+        rows.push(row);
     }
+    let texts = read_texts_batched(doc_rows, file, display, encoding, |doc_row| {
+        live_row_slice(segments, doc_row as usize)
+    })?;
+    let entries: Vec<PageEntry> = rows
+        .into_iter()
+        .zip(texts)
+        .map(|(row, text)| row.with_text(text))
+        .collect();
     Ok(encode_page(&entries, ord_start as u32))
 }
 
@@ -248,6 +241,55 @@ fn live_row_slice(segments: &[Arc<Segment>], row: usize) -> Option<(u64, usize)>
         return None;
     }
     Some((seg.offs[i].max(0) as u64, seg.lens[i].max(0) as usize))
+}
+
+/// 批量读取内核：把升序文档行号按连续段合并，每段一次定位读，再按各自相对偏移切片，
+/// 并按源编码逐行归一（`Utf8` 保持、`Gbk` 转码）。返回文本与 `doc_rows` 一一对应。
+/// 任一行定位失败或任一段读取失败即整体报错，不产出部分页。
+fn read_texts_batched<F>(
+    doc_rows: &[u32],
+    file: &File,
+    display: &str,
+    encoding: Encoding,
+    locate: F,
+) -> CoreResult<Vec<Vec<u8>>>
+where
+    F: Fn(u32) -> Option<(u64, usize)>,
+{
+    let mut texts = Vec::with_capacity(doc_rows.len());
+    let mut i = 0;
+    while i < doc_rows.len() {
+        let mut j = i + 1;
+        while j < doc_rows.len() && doc_rows[j] == doc_rows[j - 1] + 1 {
+            j += 1;
+        }
+        let slices: Vec<(u64, usize)> = doc_rows[i..j]
+            .iter()
+            .map(|&doc_row| locate(doc_row).ok_or_else(|| unexpected_eof(display)))
+            .collect::<CoreResult<_>>()?;
+        let start = slices[0].0;
+        let end = slices
+            .iter()
+            .map(|(off, len)| off + *len as u64)
+            .max()
+            .unwrap_or(start);
+        let mut raw = vec![0u8; (end - start) as usize];
+        crate::identity::read_exact_at(file, &mut raw, start)
+            .map_err(|e| io_error(display.to_string(), &e))?;
+        for (off, len) in slices {
+            let rel = (off - start) as usize;
+            texts.push(encoding.normalize(&raw[rel..rel + len]).into_owned());
+        }
+        i = j;
+    }
+    Ok(texts)
+}
+
+fn unexpected_eof(display: &str) -> crate::error::CoreError {
+    io_error(
+        display.to_string(),
+        &std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+    )
 }
 
 fn live_dict_get(dict: &[Arc<str>], id: i32) -> Option<String> {
@@ -1019,5 +1061,158 @@ mod tests {
         for at in [row_ref_offset(0), row_ref_offset(1), row_ref_offset(2), row_ref_offset(3), row_ref_offset(4)] {
             assert_eq!(u32_at(&buf, at), 0, "五张表各自首条引用 0");
         }
+    }
+
+    // ── 取页批量读取（R13）──
+
+    fn live_batch_fixture(
+        tag: &str,
+        lines: &[&[u8]],
+    ) -> (Vec<Arc<Segment>>, LiveMeta, File, Vec<u8>, std::path::PathBuf) {
+        let mut data = Vec::new();
+        let mut store = crate::segment::Store::new();
+        let mut off = 0u64;
+        for line in lines {
+            assert!(store.push_line(line, off));
+            data.extend_from_slice(line);
+            data.push(b'\n');
+            off += line.len() as u64 + 1;
+        }
+        let segments = vec![store.freeze().expect("非空段")];
+        let dir = crate::testutil::temp_dir(tag);
+        let path = dir.join("live.log");
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        (segments, LiveMeta::default(), file, data, path)
+    }
+
+    #[test]
+    fn page_batch_read_contiguous_matches_expected() {
+        let data = sample();
+        let payload = parse_bytes(&data);
+        let dir = crate::testutil::temp_dir("page-batch-contiguous");
+        let path = dir.join("c.log");
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let buf = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "c",
+            &Marks::new(),
+            Encoding::Utf8,
+            2,
+            5,
+        )
+        .unwrap();
+        let rows = page_rows_for(&set, &payload, None, 2, 5);
+        let expected = encode_page(&bind(&payload, rows, &data), 2);
+        assert_eq!(buf, expected, "整页连续行按段读取，结果与逐行一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_batch_read_sparse_runs_match_expected() {
+        let data = sample();
+        let payload = parse_bytes(&data);
+        let dir = crate::testutil::temp_dir("page-batch-sparse");
+        let path = dir.join("s.log");
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        let set = ResultSet::from_rows(vec![0, 2, 3, 7, 8], 10);
+        let buf = read_page_bytes(
+            &set,
+            &payload,
+            &file,
+            "s",
+            &Marks::new(),
+            Encoding::Utf8,
+            0,
+            5,
+        )
+        .unwrap();
+        let rows = page_rows_for(&set, &payload, None, 0, 5);
+        assert_eq!(
+            rows.iter().map(|r| r.doc_row).collect::<Vec<_>>(),
+            vec![0, 2, 3, 7, 8]
+        );
+        let expected = encode_page(&bind(&payload, rows, &data), 0);
+        assert_eq!(buf, expected, "稀疏结果集按连续段分段读取，逐行内容不变");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn batch_lines() -> Vec<Vec<u8>> {
+        (0..10)
+            .map(|i| {
+                format!(
+                    "11-14 12:00:{:02}.123  10  20 I Tag{}: line {i}",
+                    i,
+                    i % 2
+                )
+                .into_bytes()
+            })
+            .collect()
+    }
+
+    fn live_expected(
+        segments: &[Arc<Segment>],
+        rows: Vec<PageRow>,
+        data: &[u8],
+    ) -> Vec<PageEntry> {
+        rows.into_iter()
+            .map(|row| {
+                let (off, len) = live_row_slice(segments, row.doc_row as usize).unwrap();
+                row.with_text(data[off as usize..off as usize + len].to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn page_batch_read_live_matches_expected() {
+        let lines = batch_lines();
+        let refs: Vec<&[u8]> = lines.iter().map(|l| l.as_slice()).collect();
+        let (segments, meta, file, data, path) = live_batch_fixture("page-batch-live", &refs);
+        let buf = read_page_bytes_live(&segments, &meta, &file, "l", Encoding::Utf8, 3, 5).unwrap();
+        let expected = live_expected(
+            &segments,
+            live_page_rows(&segments, &meta, 3, 5),
+            &data,
+        );
+        assert_eq!(buf, encode_page(&expected, 3), "采集态连续页一次读结果不变");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn page_batch_read_live_doc_rows_matches_expected() {
+        let lines = batch_lines();
+        let refs: Vec<&[u8]> = lines.iter().map(|l| l.as_slice()).collect();
+        let (segments, meta, file, data, path) =
+            live_batch_fixture("page-batch-live-doc-rows", &refs);
+        let doc_rows = vec![0u32, 2, 3, 7, 9];
+        let buf = read_page_bytes_live_doc_rows(
+            &doc_rows,
+            &segments,
+            &meta,
+            &file,
+            "l",
+            Encoding::Utf8,
+            1,
+        )
+        .unwrap();
+        let rows: Vec<PageRow> = doc_rows
+            .iter()
+            .map(|&doc_row| {
+                let mut one = live_page_rows(&segments, &meta, doc_row as usize, 1);
+                one.pop().unwrap()
+            })
+            .collect();
+        let expected = live_expected(&segments, rows, &data);
+        assert_eq!(
+            buf,
+            encode_page(&expected, 1),
+            "采集查询结果集按连续段读取，逐行内容不变"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

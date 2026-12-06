@@ -6700,3 +6700,134 @@ fn dlt_decode_probe_synthetic() {
     println!("索引耗时: {} ms（进入 Indexing 到 Loaded）", loaded.as_millis() - index_ms);
     println!("回填总耗时: {} ms", loaded.as_millis());
 }
+
+// ── 行数上限守卫（R17）──
+
+#[test]
+fn row_limit_guard_override_is_scoped() {
+    let dir = temp_dir("row-limit-scope");
+    let a = device_plan(&dir);
+    let b = device_plan(&dir);
+    assert_eq!(a.shared.max_rows(), i32::MAX as usize, "默认取本代上限");
+    assert_eq!(b.shared.max_rows(), i32::MAX as usize);
+    a.set_row_limit(3);
+    assert_eq!(a.shared.max_rows(), 3, "覆盖生效");
+    assert_eq!(b.shared.max_rows(), i32::MAX as usize, "覆盖只作用本句柄");
+
+    assert!(super::check_row_limit(super::MAX_ROWS, super::MAX_ROWS).is_ok());
+    assert_eq!(
+        super::check_row_limit(super::MAX_ROWS + 1, super::MAX_ROWS)
+            .unwrap_err()
+            .code,
+        FAILED,
+        "上限 + 1 拒绝"
+    );
+    drop(a);
+    drop(b);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn row_limit_guard_rejects_oversized_payload() {
+    let dir = temp_dir("row-limit-oversized");
+    let (h, _file) = local_plan(
+        &dir,
+        &[
+            "11-14 12:00:01.123  1  2 I T: a",
+            "11-14 12:00:01.124  1  2 I T: b",
+            "11-14 12:00:01.125  1  2 I T: c",
+        ],
+    );
+    h.set_row_limit(2);
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(err) if err.code == FAILED)),
+        "超限装载发布失败事件"
+    );
+    assert_eq!(h.row_count().unwrap_err().code, INVALID_STATE);
+    assert_eq!(h.page(0, 10).unwrap_err().code, INVALID_STATE);
+    assert!(!h.has_source_handle(), "失败收尾释放源句柄");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn row_limit_guard_promote_rejects_oversized_capture() {
+    let dir = temp_dir("row-limit-promote");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(batch("p", 4)).unwrap();
+    wait_rows(&h, 4);
+    h.stop().unwrap();
+    h.set_row_limit(3);
+    assert_eq!(h.promote().unwrap_err().code, FAILED);
+    assert_eq!(h.state(), State::Failed, "超限提升进入失败态");
+    let events = h.poll_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(err) if err.code == FAILED)),
+        "超限提升发布失败事件"
+    );
+    assert!(h.row_count().is_err(), "行数读取返回失败");
+    assert!(h.page(0, 4).is_err(), "页读取不返回行");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn row_limit_guard_fails_without_truncated_rows() {
+    let dir = temp_dir("row-limit-no-truncated");
+    let (h, _file) = local_plan(
+        &dir,
+        &[
+            "11-14 12:00:01.123  1  2 I T: a",
+            "11-14 12:00:01.124  1  2 I T: b",
+            "11-14 12:00:01.125  1  2 I T: c",
+            "11-14 12:00:01.126  1  2 I T: d",
+        ],
+    );
+    h.set_row_limit(3);
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    assert!(h.row_count().is_err(), "行数读取返回失败");
+    assert!(h.page(0, 4).is_err(), "页读取不返回行");
+    assert_eq!(
+        h.descriptor_json().unwrap()["rowCount"].as_u64(),
+        Some(0),
+        "行数不呈现截断值"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn row_limit_guard_allows_normal_payload() {
+    let dir = temp_dir("row-limit-normal");
+    let (h, _file) = local_plan(
+        &dir,
+        &[
+            "11-14 12:00:01.123  1  2 I T: a",
+            "11-14 12:00:01.124  1  2 I T: b",
+            "11-14 12:00:01.125  1  2 I T: c",
+        ],
+    );
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    assert_eq!(
+        page_texts(&h.page(0, 3).unwrap()).len(),
+        3,
+        "正常规模页读取不受守卫影响"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
