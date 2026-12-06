@@ -25,13 +25,13 @@
 
 - **GIVEN** 自省入口可调用
 - **WHEN** 调用方解析返回结果
-- **THEN** `abiVersion` 为整数，`engineVersion` 为非空版本串，`capabilities` 为无重复字符串集合
+- **THEN** `abiVersion` 为整数，`engineVersion` 为非空版本串，`capabilities` 为无重复字符串集合且按字典序排列
 
 #### Scenario: 首版取值
 
 - **GIVEN** 首版引擎构建
 - **WHEN** 调用方请求自省信息
-- **THEN** `abiVersion` 为 1，`capabilities` 恰好包含 `crashKinds`、`queryAggregate`、`queryCrashes`、`startupMaintain`、`timeRange`，且按字典序、无重复
+- **THEN** `abiVersion` 为 1，`capabilities` 按字典序且无重复，其具体标识集合随构建实际支持的能力变化，不由规范固定枚举
 
 ### Requirement: 版本与能力标识语义
 

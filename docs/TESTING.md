@@ -16,11 +16,28 @@
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
 > 2026-12-06 **logcore-collect-crash-filter**：采集查询接受崩溃条件，尾部按前瞻窗口延迟判定、定稿（含已排空源）补判。
-> Rust UT 922 → **948**（+26，全在 core：`source_tests` 新增 27 条、删除 1 条旧的「拒绝崩溃条件」断言——3 条接受/空集/越界、
+> Rust UT 961 → **987**（+26，全在 core：`source_tests` 新增 27 条、删除 1 条旧的「拒绝崩溃条件」断言——3 条接受/空集/越界、
 > 3 条实时崩溃预筛、2 条水位延迟与窗口递增、4 条回填截断/已定稿源/停止后全量、2 条定稿与失败/关闭路径、2 条结果集升序与非崩溃尾部、
-> 5 条事件（含定稿事件先于 stopped）、2 条采集与文件源一致性；cabi 用例数不变，仍 58）。
-> 实测串行 `--workspace` **core 890 + cabi 58**（2 ignored）全绿；Next.Tests 复跑确认既有采集/文件查询未回归
+> 5 条事件（含定稿事件先于 stopped）、2 条采集与文件源一致性；cabi 用例数不变，仍 64）。
+> 实测串行 `--workspace` **core 923 + cabi 64**（2 ignored）全绿；Next.Tests 复跑确认既有采集/文件查询未回归
 > （`ViewportTests.JumpToTailRendersTailRows` 并行跑出现一次抖动，单跑通过）；主仓 C# / MCP 未改动，沿用既有基线未复跑；覆盖率未重采。
+
+> 2026-12-06 **logcore-export-formats**：结构化导出与 gzip。Rust UT 新增 **27** 条（core 23：选项校验 3 条
+> ——非法格式、未知/重复/空列选择、文本格式拒绝列选择；默认文本回归 2 条；CSV 3 条——表头与行、RFC 4180
+> 转义含 CR/LF、空结果仅表头；JSON Lines 3 条——对象与类型、键顺序、空结果零字节；列选择 3 条——缺省全列、
+> 子集顺序、与分页行逐值一致；缺失元数据 1 条；DLT 十一列 2 条；gzip 6 条——文本/CSV 往返、完成字节、
+> 警示按压缩后字节、取消与失败不残留；cabi 4 条——新入口缺省等价旧入口、`gzip` 非布尔与非法/未知字段
+> 请求拒绝、能力标识 `exportFormats`）。串行实测 **core 887 passed + 2 ignored / cabi 62 passed**
+> （`--test-threads=1`，TEMP 指向仓库内可写目录；默认 TEMP 下磁盘故障用例会因 `PermissionDenied` 失败）。
+> C# / Next / MCP 未改动，沿用既有基线未复跑；覆盖率未重采。
+
+> 2026-12-06 **logcore-crash-context**：上下文窗口一次读取原语。Rust UT 922 → **934**（+12：core 10——
+> `page` 7 条窗口区间/边界/参数/总行数上限/与分页逐字节一致与崩溃字段，`source_tests` 3 条仅 Loaded、
+> 采集三态拒绝、读失败不返回部分窗口；cabi 2 条——`logcore_context` 页布局与 `contextWindow` 能力标识）。
+> 串行实测 **core 874 passed + 2 ignored / cabi 60 passed**（默认 TEMP 下个别磁盘故障用例受环境
+> `PermissionDenied` 影响；显式指定可写 TEMP 后全绿）。
+> MCP 全量实测 **256/256**（引擎 e2e 启用，+3：能力可用走原语、不可用分批兜底、两路径对拍）。
+> 主仓 C# / Next 未改动，沿用既有基线未复跑；覆盖率未重采。
 >
 > 2026-12-06 **logcore-encoding-detection**：编码判定由「仅头部窗口」改为「头/中/尾三窗口采样」并新增
 > 显式编码覆盖。Rust UT 907 → **922**（+15：core 13——`encoding` 6 条多窗口与边界截断、`request` 3 条

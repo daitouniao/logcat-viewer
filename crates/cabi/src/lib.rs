@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use logcore_core::error::{CoreError, CoreResult, INTERNAL, INVALID_STATE, OK};
 use logcore_core::events::events_json;
-use logcore_core::export::ExportJob;
+use logcore_core::export::{ExportFormat, ExportJob, ExportOptions};
 use logcore_core::maintain;
 use logcore_core::proxy;
 use logcore_core::query::{self, QueryHandle};
@@ -29,8 +29,10 @@ const ABI_VERSION: u32 = 1;
 
 /// 本构建支持的增量能力标识（字典序、无重复）。
 const ABI_CAPABILITIES: &[&str] = &[
+    "contextWindow",
     "crashKinds",
     "encodingOverride",
+    "exportFormats",
     "queryAggregate",
     "queryCrashes",
     "startupMaintain",
@@ -290,6 +292,34 @@ pub extern "C" fn logcore_page(
             return record(CoreError::invalid_arg("out"));
         }
         match h.page(start, count) {
+            Ok(bytes) => write_page_out(bytes, out_ptr, out_len),
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// 上下文窗口：返回 core 分配的布局 v2 缓冲，宿主以 `logcore_free_page(ptr, len)` 释放。
+#[no_mangle]
+pub extern "C" fn logcore_context(
+    handle: *mut SourceHandle,
+    anchor: i64,
+    before: i64,
+    after: i64,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    guard(|| {
+        let Some(h) = (unsafe { handle.as_ref() }) else {
+            return record(CoreError::invalid_arg("handle"));
+        };
+        if let Err(e) = state::check(h.state(), Op::Page) {
+            return record(e);
+        }
+        clear_page_out(out_ptr, out_len);
+        if out_ptr.is_null() || out_len.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        match h.context_window(anchor, before, after) {
             Ok(bytes) => write_page_out(bytes, out_ptr, out_len),
             Err(e) => record(e),
         }
@@ -706,6 +736,91 @@ pub extern "C" fn logcore_query_export(
     })
 }
 
+/// 发起带选项的导出：请求 JSON 支持 path、overwrite、format、columns、gzip。
+#[no_mangle]
+pub extern "C" fn logcore_query_export_with_options(
+    query: *mut QueryHandle,
+    request_json: *const c_char,
+    out_job: *mut *mut ExportJob,
+) -> i32 {
+    guard(|| {
+        if !out_job.is_null() {
+            unsafe { *out_job = std::ptr::null_mut() };
+        }
+        let Some(q) = (unsafe { query.as_ref() }) else {
+            return record(CoreError::invalid_arg("query"));
+        };
+        if out_job.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        let result = (|| -> CoreResult<*mut ExportJob> {
+            let request = unsafe { request_text(request_json)? };
+            let (path, overwrite, options) = parse_export_options(request)?;
+            Ok(Box::into_raw(Box::new(q.export_with_options(
+                &path, overwrite, options,
+            )?)))
+        })();
+        match result {
+            Ok(job) => {
+                unsafe { *out_job = job };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+fn parse_export_options(request: &str) -> CoreResult<(String, bool, ExportOptions)> {
+    let value: Value = serde_json::from_str(request).map_err(|_| CoreError::invalid_arg("request"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| CoreError::invalid_arg("request"))?;
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "path" | "overwrite" | "format" | "columns" | "gzip"
+        ) {
+            return Err(CoreError::invalid_arg(key));
+        }
+    }
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::invalid_arg("path"))?
+        .to_string();
+    let overwrite = match object.get("overwrite") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(CoreError::invalid_arg("overwrite")),
+    };
+    let format = match object.get("format") {
+        None | Some(Value::Null) => ExportFormat::Text,
+        Some(Value::String(value)) => ExportFormat::parse(value)?,
+        Some(_) => return Err(CoreError::invalid_arg("format")),
+    };
+    let columns = match object.get("columns") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut columns = Vec::with_capacity(items.len());
+            for item in items {
+                columns.push(
+                    item.as_str()
+                        .ok_or_else(|| CoreError::invalid_arg("columns"))?
+                        .to_string(),
+                );
+            }
+            Some(columns)
+        }
+        Some(_) => return Err(CoreError::invalid_arg("columns")),
+    };
+    let gzip = match object.get("gzip") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(CoreError::invalid_arg("gzip")),
+    };
+    Ok((path, overwrite, ExportOptions { format, columns, gzip }))
+}
+
 /// 一次取走全部待处理导出事件（JSON 数组字符串；空数组合法）。
 #[no_mangle]
 pub extern "C" fn logcore_export_poll_events(
@@ -972,8 +1087,10 @@ mod tests {
         assert_eq!(
             caps,
             vec![
+                "contextWindow",
                 "crashKinds",
                 "encodingOverride",
+                "exportFormats",
                 "queryAggregate",
                 "queryCrashes",
                 "startupMaintain",
@@ -984,6 +1101,24 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(caps, sorted, "能力标识必须按字典序且无重复");
+    }
+
+    #[test]
+    fn abi_info_reports_export_formats_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        assert_eq!(value["abiVersion"].as_u64(), Some(u64::from(ABI_VERSION)));
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            caps.contains(&"exportFormats"),
+            "能力集须报告结构化导出支持"
+        );
     }
 
     #[test]
@@ -1001,6 +1136,24 @@ mod tests {
         assert!(
             caps.contains(&"encodingOverride"),
             "能力集须报告显式编码覆盖支持"
+        );
+    }
+
+    #[test]
+    fn abi_info_reports_context_window_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        assert_eq!(value["abiVersion"].as_u64(), Some(u64::from(ABI_VERSION)));
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            caps.contains(&"contextWindow"),
+            "能力集须报告上下文窗口支持"
         );
     }
 
@@ -1340,6 +1493,18 @@ mod tests {
         (code, ptr, len)
     }
 
+    fn context_call(
+        handle: *mut SourceHandle,
+        anchor: i64,
+        before: i64,
+        after: i64,
+    ) -> (i32, *mut u8, usize) {
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut len = 0usize;
+        let code = logcore_context(handle, anchor, before, after, &mut ptr, &mut len);
+        (code, ptr, len)
+    }
+
     fn open_query(handle: *mut SourceHandle, filter: &str) -> (i32, *mut QueryHandle) {
         let text = CString::new(filter).unwrap();
         let mut query: *mut QueryHandle = std::ptr::null_mut();
@@ -1452,6 +1617,31 @@ mod tests {
         assert_eq!(len, 56);
         assert_eq!(header_rows(ptr), 0);
         logcore_free_page(ptr, len);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn logcore_context_returns_page_layout() {
+        let (dir, file) = paging_fixture("ffi-context");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-ctx", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, ptr, len) = context_call(handle, 1, 1, 0);
+        assert_eq!(code, OK);
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert_eq!(&bytes[..4], b"LPAG", "复用页布局");
+        assert_eq!(header_rows(ptr), 2);
+        assert_eq!(doc_row_at(ptr, len, 0), 0);
+        assert_eq!(doc_row_at(ptr, len, 1), 1);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 0);
+        logcore_free_page(ptr, len);
+
+        let (code, ptr, len) = context_call(handle, 3, 1, 1);
+        assert_eq!(code, OK, "锚点越界合法");
+        assert_eq!(len, 56);
+        assert_eq!(header_rows(ptr), 0);
+        logcore_free_page(ptr, len);
+
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
     }
@@ -1853,6 +2043,16 @@ mod tests {
         (code, job)
     }
 
+    fn export_begin_options(
+        query: *mut QueryHandle,
+        request: &str,
+    ) -> (i32, *mut ExportJob) {
+        let text = CString::new(request).unwrap();
+        let mut job: *mut ExportJob = std::ptr::null_mut();
+        let code = logcore_query_export_with_options(query, text.as_ptr(), &mut job);
+        (code, job)
+    }
+
     fn poll_export(job: *mut ExportJob) -> Value {
         let mut out: *mut c_char = std::ptr::null_mut();
         let code = logcore_export_poll_events(job, &mut out);
@@ -1937,6 +2137,78 @@ mod tests {
             "无过滤导出与源内容一致"
         );
         assert_eq!(logcore_export_free(job), OK);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn query_export_with_options_defaults_to_text() {
+        let (dir, file) = paging_fixture("ffi-export-options-default");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-eo", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let request = json!({ "path": target.to_string_lossy() }).to_string();
+        let (code, job) = export_begin_options(query, &request);
+        assert_eq!(code, OK);
+        let events = wait_export(job);
+        assert_eq!(events.last().unwrap()["type"], "done");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&file).unwrap(),
+            "缺省选项等价旧入口"
+        );
+        assert_eq!(logcore_export_free(job), OK);
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn export_invalid_gzip_type_rejected() {
+        let (dir, file) = paging_fixture("ffi-export-bad-gzip");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-eg", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let target = dir.join("out.log");
+        let request =
+            json!({ "path": target.to_string_lossy(), "gzip": "true" }).to_string();
+        let (code, job) = export_begin_options(query, &request);
+        assert_eq!(code, INVALID_ARG);
+        assert!(job.is_null());
+        let err = take_error();
+        assert_eq!(err["params"]["field"], "gzip");
+        assert!(!target.exists());
+        assert_eq!(logcore_free_query(query), OK);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn export_invalid_request_rejected() {
+        let (dir, file) = paging_fixture("ffi-export-bad-request");
+        let req = file_request(&file, &dir, &dir, "logcore-ffi-er", "", &[], 500, "Auto");
+        let handle = loaded_handle(&req);
+        let (code, query) = open_query(handle, "{}");
+        assert_eq!(code, OK);
+        let (code, job) = export_begin_options(query, "not json");
+        assert_eq!(code, INVALID_ARG);
+        assert!(job.is_null());
+        let err = take_error();
+        assert_eq!(err["params"]["field"], "request");
+
+        let target = dir.join("out.log");
+        let request =
+            json!({ "path": target.to_string_lossy(), "bogus": 1 }).to_string();
+        let (code, job) = export_begin_options(query, &request);
+        assert_eq!(code, INVALID_ARG);
+        assert!(job.is_null());
+        let err = take_error();
+        assert_eq!(err["params"]["field"], "bogus");
+        assert!(!target.exists());
         assert_eq!(logcore_free_query(query), OK);
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);

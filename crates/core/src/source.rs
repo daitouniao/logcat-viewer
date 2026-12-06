@@ -1375,6 +1375,20 @@ impl SourceHandle {
         )
     }
 
+    /// 上下文窗口读取（布局 v2 字节）：仅 `Loaded` 可读；采集三态按非法状态拒绝。
+    /// 参数与窗口边界校验见 `page::context_window_bounds`；空窗口返回空页。
+    pub fn context_window(&self, anchor: i64, before: i64, after: i64) -> CoreResult<Vec<u8>> {
+        state::check(self.state(), Op::Page)?;
+        if self.state() != State::Loaded {
+            return Err(CoreError::new(INVALID_STATE));
+        }
+        let row_count = self.row_count()? as usize;
+        match page::context_window_bounds(anchor, before, after, row_count)? {
+            Some((start, end)) => self.read_page(start, end - start + 1),
+            None => Ok(page::encode_page(&[], 0)),
+        }
+    }
+
     /// 标记一行：状态门禁先于参数校验；越界行不改集合。
     pub fn mark(&self, row: u32) -> CoreResult<()> {
         state::check(self.state(), Op::Mark)?;

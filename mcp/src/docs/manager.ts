@@ -777,8 +777,9 @@ export class DocumentManager {
   /**
    * 上下文窗口读取（context 工具 design D3/D4）：以锚点行号取前后窗口，
    * 区间在文档边界收缩（前界 ≥1、后界 ≤ 总行数），收缩是正常结果非错误。
-   * 窗口合计可达 before+after+1 行，超过引擎单次页上限时按上限分批顺序
-   * 拼接，对调用方仍是一次读取、一份行序列；不新增引擎 FFI。
+   * 窗口合计可达 before+after+1 行；引擎能力标识 `contextWindow` 为 supported
+   * 时一次原语调用，否则按单次页上限分批顺序拼接。两条路径对调用方都是同一次
+   * 读取、一份行序列；旧引擎无需升级。
    */
   async window(
     args: { anchor: number; before: number; after: number },
@@ -815,15 +816,33 @@ export class DocumentManager {
     const windowStart = Math.max(1, args.anchor - args.before);
     const windowEnd = Math.min(total, args.anchor + args.after);
     const rows: Array<Record<string, unknown>> = [];
-    // 引擎 page 为 0 基起点；按服务端单次页上限分批（上限口径与 rows 一致）。
-    for (let start = windowStart; start <= windowEnd; start += MAX_PAGE_ROWS) {
-      const batchRows = Math.min(MAX_PAGE_ROWS, windowEnd - start + 1);
+    // 能力标识为准：支持时一次原语调用；不支持或无法确认时按单次页上限分批拼接。
+    const capability = await this.engine.call<'supported' | 'unsupported' | 'unknown'>(
+      'contextWindowCapability',
+    );
+    if (capability === 'supported') {
       const decoded = await this.engine
-        .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start - 1, count: batchRows })
+        .call<Array<Record<string, unknown>>>('context', {
+          slot: doc.slot,
+          anchor: args.anchor - 1,
+          before: args.before,
+          after: args.after,
+        })
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
       rows.push(...decoded.map((row) => presentRow(row, doc.format)));
+    } else {
+      // 引擎 page 为 0 基起点；按服务端单次页上限分批（上限口径与 rows 一致）。
+      for (let start = windowStart; start <= windowEnd; start += MAX_PAGE_ROWS) {
+        const batchRows = Math.min(MAX_PAGE_ROWS, windowEnd - start + 1);
+        const decoded = await this.engine
+          .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start - 1, count: batchRows })
+          .catch((error: unknown) => {
+            throw normalizeEngineError(error);
+          });
+        rows.push(...decoded.map((row) => presentRow(row, doc.format)));
+      }
     }
     return {
       rows,

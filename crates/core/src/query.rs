@@ -456,6 +456,19 @@ impl QueryHandle {
         crate::export::begin(self, path, overwrite)
     }
 
+    /// 带选项导出：格式、列选择与 gzip 由导出模块在受理线程校验。
+    pub fn export_with_options(
+        &self,
+        path: &str,
+        overwrite: bool,
+        options: crate::export::ExportOptions,
+    ) -> CoreResult<crate::export::ExportJob> {
+        if self.live.is_some() {
+            return Err(CoreError::new(crate::error::INVALID_STATE));
+        }
+        crate::export::begin_with_options(self, path, overwrite, options)
+    }
+
     /// 导出所需的开启时刻快照：装载索引、源文件、显示路径、结果集。
     pub(crate) fn export_snapshot(
         &self,

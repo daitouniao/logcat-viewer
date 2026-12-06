@@ -84,6 +84,13 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.prevMark(a['slot'] as SlotId, a['anchor'] as number);
     case 'page':
       return binding.page(a['slot'] as SlotId, a['start'] as number, a['count'] as number);
+    case 'context':
+      return binding.context(
+        a['slot'] as SlotId,
+        a['anchor'] as number,
+        a['before'] as number,
+        a['after'] as number,
+      );
     case 'openQuery':
       return binding.openQuery(a['slot'] as SlotId, a['filterJson'] as string);
     case 'queryRowCount':
@@ -118,6 +125,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.startupMaintain(a['requestJson'] as string);
     case 'encodingOverrideCapability':
       return binding.encodingOverrideCapability();
+    case 'contextWindowCapability':
+      return binding.contextWindowCapability();
     case 'shutdown':
       binding.shutdown();
       return null;
