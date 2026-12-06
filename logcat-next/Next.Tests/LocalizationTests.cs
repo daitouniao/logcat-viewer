@@ -67,6 +67,31 @@ public class LocalizationTests
         Assert.StartsWith("Exported", en["Export.Completed"]);
     }
 
+    /// <summary>文件变更检测与重载键双语在位（§一.4 口径：双语各断言，防单边漏键）。</summary>
+    [Fact]
+    public void FileChangeKeysExistInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
+        string[] keys =
+        [
+            "Menu.ReloadFile",
+            "FileChange.ConfirmTitle", "FileChange.ConfirmText", "FileChange.MissingText",
+            "FileChange.ConfirmOk", "Capture.ClearConfirmCancel",
+        ];
+        foreach (var key in keys)
+        {
+            Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
+            Assert.True(en.ContainsKey(key), $"en 缺 {key}");
+        }
+        Assert.StartsWith("重新加载", zh["Menu.ReloadFile"]);
+        Assert.StartsWith("Reload", en["Menu.ReloadFile"]);
+        Assert.StartsWith("重新加载", zh["FileChange.ConfirmOk"]);
+        Assert.StartsWith("Reload", en["FileChange.ConfirmOk"]);
+        Assert.Equal("取消", zh["Capture.ClearConfirmCancel"]);
+        Assert.Equal("Cancel", en["Capture.ClearConfirmCancel"]);
+    }
+
     /// <summary>占位符索引集合一致（{0:N0} 与 {0} 视为同一索引），避免格式错位。</summary>
     [Fact]
     public void PlaceholdersMatch()

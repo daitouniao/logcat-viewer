@@ -38,6 +38,7 @@
 > `PermissionDenied` 影响；显式指定可写 TEMP 后全绿）。
 > MCP 全量实测 **256/256**（引擎 e2e 启用，+3：能力可用走原语、不可用分批兜底、两路径对拍）。
 > 主仓 C# / Next 未改动，沿用既有基线未复跑；覆盖率未重采。
+> 2026-12-06 **next-file-change-reload**：Next.Tests 574 → **598**（+24：`FileChangeMonitorTests` 9 条——戳判定（增长 / 等长改写 / 截断 / 删除改名 / 无变化）、单次提示、Dispose 停止、重启新基线、删除提示后停止；`MainViewModelReloadTests` 14 条——装载后启动监测、换文件 / 采集 / 关闭 / 重载失败停止、代次与路径校验、确认整份重载、取消静默、重载重置过滤、重载失败既有文案、手动重载门控三条；`LocalizationTests` +1——文件变更键双语在位）。实测 Next.Tests **598/598**（zh 区域全绿，wt 内 debug dll）、主仓 en-US **932/932**（Release 脚本口径）。Rust / MCP 未改动；交叉复跑发现 **Rust core 并发全量下 10–14 条 spawn / pipe / 磁盘类用例环境敏感互踩（单跑全过，串行 865/866 + 1 条偶发单跑全过）**，与本 change 无关（`crates/` 零改动），待后续单独排查；cabi 58/58。覆盖率未重采。
 >
 > 2026-12-06 **logcore-encoding-detection**：编码判定由「仅头部窗口」改为「头/中/尾三窗口采样」并新增
 > 显式编码覆盖。Rust UT 907 → **922**（+15：core 13——`encoding` 6 条多窗口与边界截断、`request` 3 条

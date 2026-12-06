@@ -62,6 +62,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
     CancellationTokenSource? _exportCts;
     bool _hasSelection;
 
+    readonly Func<string, FileChangeMonitor>? _createFileMonitor;
+    FileChangeMonitor? _fileMonitor;
+    string? _monitoredPath;
+
     /// <summary>当前文档源格式（描述符格式轴取值；未打开 / 采集 / 描述符缺省为 logcat）。</summary>
     string _sourceFormat = NextSettingsService.LogcatFormat;
 
@@ -94,7 +98,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Func<TimeSpan, Action, IDisposable>? scheduleAutoApply = null,
         AppLifecycle? lifecycle = null,
         IAdbService? adb = null,
-        Func<string, ICaptureSession>? openCaptureSession = null)
+        Func<string, ICaptureSession>? openCaptureSession = null,
+        Func<string, FileChangeMonitor>? createFileMonitor = null)
     {
         _loc = localization ?? LocalizationService.Instance;
         _filter = new FilterController(_loc, openQuery ?? OpenQueryFromSource);
@@ -108,6 +113,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _openCaptureSession = openCaptureSession;
         _openQueryForExport = openQuery ?? OpenQueryFromSource;
         _openQueryForStats = openQuery;
+        _createFileMonitor = createFileMonitor;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -754,10 +760,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 {
                     SetStatus("Status.Empty");
                 }
-                _loadedStatusRows = rows;
-                // 新文档口径就绪（换文件 / 首次装载）：弹窗打开时按新文件全量刷新（design D9）
-                _statsLastFilterActive = _filter.IsActive;
-                RaiseStatsScopeVersion();
+            _loadedStatusRows = rows;
+            // 装载完成启动监测（design D5/D7）：仅打开文件文档；启动前停止旧监测
+            StartFileMonitor(path);
+            // 新文档口径就绪（换文件 / 首次装载）：弹窗打开时按新文件全量刷新（design D9）
+            _statsLastFilterActive = _filter.IsActive;
+            RaiseStatsScopeVersion();
             });
         }
         catch (OperationCanceledException)
@@ -980,6 +988,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>清空全部标记确认对话框委托（窗口注入，测试可替换）；取消零副作用。</summary>
     public Func<Task<bool>>? ConfirmClearMarks { get; set; }
+
+    /// <summary>外部变更确认对话框委托（窗口注入，测试可替换）；参数为路径与「文件已缺失」标记；缺省视为确认。</summary>
+    public Func<string, bool, Task<bool>>? ConfirmFileChanged { get; set; }
+
+    /// <summary>外部变更确认文案（窗口据此构造对话框，随语言切换即时刷新，design D3）。</summary>
+    public string FileChangeConfirmTitle => _loc["FileChange.ConfirmTitle"];
+    public string FileChangeConfirmText => _loc["FileChange.ConfirmText"];
+    public string FileChangeMissingText => _loc["FileChange.MissingText"];
+    public string FileChangeConfirmOk => _loc["FileChange.ConfirmOk"];
+    public string FileChangeConfirmCancel => _loc["Capture.ClearConfirmCancel"];
 
     /// <summary>「清空全部标记」入口可用性：标记入口可用且当前有标记（design D13）。</summary>
     public bool CanClearMarks => MarksEnabled && MarkCount > 0;
@@ -1370,6 +1388,88 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>采集期间尝试打开文件：只提示。</summary>
     public void ShowOpenDisabledWhileCapturing() => SetStatus("Status.OpenDisabledWhileCapturing");
 
+    // ── 文件外部变更监测与重新加载（design D3–D7） ──
+
+    /// <summary>
+    /// 「重新加载当前文件」可用性（design D6）：打开的文件文档装载完成、非采集、非导出中、
+    /// 装载中不可用；禁用态不产生额外提示（采集 / 导出期间菜单置灰、F5 无反应）。
+    /// </summary>
+    public bool CanReloadFile => _openedFilePath is not null && !CaptureActive && !ExportActive && !IsLoading;
+
+    /// <summary>手动重新加载（design D4）：以同一路径重走既有装载流程，文件无变化也整份重载。</summary>
+    public async Task ReloadCurrentFileAsync()
+    {
+        if (!CanReloadFile)
+        {
+            return;
+        }
+        await LoadFileAsync(_openedFilePath!);
+    }
+
+    /// <summary>装载成功后启动监测（design D5/D7）：启动前停止旧监测，以新装载为基线。</summary>
+    void StartFileMonitor(string path)
+    {
+        StopFileMonitor();
+        var monitor = _createFileMonitor is { } create ? create(path) : new FileChangeMonitor(path);
+        monitor.Changed += (changedPath, kind) => OnFileChangedExternally(monitor, changedPath, kind);
+        _fileMonitor = monitor;
+        _monitoredPath = path;
+    }
+
+    /// <summary>停止并释放监测（换文件、开始采集、文档关闭、重载开始与失败，design D7）。</summary>
+    void StopFileMonitor()
+    {
+        if (_fileMonitor is not { } monitor)
+        {
+            return;
+        }
+        // 不显式退订：Dispose 后 Tick 短路不再发事件；回调侧另有 sender 身份校验兜底
+        monitor.Dispose();
+        _fileMonitor = null;
+    }
+
+    /// <summary>
+    /// 外部变更回调（design D3/D7）：代次与路径校验后一次性提示——确认走既有装载流程整份
+    /// 重载，取消则本装载周期静默（监测已停止，不再提示）。
+    /// </summary>
+    void OnFileChangedExternally(object? sender, string path, FileChangeKind kind)
+    {
+        Dispatcher.UIThread.Post(async () =>
+        {
+            // 旧监测回调丢弃（design D7）：监测器已换代或路径不匹配直接忽略
+            if (!ReferenceEquals(sender, _fileMonitor) || path != _monitoredPath)
+            {
+                return;
+            }
+            StopFileMonitor();   // 提示产生即停（一次性）；删除 / 改名提示后同样不再轮询
+            var confirmed = ConfirmFileChanged is { } confirm
+                ? await confirm(path, kind == FileChangeKind.Missing)
+                : true;
+            if (!confirmed || path != _monitoredPath || CaptureActive)
+            {
+                return;   // 取消静默；文档已切换或已开始采集不重载
+            }
+            await LoadFileAsync(path);
+        });
+    }
+
+    /// <summary>窗口关闭：取消自动生效并停止文件监测（文档生命周期收尾）。</summary>
+    public void OnWindowClosed()
+    {
+        CancelAutoApply();
+        StopFileMonitor();
+    }
+
+    /// <summary>测试 seam：当前文件监测器（监测生命周期断言）。</summary>
+    internal FileChangeMonitor? FileMonitorForTest => _fileMonitor;
+
+    /// <summary>测试 seam：当前被监测路径（监测生命周期断言）。</summary>
+    internal string? MonitoredPathForTest => _monitoredPath;
+
+    /// <summary>测试 seam：直接投递外部变更回调（模拟监测器触发，不经真实文件事件）。</summary>
+    internal void RaiseFileChangedForTest(FileChangeMonitor? sender, string path, FileChangeKind kind) =>
+        OnFileChangedExternally(sender, path, kind);
+
     void ResetForCapture()
     {
         CancelAutoApply();
@@ -1574,6 +1674,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(MarksEnabled));
         Raise(nameof(MarkedOnlyEnabled));
         Raise(nameof(CaptureCanRetry));
+        Raise(nameof(CanReloadFile));
     }
 
 
@@ -1875,6 +1976,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     internal void ResetForLoad()
     {
+        StopFileMonitor();
         CancelAutoApply();
         CaptureFallback.DeleteCopy(_fallbackCopyPath);
         _fallbackCopyPath = null;
@@ -2006,6 +2108,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(TextFilterEnabled));
         Raise(nameof(MarkedOnlyEnabled));
         Raise(nameof(StatsEnabled));
+        Raise(nameof(CanReloadFile));
     }
 
     /// <summary>清除过滤后消息区回到装载完成信息（spec 清除过滤与恢复位置）。</summary>

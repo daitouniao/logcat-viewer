@@ -70,6 +70,8 @@
     <Menu DockPanel.Dock="Top">
       <MenuItem Header="{loc:Loc Key=Menu.File}">
         <MenuItem Header="{loc:Loc Key=Menu.Open}" Click="OnOpenClick" IsEnabled="{Binding OpenEnabled}" />
+        <MenuItem Header="{loc:Loc Key=Menu.ReloadFile}" Click="OnReloadFileClick"
+                  IsEnabled="{Binding CanReloadFile}" InputGesture="F5" />
         <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />
         <Separator />
         <MenuItem Header="{loc:Loc Key=Capture.SaveAs}" Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />

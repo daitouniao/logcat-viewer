@@ -96,6 +96,7 @@ public partial class MainWindow : Window
         Canvas.MarkView = _vm.MarkView;
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
         _vm.ConfirmClearMarks = ConfirmClearMarksAsync;
+        _vm.ConfirmFileChanged = ConfirmFileChangedAsync;
         BuildLogContextMenu();
         _vm.ColumnSetApplied += OnColumnSetApplied;
         DataContext = _vm;
@@ -138,7 +139,7 @@ public partial class MainWindow : Window
         }
         _vm.ScrollRequested += OnScrollRequested;
         _vm.AutoApplyDue += OnAutoApplyDue;
-        Closed += (_, _) => _vm.CancelAutoApply();
+        Closed += (_, _) => _vm.OnWindowClosed();
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         _vm.PropertyChanged += OnStatsWiringChanged;
@@ -968,6 +969,16 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
+        // F5 手动重新加载（design D6）：门控由 CanReloadFile 承载，禁用态无反应不提示
+        if (e.Key == Key.F5 && (e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Alt)) == 0)
+        {
+            if (_vm.CanReloadFile)
+            {
+                await _vm.ReloadCurrentFileAsync();
+            }
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.C && e.KeyModifiers.HasFlag(KeyModifiers.Control))
         {
             await CopySelectionAsync(e);
@@ -1542,6 +1553,49 @@ public partial class MainWindow : Window
 
     async void OnSaveAsClick(object? sender, RoutedEventArgs e) =>
         await _vm.SaveAsAsync(this);
+
+    async void OnReloadFileClick(object? sender, RoutedEventArgs e) =>
+        await _vm.ReloadCurrentFileAsync();
+
+    /// <summary>
+    /// 外部变更确认对话框（design D3）：沿采集清空确认的内联构造模式；文件缺失时换用
+    /// 「已不存在」文案。文案与按钮随运行时语言切换即时刷新。
+    /// </summary>
+    async Task<bool> ConfirmFileChangedAsync(string path, bool missing)
+    {
+        var ok = new Button { Content = _vm.FileChangeConfirmOk, IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = _vm.FileChangeConfirmCancel, IsCancel = true };
+        var dialog = new Window
+        {
+            Title = _vm.FileChangeConfirmTitle,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(20),
+                Spacing = 16,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = string.Format(missing ? _vm.FileChangeMissingText : _vm.FileChangeConfirmText, path),
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { ok, cancel },
+                    },
+                },
+            },
+        };
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(this);
+    }
 
     async void OnRetryCaptureClick(object? sender, RoutedEventArgs e) =>
         await _vm.RetryCaptureRecoveryAsync();
