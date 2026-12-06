@@ -105,13 +105,15 @@ export interface ExportWarning {
   thresholdBytes: number;
 }
 
-/** 导出成功终态结果（spec：目标路径回显 + 最终写出行数 + 目标文件字节数）。 */
+/** 导出成功终态结果（spec：目标路径回显 + 最终写出行数 + 目标文件字节数 + 实际格式与压缩标记）。 */
 export interface ExportResult {
   path: string;
   rows: number;
   bytes: number;
   warnings: ExportWarning[];
   elapsedMs: number;
+  format: 'Text' | 'Csv' | 'Json';
+  gzip: boolean;
 }
 
 const OPEN_TICK_MS = 25;
@@ -887,19 +889,30 @@ export class DocumentManager {
    * 查询结果集导出（mcp/export spec；design D1–D6、D13、D14）。
    *
    * 编排：ensureFresh → openQuery（filter 缺省/空对象传 `{}`——引擎恒等查询
-   * 即全量导出，D3，不套 search 的空条件拒绝口径）→ query_export 受理 →
-   * 立即释放查询句柄（D6：作业持快照，源/查询关闭不影响导出）→ 轮询作业
+   * 即全量导出，D3，不套 search 的空条件拒绝口径）→ 入口选择（D1：`format`
+   * 显式非 `Text`、`columns` 字段出现（含空数组）或 `gzip` 为 true 时走
+   * query_export_with_options，且前置 exportFormats 三态守卫（D2，仅 supported
+   * 放行，不静默退化）；其余走旧 query_export，默认文本路径逐字节一致）→
+   * 受理 → 立即释放查询句柄（D6：作业持快照，源/查询关闭不影响导出）→ 轮询作业
    * 事件至终态（25ms tick，同 OPEN_TICK_MS）→ export_free 兜底（D2：作业
    * 句柄生命周期收敛单次调用，释放即取消等待）。
    *
-   * 终态映射（D4/D5/D14）：done → 成功（路径回显 + 行数 + 字节数 + 警示摘要）；
-   * cancelled → TOOL_CANCELLED（消息含已写出行数）；error → TOOL_FAILED
-   * （消息含失败路径与系统错误）。客户端取消经 AbortSignal → export_cancel
-   * 置位 → 继续轮询至取消终态再返回。受理守卫拒绝（引擎统一 InvalidArg
-   * field=path，宿主不预校验，D4/D13）映射为带路径回显的拒绝消息。
+   * 终态映射（D4/D5/D14）：done → 成功（路径回显 + 行数 + 字节数 + 警示摘要 +
+   * 实际 format/gzip 回显）；cancelled → TOOL_CANCELLED（消息含已写出行数）；
+   * error → TOOL_FAILED（消息含失败路径与系统错误）。客户端取消经 AbortSignal →
+   * export_cancel 置位 → 继续轮询至取消终态再返回。受理守卫拒绝与选项校验
+   * （引擎统一 InvalidArg field=…，宿主不预校验列，D3/D4/D13）按字段归属分流：
+   * format/columns 归选项拒绝，path 归目标路径拒绝并回显路径。
    */
   async export(
-    args: { filter?: Record<string, unknown>; path: string; overwrite: boolean },
+    args: {
+      filter?: Record<string, unknown>;
+      path: string;
+      overwrite: boolean;
+      format?: 'Text' | 'Csv' | 'Json';
+      columns?: string[];
+      gzip?: boolean;
+    },
     ctx: OpenContext = {},
   ): Promise<ExportResult> {
     const started = Date.now();
@@ -910,18 +923,65 @@ export class DocumentManager {
       .catch((error: unknown) => {
         throw normalizeEngineError(error);
       });
+    // 入口选择（D1）：按字段出现判据——`format` 显式非 `Text`、`columns` 字段
+    // 出现（含空数组，交由引擎按空集合拒绝，不得静默落入默认文本路径）或
+    // `gzip` 为 true 时走新入口；其余走旧 queryExport，默认文本路径逐字节一致。
+    const format = args.format;
+    const columns = args.columns;
+    const gzip = args.gzip === true;
+    const structured =
+      (format !== undefined && format !== 'Text') || columns !== undefined || gzip;
     let jobSlot: number | null = null;
     try {
       try {
-        jobSlot = await this.engine.call<number>('queryExport', {
-          querySlot,
-          path: args.path,
-          overwrite: args.overwrite,
-        });
+        if (structured) {
+          // 能力守卫（D2）：与显式编码同款三态口径——仅 `supported` 放行；
+          // 无能力或能力未知一律拒绝，不静默退化为默认文本导出。
+          const capability = await this.engine.call<'supported' | 'unsupported' | 'unknown'>(
+            'exportFormatsCapability',
+          );
+          if (capability !== 'supported') {
+            throw new ToolError(
+              ToolErrorCode.EngineUnavailable,
+              capability === 'unsupported'
+                ? 'Logcore engine does not support structured export options (format/columns/gzip); omit them or update the engine'
+                : 'Unable to confirm logcore engine support for structured export options (format/columns/gzip); omit them or update the engine',
+            );
+          }
+          // 请求 JSON 透传（D3）：显式给出的字段才写入，缺省即引擎默认；
+          // 列白名单等校验全部由引擎按字段归属拒绝。
+          const requestJson = JSON.stringify({
+            path: args.path,
+            overwrite: args.overwrite,
+            ...(format !== undefined ? { format } : {}),
+            ...(columns !== undefined ? { columns } : {}),
+            ...(args.gzip !== undefined ? { gzip: args.gzip } : {}),
+          });
+          jobSlot = await this.engine.call<number>('queryExportWithOptions', {
+            querySlot,
+            requestJson,
+          });
+        } else {
+          jobSlot = await this.engine.call<number>('queryExport', {
+            querySlot,
+            path: args.path,
+            overwrite: args.overwrite,
+          });
+        }
       } catch (error) {
         if (error instanceof ToolError && error.code === ToolErrorCode.Failed) {
-          // 引擎受理守卫一律 InvalidArg(field=path)（不分具体原因，design D4）：
-          // 拒绝消息指明目标路径字段并回显路径，具体原因由调用方自查参数。
+          // 引擎受理守卫与选项校验一律 InvalidArg(field=…)（design D3/D4）：
+          // 按字段归属分流——format/columns 归选项拒绝（保留字段归属，D3），
+          // 其余归既有目标路径拒绝口径并回显路径。
+          const field = error.message.startsWith('Invalid argument: ')
+            ? error.message.slice('Invalid argument: '.length)
+            : '';
+          if (field === 'format' || field === 'columns') {
+            throw new ToolError(
+              ToolErrorCode.Failed,
+              `Export options rejected: ${args.path} (field: ${field})`,
+            );
+          }
           throw new ToolError(
             ToolErrorCode.Failed,
             `Export target rejected: ${args.path} (field: path)`,
@@ -972,6 +1032,8 @@ export class DocumentManager {
                 bytes: typeof event['bytes'] === 'number' ? event['bytes'] : 0,
                 warnings,
                 elapsedMs: Date.now() - started,
+                format: format ?? 'Text',
+                gzip,
               };
             } else if (type === 'cancelled') {
               const written = typeof event['writtenRows'] === 'number' ? event['writtenRows'] : 0;

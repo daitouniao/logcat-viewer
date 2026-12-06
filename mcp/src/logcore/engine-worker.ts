@@ -120,6 +120,11 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
         a['path'] as string,
         a['overwrite'] as boolean,
       );
+    case 'queryExportWithOptions':
+      return binding.queryExportWithOptions(
+        a['querySlot'] as SlotId,
+        a['requestJson'] as string,
+      );
     case 'exportPollEvents':
       return binding.exportPollEvents(a['jobSlot'] as SlotId);
     case 'exportCancel':
@@ -137,6 +142,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
       return binding.encodingOverrideCapability();
     case 'contextWindowCapability':
       return binding.contextWindowCapability();
+    case 'exportFormatsCapability':
+      return binding.exportFormatsCapability();
     case 'shutdown':
       binding.shutdown();
       return null;
