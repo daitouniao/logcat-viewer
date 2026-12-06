@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **page-batch-read-and-row-guard**：Rust UT 842 → **851**（+9，全在 core：`page` 4 条——文件源连续页、稀疏结果集与采集态连续页、采集查询结果集按连续段批量读，逐行内容与既有对照一致；`source_tests` 5 条——每句柄行数上限覆盖隔离、超限装载拒绝、超限采集提升拒绝、失败语义不呈现截断行数且页不可读、正常规模页读取不受守卫影响；cabi 用例数不变）。实测串行 `--workspace` **core 851 + cabi 52**（2 ignored）；主仓 en-US **932** 为 dotnet 口径，本 change 未触 C# / Next / MCP，沿用既有基线未复跑；覆盖率未重采。
+>
 > 2026-12-06 **next-stats-crash-panel**：Next.Tests 479 → **505**（+26：`StatsInteropTests` 3 条——四维聚合 roundtrip、崩溃类别越界拒绝、非法维度拒绝；`StatsQueryTests` 4 条——口径载荷传递与请求形状、全量口径空条件、成功 / 失败路径句柄释放、解析容错；`StatsPanelVmTests` 12 条——维度切换重取、级别字母映射、截断提示、缺失项独立呈现、空态与失败占位重试、latest-wins 丢弃过期结果、口径标注、崩溃清单列与总数、缺失字段留空、类别多选筛选、未知编码呈现原始编码、未知编码不可筛选；`StatsGateTests` 7 条——入口逐态门控、口径版本随过滤生效 / 清除递增、全量与过滤视图定位、无文档定位提示、文档挂载触发口径版本、统计文案键双语在位）。实测 Next.Tests **512/512**（zh 区域全绿；总数含此前归档 change 未及登记的增量，如 next-drag-drop-open 的 5 条）；互操作 roundtrip 前置 cargo build 的 debug dll。MCP 未改动；覆盖率未重采。
 >
 > 2026-12-06 **dlt-full-columns**：DLT 十一列全链路。Rust UT 807 → **842**（+35，全在 core：DLT 规范行/元数据、页布局 v2、十一列列集与八个过滤维度；cabi 用例数不变，仅按 v2 页头/行宽更新断言）；Next.Tests 479 → **500**（+21：页 v2 解码、DLT 列渲染与双语列名、DLT 过滤条件/过滤行对齐、DLT 装载十一列）；MCP 184 → **221**（+37：页解码 v2、行记录 DLT 形状、描述面断言）。实测串行 Rust **core 842 / cabi 52**（2 ignored）、合并后 Next **526/526**（含并行变更 next-stats-crash-panel 的用例）、MCP **221/221**（引擎 e2e 启用）、主仓 en-US **932/932** 全绿；覆盖率未重采。
@@ -786,7 +788,7 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **894/894**（串行，2026-12-06；`--workspace` 口径：core 842 + cabi 52，
+「串行口径 N 条」。本机实测：Rust UT **903/903**（串行，2026-12-06；`--workspace` 口径：core 851 + cabi 52，
 另 2 条 `#[ignore]` 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-06
 随主仓 en-US 全量复跑通过）。
 
