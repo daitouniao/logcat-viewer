@@ -53,6 +53,10 @@ public class LocalizationTests
             "Menu.ExportMarked", "Menu.ExportSelected", "Export.SaveAsTitle", "Export.FileTypeLog",
             "Export.Progress", "Export.Completed", "Export.Cancelled", "Export.Failed",
             "Export.OpenQueryFailed", "Export.NothingToExport", "Status.ExportCancel",
+            "Menu.ExportResultSet", "Export.OptionsTitle", "Export.Format", "Export.Gzip",
+            "Export.Columns", "Export.Ok", "Export.Cancel", "Export.CompletedWithWarnings",
+            "Export.InvalidArg.Path", "Export.InvalidArg.Format", "Export.InvalidArg.Columns",
+            "Export.InvalidArg.Gzip", "Export.FileTypeText", "Export.FileTypeCsv", "Export.FileTypeJson",
         ];
         foreach (var key in keys)
         {

@@ -186,6 +186,34 @@ public sealed class LogcoreQuery : IQueryPageSource, IQueryStatsSource, IDisposa
         }
     }
 
+    /// <summary>
+    /// 发起带选项导出（format / columns / gzip，design D2）：仅 <c>SupportsExportFormats</c>
+    /// 能力成立的引擎可用，旧引擎调用抛 <see cref="NotSupportedException"/>。
+    /// 受理即返，写盘在 core 作业后台线程进行；受理失败抛 <see cref="LogcoreException"/> 且不产生作业。
+    /// </summary>
+    public LogcoreExportJob ExportWithOptions(string path, bool overwrite, LogcoreExportOptions options)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        var exportWithOptions = _native.QueryExportWithOptions
+            ?? throw new NotSupportedException("logcore_query_export_with_options");
+        var text = Marshal.StringToCoTaskMemUTF8(LogcoreExportRequest.Build(path, overwrite, options));
+        try
+        {
+            _gate.Wait();
+            try
+            {
+                var code = exportWithOptions(Handle, text, out var job);
+                LogcoreSource.ThrowIfError(_native, code);
+                return new LogcoreExportJob(_native, job);
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
+        }
+    }
+
     /// <summary>释放查询句柄：幂等；不持有源句柄，无需先关源。</summary>
     public void Free()
     {

@@ -1452,6 +1452,19 @@ public partial class MainWindow : Window
 
     async void OnExportMarkedClick(object? sender, RoutedEventArgs e) => await _vm.ExportMarkedAsync(this);
 
+    /// <summary>
+    /// 导出选项对话框（design D4）：模态居中，产出 null 表示用户取消；旧引擎能力由
+    /// <see cref="MainViewModel.SupportsExportFormats"/> 判定后随请求传入。
+    /// </summary>
+    async Task<ExportOptionsResult?> OpenExportOptionsDialogAsync(ExportOptionsRequest request)
+    {
+        var dialog = new ExportOptionsWindow(request);
+        return await dialog.ShowDialog<ExportOptionsResult?>(this);
+    }
+
+    async void OnExportResultSetClick(object? sender, RoutedEventArgs e) =>
+        await _vm.ExportResultSetAsync(this, OpenExportOptionsDialogAsync);
+
     async void OnExportSelectedClick(object? sender, RoutedEventArgs e)
     {
         if (_selection.IsEmpty || _vm.Provider is not { } provider)

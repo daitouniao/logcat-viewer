@@ -1,0 +1,43 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="clr-namespace:Next.App.Localization;assembly=Next.App"
+        x:Class="Next.App.Views.ExportOptionsWindow"
+        Title="{loc:Loc Key=Export.OptionsTitle}"
+        Width="440" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        CanResize="False" ShowInTaskbar="False">
+
+  <Window.Styles>
+    <Style Selector="TextBlock.SectionTitle">
+      <Setter Property="Margin" Value="0,4,0,4" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="StackPanel.OptionsSection">
+      <Setter Property="Margin" Value="16,4,16,0" />
+    </Style>
+  </Window.Styles>
+
+  <StackPanel Margin="20" Spacing="10">
+    <TextBlock Classes="SectionTitle" Text="{loc:Loc Key=Export.Format}" />
+    <StackPanel x:Name="FormatHost" Margin="16,0,16,0" Spacing="4" />
+
+    <CheckBox x:Name="GzipCheck" Content="{loc:Loc Key=Export.Gzip}" Margin="16,4,16,0" />
+
+    <StackPanel x:Name="ColumnsSection" IsVisible="False">
+      <TextBlock Classes="SectionTitle" Text="{loc:Loc Key=Export.Columns}" />
+      <TextBlock Text="{loc:Loc Key=Export.ColumnsHint}" Margin="16,0,16,4"
+                 TextWrapping="Wrap" Opacity="0.8" />
+      <Border BorderBrush="{DynamicResource Surface.Border}" BorderThickness="1"
+              CornerRadius="4" Padding="8" MaxHeight="220">
+        <ScrollViewer>
+          <StackPanel x:Name="ColumnsHost" Spacing="2" />
+        </ScrollViewer>
+      </Border>
+    </StackPanel>
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,8,0,0">
+      <Button x:Name="OkButton" Content="{loc:Loc Key=Export.Ok}" IsDefault="True" MinWidth="88" />
+      <Button x:Name="CancelButton" Content="{loc:Loc Key=Export.Cancel}" IsCancel="True" MinWidth="88" />
+    </StackPanel>
+  </StackPanel>
+</Window>

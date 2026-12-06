@@ -15,6 +15,17 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-06 **next-export-result-set**：Next UI「导出当前结果集」接入 core 带选项导出
+> （`logcore_query_export_with_options` 可选绑定 + `SupportsExportFormats` 能力标记；选项对话框
+> format/columns/gzip；结果集导出走 core 作业事件轮询）。Next.Tests 595 → **624**（+29：
+> `ResultSetExportInteropTests` 8 条——能力标记、默认文本与旧导出逐字节一致、CSV 列选择 + gzip 往返、
+> 非法列受理拒绝、空结果集 0 字节、runner 完成释放临时查询、取消无产物；`MainViewModelResultSetExportTests`
+> 21 条——结果集门控矩阵（无文档 / 装载 / 采集 / 导出中，不依赖标记与选择）、选项与保存取消零副作用、
+> 旧引擎请求面只含 Text、默认文件名 `_result`/`_filtered` + 格式扩展名 + `.gz`、InvalidArg 字段原因键
+> 映射、导出中过滤 / 打开 / 三导出入口联动门控与终态恢复、取消反馈；另在既有 `LocalizationTests`
+> 键清单登记 19 个导出键双语在位）。实测 Next.Tests **624/624**（zh 区域全绿，wt 内 debug dll）、
+> 主仓 **932/932** 全绿。Rust / MCP 未改动；覆盖率未重采。
+
 > 2026-12-06 **logcore-collect-crash-filter**：采集查询接受崩溃条件，尾部按前瞻窗口延迟判定、定稿（含已排空源）补判。
 > Rust UT 961 → **987**（+26，全在 core：`source_tests` 新增 27 条、删除 1 条旧的「拒绝崩溃条件」断言——3 条接受/空集/越界、
 > 3 条实时崩溃预筛、2 条水位延迟与窗口递增、4 条回填截断/已定稿源/停止后全量、2 条定稿与失败/关闭路径、2 条结果集升序与非崩溃尾部、
