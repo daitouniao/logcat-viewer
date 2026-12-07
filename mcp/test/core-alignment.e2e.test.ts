@@ -11,7 +11,7 @@
  * 样本沿 `mcp/test` 既有惯例以临时 fixture 构造，不引用仓库内固定样本文件。
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -199,31 +199,61 @@ describe('UTF-16 显式编码打开（引擎端到端）', () => {
 
 describe('list 元信息携带引擎源描述（引擎端到端）', () => {
   it('logcat 文档元信息含六列、装载模式与源路径', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    // OneShot 依赖 sidecar(.lcs) 已落盘，而落盘在引擎后台线程进行、与进程终止
+    // 存在竞态（CI 上曾偶发未落盘而报 Progressive）：先预热并轮询确认落盘再断言。
+    const cacheDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-meta-cache-'));
     try {
-      await initialize(server, 1);
-      const opened = await callTool(server, 2, 'list', { path: fixturePath });
-      assert.ok(!opened.isError);
-      const doc = (opened.structuredContent["docs"] as Array<Record<string, unknown>>)[0]!;
+      const warmup = startServer({
+        LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+        LOGCAT_MCP_CACHE_DIR: cacheDir,
+      });
+      try {
+        await initialize(warmup, 1);
+        const warmed = await callTool(warmup, 2, 'list', { path: fixturePath });
+        assert.ok(!warmed.isError, '预热打开夹具文档应成功');
+        const deadline = Date.now() + 10000;
+        while (
+          !existsSync(cacheDir) ||
+          !readdirSync(cacheDir).some((name) => name.endsWith('.lcs'))
+        ) {
+          if (Date.now() > deadline) assert.fail('预热 sidecar 未在时限内落盘');
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      } finally {
+        warmup.kill();
+      }
 
-      assert.equal(doc['format'], 'Logcat');
-      const columns = doc['columns'] as Array<Record<string, unknown>>;
-      assert.deepEqual(
-        columns.map((column) => column['id']),
-        ['time', 'level', 'pid', 'tid', 'tag', 'message'],
-        'logcat 六列按引擎声明顺序输出',
-      );
-      assert.ok(
-        columns.every(
-          (column) =>
-            typeof column['labelKey'] === 'string' && typeof column['width'] === 'number',
-        ),
-        '每列携带 labelKey 与 width',
-      );
-      assert.equal(doc['loadMode'], 'OneShot');
-      assert.equal(doc['sourcePath'], fixturePath);
+      const server = startServer({
+        LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+        LOGCAT_MCP_CACHE_DIR: cacheDir,
+      });
+      try {
+        await initialize(server, 1);
+        const opened = await callTool(server, 2, 'list', { path: fixturePath });
+        assert.ok(!opened.isError);
+        const doc = (opened.structuredContent["docs"] as Array<Record<string, unknown>>)[0]!;
+
+        assert.equal(doc['format'], 'Logcat');
+        const columns = doc['columns'] as Array<Record<string, unknown>>;
+        assert.deepEqual(
+          columns.map((column) => column['id']),
+          ['time', 'level', 'pid', 'tid', 'tag', 'message'],
+          'logcat 六列按引擎声明顺序输出',
+        );
+        assert.ok(
+          columns.every(
+            (column) =>
+              typeof column['labelKey'] === 'string' && typeof column['width'] === 'number',
+          ),
+          '每列携带 labelKey 与 width',
+        );
+        assert.equal(doc['loadMode'], 'OneShot');
+        assert.equal(doc['sourcePath'], fixturePath);
+      } finally {
+        server.kill();
+      }
     } finally {
-      server.kill();
+      rmSync(cacheDir, { recursive: true, force: true });
     }
   });
 });
