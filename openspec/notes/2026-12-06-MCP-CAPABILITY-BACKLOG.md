@@ -1,6 +1,6 @@
 # MCP 服务端可扩展功能盘点
 
-- 状态：待评审（探索结论，不含实施）；**2026-12-06 晚按 master @ `7c9097b` 二次复核**
+- 状态：待评审（探索结论，不含实施）；**2026-12-06 晚按 master @ `7c9097b` 二次复核**；**2026-12-07 增补：C9 文件代理方向拍板（MCP 复用 UI 设置存储），与 UI 线 A13 同一 change 批次交付，见 `2026-12-07-FILE-PROXY-ADOPTION.md`**
 - 日期：2026-12-06
 - 关联：无在途 change（`mcp-crash-stats`、`mcp-tool-schema-surface`、`mcp-engine-host-parity` 均已归档）；笔记 `2026-12-05-MCP-DIRECTIONS.md`（M1–M19 原始方向）、`2026-12-05-RUST-CORE-DIRECTIONS.md`（core R 编号与依赖）、`2026-12-06-NEXT-ALIGNMENT-GAP.md`（UI 线差距，对照口径）
 - 验收结论：不适用（只做功能盘点与归属划分，不实施）
@@ -20,7 +20,7 @@
 - **显式编码**已落地（随 `logcore-encoding-detection`）：`list` 支持 `encoding`（Utf8/Gbk）入参，前置能力探测，不支持/无法确认时 `TOOL_ENGINE_UNAVAILABLE` 拒绝，不静默退化。
 - 剩余可扩展项分三类：A 类 MCP 侧无阻塞可做；B 类已全部归档（勿重复立项）；C 类依赖 core 原语落地或宿主接入。另有一组**既有决策明确排除**的方向（见 §5）。
 
-**优先建议**：C3 导出形态接入（core `export_with_options` 已导出未绑）与 A1 timeRange 描述是当前最高杠杆；A 批低成本卫生项（list 元信息、错误映射残余、close 工具、health 自述）可打包；其余 C 批按 core 排期跟进。
+**优先建议**（2026-12-07 修订）：原最高杠杆的 C3 导出形态与 A1 timeRange 已分别由 `mcp-export-formats`、`mcp-core-alignment` 落地（均 2026-12-06 归档，§1/§2 相关行的缺口描述以归档记录为准）；当前优先 = **C9 文件代理（随 UI 线 A13 同一 change）**，其次 A 批卫生项打包。
 
 ## 1 现状盘点（按工具）
 
@@ -74,6 +74,7 @@
 | ~~C6~~ | ~~崩溃上下文原语直出~~ | **已落地**（`logcore-crash-context` 归档，`context` 工具已接原语 + 能力守卫回退） | — | 无后续项 |
 | C7 | 目录 / 多文件扫描 API | core R21 | 大 | 注意：跨文件聚合与多源时间对齐**已被否决**（§5）；本项仅指目录列举/单文件选择，是否放开需产品再议 |
 | C8 | 错误聚类 / 指纹归并工具（同源崩溃归并） | core 聚类原语（BACKLOG-ERROR-CLUSTERING） | 中-大 | 长期方向，首发不做 |
+| C9 | MCP 接入文件代理：`list` 打开请求透传用户代理配置（mode + proxy 节真实值），不可直读/非文本文件按引擎判定走 ProxySpool | **已拍板（2026-12-07）**：复用 UI（next）的设置存储，MCP 不自建设置面；与 UI 线 A13 **同一 change 批次交付**（core 若需修改也并入该 change）；core JSON 面已通（`manager.ts` 已传 mode+proxy 占位） | 小-中 | 待 design：设置文件发现机制（`next-settings.json` 在 next 持久化根，MCP 进程需路径发现约定——env/config 指定 vs 共享固定位置）；顺带修 `manager.ts` 硬编码 Auto + 假代理（与 C# `LogFileLoader` 同源问题）；部署沿 AGENTS §2.7 |
 
 ## 5 明确不在 MCP 范围（既有决策，记录以免重复提案）
 
