@@ -3,4 +3,4 @@ resolver = "2"
 members = ["crates/core", "crates/cabi", "crates/cli"]
 
 [workspace.package]
-version = "0.1.9-pre1"
+version = "0.2.0"
