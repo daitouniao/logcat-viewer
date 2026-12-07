@@ -1,5 +1,6 @@
 //! 合成 `.dlt` 生成器（design D13，仅测试）：已知答案覆盖六类参数、控制报文、
-//! non-verbose、层序组合（有无 Extra/UEH/MSBF/WTMS）、损坏记录。
+//! non-verbose、层序组合（有无 Extra/UEH/MSBF/WTMS）、损坏记录，以及辅助信息位
+//! 组合（TRAI/VARI/FIXP/ARAY/STRU）与非常规 TYLE 宽度用例。
 //! 与采集样本 `sample_gen.rs` 分立。v1 标准头 len 为 u16，超长记录物理不可达
 //! （design D16），超长触发路径以逻辑单测直测，不在此造样本。
 
@@ -118,6 +119,71 @@ pub fn raw_param(bytes: &[u8], msbf: bool) -> Vec<u8> {
     out
 }
 
+/// 参数：TRAI（跟踪信息，TypeInfo + u16 长度 + 内容）。官方 TypeInfo：TRAI=0x2000。
+pub fn trai_param(bytes: &[u8], msbf: bool) -> Vec<u8> {
+    let mut out = param_word(0x0000_2000, msbf);
+    if msbf {
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    } else {
+        out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// 参数：VARI（变量信息位）与基本类型同置（官方 TypeInfo：VARI=0x800）。
+/// 官方 qdltargument 口径：VARI 置位时先读 u16 名长 + 名；数值类（SINT/UINT/FLOA）
+/// 再读 u16 单位长 + 单位；STRG/BOOL/RAWD 无单位字段。附加字段后接基本类型数据。
+pub fn vari_param(ti_base: u32, name: &str, unit: Option<&str>, data: &[u8], msbf: bool) -> Vec<u8> {
+    let mut out = param_word(ti_base | 0x0000_0800, msbf);
+    let push_len_prefixed = |out: &mut Vec<u8>, b: &[u8], msbf: bool| {
+        if msbf {
+            out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        }
+        out.extend_from_slice(b);
+    };
+    push_len_prefixed(&mut out, name.as_bytes(), msbf);
+    if let Some(u) = unit {
+        push_len_prefixed(&mut out, u.as_bytes(), msbf);
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+/// 参数：FIXP（定点标志位）与 SINT 同置（官方 TypeInfo：FIXP=0x1000）。
+/// 官方口径：先消费定点描述字段（TYLE 1/2/3 号 4 字节、4 号 8 字节、5 号 16 字节），
+/// 再读数值本体。bits=8/16/32 → 4 字节描述；bits=64 → 8 字节。
+pub fn fixp_sint_param(v: i64, bits: u32, msbf: bool) -> Vec<u8> {
+    let tyle = match bits {
+        8 => 0x1u32,
+        16 => 0x2,
+        32 => 0x3,
+        64 => 0x4,
+        _ => unreachable!("gen: 不支持的位宽"),
+    };
+    let ti = 0x0000_0020 | 0x0000_1000 | tyle;
+    let mut out = param_word(ti, msbf);
+    let desc_len: usize = if bits == 64 { 8 } else { 4 };
+    out.extend_from_slice(&vec![0u8; desc_len]);
+    let nb = (bits / 8) as usize;
+    let mut b = v.to_le_bytes()[..nb].to_vec();
+    if msbf {
+        b = v.to_be_bytes()[8 - nb..].to_vec();
+    }
+    out.extend_from_slice(&b);
+    out
+}
+
+/// 原始参数：给定 TypeInfo 字与数据字节（不解释），用于多类型位组合、
+/// 非常规 TYLE 宽度与损坏类（无类型位 / 仅辅助位 / TYLE 非法）用例。
+pub fn raw_ti_param(ti: u32, data: &[u8], msbf: bool) -> Vec<u8> {
+    let mut out = param_word(ti, msbf);
+    out.extend_from_slice(data);
+    out
+}
+
 fn param_word(ti: u32, msbf: bool) -> Vec<u8> {
     (if msbf { ti.to_be_bytes() } else { ti.to_le_bytes() }).to_vec()
 }
@@ -179,7 +245,7 @@ pub fn record(
 
 const STD: usize = 4; // 标准头 htyp + mcnt + len
 
-/// verbose 日志记录便捷构造（无 Extra）。
+/// verbose 日志记录便捷构造（无 Extra，MSBF=0 小端）。
 pub fn log_record(
     seconds: u32,
     micros: i32,
@@ -192,8 +258,26 @@ pub fn log_record(
     params: &[u8],
     noar: u8,
 ) -> Vec<u8> {
+    log_record_ex(seconds, micros, mcnt, false, mstp, mtin, verbose, apid, ctid, params, noar)
+}
+
+/// verbose 日志记录便捷构造（无 Extra，MSBF 可选——大端层序用例用）。
+#[allow(clippy::too_many_arguments)]
+pub fn log_record_ex(
+    seconds: u32,
+    micros: i32,
+    mcnt: u8,
+    msbf: bool,
+    mstp: u8,
+    mtin: u8,
+    verbose: bool,
+    apid: &str,
+    ctid: &str,
+    params: &[u8],
+    noar: u8,
+) -> Vec<u8> {
     let msin = (verbose as u8) | (mstp << 1) | (mtin << 5);
-    record(seconds, micros, "ECU1", mcnt, false, None, None, None, Some((msin, noar, apid, ctid)), params)
+    record(seconds, micros, "ECU1", mcnt, msbf, None, None, None, Some((msin, noar, apid, ctid)), params)
 }
 
 /// 控制记录便捷构造。
@@ -271,5 +355,34 @@ mod tests {
         assert_eq!(&floa_param(1.0, 64, false)[..4], &0x0000_0084u32.to_le_bytes());
         assert_eq!(&bool_param(true)[..4], &0x0000_0010u32.to_le_bytes());
         assert_eq!(&raw_param(&[0xab], false)[..4], &0x0000_0400u32.to_le_bytes());
+    }
+
+    #[test]
+    fn gen_aux_bits_layout() {
+        // 辅助位组合 TypeInfo 与官方 AUTOSAR 位标志对齐（TRAI=0x2000 VARI=0x800 FIXP=0x1000
+        // ARAY=0x100 STRU=0x4000）
+        assert_eq!(&trai_param(b"t", false)[..4], &0x0000_2000u32.to_le_bytes());
+        // VARI+STRG：名长 + 名 + 数据（STRG 数据含 u16 长度前缀 + "abc"）
+        let v = vari_param(0x0000_0200, "nm", None, &[0x03, 0x00, 0x61, 0x62, 0x63], false);
+        assert_eq!(&v[..4], &0x0000_0A00u32.to_le_bytes());
+        assert_eq!(&v[4..6], &2u16.to_le_bytes()); // 名长
+        assert_eq!(&v[6..8], b"nm");
+        assert_eq!(&v[8..], &[0x03, 0x00, 0x61, 0x62, 0x63]);
+        // VARI+SINT32+单位：名 + 单位 + 4 字节数据
+        let v2 = vari_param(0x0000_0023, "v", Some("u"), &1i32.to_le_bytes(), false);
+        assert_eq!(&v2[..4], &0x0000_0823u32.to_le_bytes());
+        assert_eq!(&v2[4..6], &1u16.to_le_bytes());
+        assert_eq!(&v2[6..7], b"v");
+        assert_eq!(&v2[7..9], &1u16.to_le_bytes());
+        assert_eq!(&v2[9..10], b"u");
+        assert_eq!(&v2[10..], &1i32.to_le_bytes());
+        // FIXP+SINT32：4 字节描述字段 + 4 字节数据
+        let f = fixp_sint_param(-7, 32, false);
+        assert_eq!(&f[..4], &0x0000_1023u32.to_le_bytes());
+        assert_eq!(&f[4..8], &[0u8; 4]);
+        assert_eq!(&f[8..], &(-7i32).to_le_bytes());
+        // 原始 TI 字：ARAY|SINT32 与 STRG|UINT32 多类型位组合
+        assert_eq!(&raw_ti_param(0x0000_0123, &[9], false)[..4], &0x0000_0123u32.to_le_bytes());
+        assert_eq!(&raw_ti_param(0x0000_0240, &[1, 0, b'x'], false)[..4], &0x0000_0240u32.to_le_bytes());
     }
 }
