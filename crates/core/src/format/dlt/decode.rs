@@ -248,9 +248,16 @@ fn extra_bytes(htyp: u8) -> usize {
     n
 }
 
-/// verbose 参数逐个解析（design D10）：TypeInfo 按官方 AUTOSAR 位标志识别六类已知类型；
-/// 未知类型或辅助结构位把剩余 payload 全部按十六进制降级呈现并停止后续参数（MUST NOT 判损坏）；
-/// 参数字节不足（层序不可信）返回 `None`。
+/// verbose 参数逐个解析（design D1/D2/D4/D6，严格对齐官方
+/// dlt-viewer `dlt_common.c::dlt_message_argument_print` 的 if 链口径）：
+/// 基本类型按官方优先序分派（STRG > BOOL > SINT|UINT > FLOA > RAWD > TRAI），
+/// 多类型位置位取首个命中分支；ARAY/STRU 位被官方忽略，此处同样掩掉不参与分派；
+/// VARI 附加字段（u16 名长 + 名，数值类再 u16 单位长 + 单位）被消费不进正文
+/// （TRAI 分支官方无 VARI 处理，其附加字段字节按 TRAI 长度语义处理）；FIXP 仅整数
+/// 分支消费定点描述字段（TYLE 1/2/3 号 4 字节、4 号 8 字节、5 号 16 字节）后照常解析。
+/// 无法按官方口径解析时返回 `None` 判损坏重同步（design D4），涵盖：无基本类型位命中
+/// （含仅辅助位置位与 FIXP 单独置位）、TYLE 宽度声明非法、参数数据字节不足、附加字段
+/// 字节不足、Noar 声明个数超出 payload 实际可解析参数个数。
 fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<String>) -> Option<()> {
     let mut rest = payload;
     for _ in 0..noar {
@@ -259,32 +266,28 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
         }
         let ti = read_u32(rest, msbf);
         rest = &rest[4..];
-        // 官方 AUTOSAR TypeInfo 为独立位标志（对照 dlt-daemon dlt_protocol.h）：
-        // BOOL=0x10 SINT=0x20 UINT=0x40 FLOA=0x80 STRG=0x200 RAWD=0x400，定长类型
-        // 数据宽度在 TYPE 低四位（1/2/3/4/5 → 1/2/4/8/16 字节）；SCOD 位（0x38000）
-        // 与类型位不重叠，直接忽略（dlt-daemon UTF8 字符串即 STRG|SCOD_UTF8=0x8200）；
-        // 辅助结构位 ARAY=0x100 VARI=0x800 FIXP=0x1000 TRAI=0x2000 STRU=0x4000 任一
-        // 置位时 TI 与数据间存在本代不解析的附加字段，按未识别降级（防误析、不判损坏）。
-        const AUX_BITS: u32 = 0x100 | 0x800 | 0x1000 | 0x2000 | 0x4000;
-        const TYPE_BITS: u32 = 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400;
-        let type_bits = ti & TYPE_BITS;
-        if ti & AUX_BITS != 0 || type_bits == 0 || type_bits & (type_bits - 1) != 0 {
-            // 未识别（design D10）：剩余全部按十六进制呈现，停止后续参数
-            out.push(hex_string(rest));
-            break;
+
+        // 官方 AUTOSAR TypeInfo 位标志（dlt_protocol.h）：BOOL=0x10 SINT=0x20 UINT=0x40
+        // FLOA=0x80 STRG=0x200 RAWD=0x400 TRAI=0x2000；定长类型数据宽度在 TYPE 低四位
+        // （TYLE 1/2/3/4/5 → 1/2/4/8/16 字节）。SCOD 位（0x38000）与类型位不重叠且
+        // 不影响长度语义，直接忽略（dlt-daemon UTF8 字符串即 STRG|SCOD_UTF8=0x8200）。
+        // ARAY=0x100 STRU=0x4000 官方无分支处理，掩掉忽略。
+
+        // VARI=0x800：字符串/布尔/整数/浮点/原始字节先消费变量名（u16 长度 + 字节），
+        // 数值类再消费单位（u16 长度 + 字节）；TRAI 不消费（官方 TRAI 分支无 VARI 处理）。
+        if ti & 0x800 != 0 && ti & 0x2000 == 0 {
+            rest = consume_len_prefixed(rest, msbf)?;
+            if ti & (0x20 | 0x40 | 0x80) != 0 {
+                rest = consume_len_prefixed(rest, msbf)?;
+            }
         }
-        match type_bits {
-            0x200 => {
+
+        // 附加字段消费完毕后至少要有本参数的数据起点；后续分支按数据量自行校验
+        match ti {
+            t if t & 0x200 != 0 => {
                 // STRG：u16 长度 + 字符串
-                if rest.len() < 2 {
-                    return None;
-                }
-                let slen = read_u16(rest, msbf) as usize;
-                rest = &rest[2..];
-                if rest.len() < slen {
-                    return None;
-                }
-                let mut s = &rest[..slen];
+                let slen = read_len_prefix(&mut rest, msbf)?;
+                let mut s = take_bytes(&mut rest, slen)?;
                 // UTF-8 编码字符串可能带 BOM（SCOD=UTF8）
                 if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
                     s = &s[3..];
@@ -292,101 +295,180 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
                 // 声明长度含终止符：剥除尾部连续 NUL（中间 NUL 与换行不动）
                 let s = String::from_utf8_lossy(s).trim_end_matches('\0').to_string();
                 out.push(s);
-                rest = &rest[slen..];
             }
-            0x400 => {
-                // RAWD：u16 长度 + 原始字节
-                if rest.len() < 2 {
-                    return None;
-                }
-                let rlen = read_u16(rest, msbf) as usize;
-                rest = &rest[2..];
-                if rest.len() < rlen {
-                    return None;
-                }
-                out.push(hex_string(&rest[..rlen]));
-                rest = &rest[rlen..];
-            }
-            t @ (0x20 | 0x40) => {
-                // SINT / UINT：数据宽度在 TYPE 低四位
-                let size = match ti & 0x0F {
-                    1 => 1,
-                    2 => 2,
-                    3 => 4,
-                    4 => 8,
-                    5 => 16,
-                    _ => {
-                        // 宽度声明非法：按未知类型降级（不判损坏）
-                        out.push(hex_string(rest));
-                        break;
-                    }
-                };
-                if rest.len() < size {
-                    return None;
-                }
-                let bytes = &rest[..size];
-                rest = &rest[size..];
-                let text = match t {
-                    0x20 => match size {
-                        1 => (bytes[0] as i8).to_string(),
-                        2 => i16::from_le_bytes([bytes[0], bytes[1]]).to_string(),
-                        4 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-                            .to_string(),
-                        8 => i64::from_le_bytes(try_into8(bytes)).to_string(),
-                        _ => i128::from_le_bytes(try_into16(bytes)).to_string(),
-                    },
-                    _ => {
-                        let mut v: u128 = 0;
-                        // MSBF 位只影响多字节参数的端序
-                        if msbf {
-                            for b in bytes {
-                                v = (v << 8) | *b as u128;
-                            }
-                        } else {
-                            for (i, b) in bytes.iter().enumerate() {
-                                v |= (*b as u128) << (8 * i);
-                            }
-                        }
-                        v.to_string()
-                    }
-                };
-                out.push(text);
-            }
-            0x80 => {
-                // FLOA：数据宽度在 TYPE 低四位
-                let size = match ti & 0x0F {
-                    3 => 4,
-                    4 => 8,
-                    _ => {
-                        out.push(hex_string(rest));
-                        break;
-                    }
-                };
-                if rest.len() < size {
-                    return None;
-                }
-                let bytes = &rest[..size];
-                rest = &rest[size..];
-                if size == 4 {
-                    let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                    out.push(format_float(v as f64));
-                } else {
-                    let v = f64::from_le_bytes(try_into8(bytes));
-                    out.push(format_float(v));
-                }
-            }
-            _ => {
-                // 前置检查保证此处只剩 BOOL：固定 1 字节
+            t if t & 0x10 != 0 => {
+                // BOOL：固定 1 字节
                 if rest.is_empty() {
                     return None;
                 }
                 out.push(if rest[0] != 0 { "true" } else { "false" }.to_string());
                 rest = &rest[1..];
             }
+            t if t & (0x20 | 0x40) != 0 => {
+                // SINT / UINT：数据宽度在 TYPE 低四位；SINT 位优先（官方 if 链先判 SINT）
+                let size = match ti & 0x0F {
+                    1 => 1,
+                    2 => 2,
+                    3 => 4,
+                    4 => 8,
+                    5 => 16,
+                    // TYLE 声明非法（0/6/7 号）：判损坏（design D4，官方宽度分支同败）
+                    _ => return None,
+                };
+                // FIXP=0x1000 仅整数分支：先消费定点描述字段（官方同口径）
+                if ti & 0x1000 != 0 {
+                    let desc_len = match ti & 0x0F {
+                        4 => 8,
+                        5 => 16,
+                        _ => 4,
+                    };
+                    take_bytes(&mut rest, desc_len)?;
+                }
+                let bytes = take_bytes(&mut rest, size)?;
+                // TYLE 5 号（128bit）按原始字节十六进制呈现（spec 定稿口径）
+                if size == 16 {
+                    out.push(hex_string(bytes));
+                    continue;
+                }
+                let text = if t & 0x20 != 0 {
+                    // SINT：端序随标准头 MSBF（design D6，与官方 DLT_ENDIAN_GET 一致）
+                    match size {
+                        1 => (bytes[0] as i8).to_string(),
+                        2 => {
+                            let v = if msbf {
+                                i16::from_be_bytes([bytes[0], bytes[1]])
+                            } else {
+                                i16::from_le_bytes([bytes[0], bytes[1]])
+                            };
+                            v.to_string()
+                        }
+                        4 => {
+                            let v = if msbf {
+                                i32::from_be_bytes(try_into4(bytes))
+                            } else {
+                                i32::from_le_bytes(try_into4(bytes))
+                            };
+                            v.to_string()
+                        }
+                        8 => {
+                            let v = if msbf {
+                                i64::from_be_bytes(try_into8(bytes))
+                            } else {
+                                i64::from_le_bytes(try_into8(bytes))
+                            };
+                            v.to_string()
+                        }
+                        _ => {
+                            let v = if msbf {
+                                i128::from_be_bytes(try_into16(bytes))
+                            } else {
+                                i128::from_le_bytes(try_into16(bytes))
+                            };
+                            v.to_string()
+                        }
+                    }
+                } else {
+                    let mut v: u128 = 0;
+                    if msbf {
+                        for b in bytes {
+                            v = (v << 8) | *b as u128;
+                        }
+                    } else {
+                        for (i, b) in bytes.iter().enumerate() {
+                            v |= (*b as u128) << (8 * i);
+                        }
+                    }
+                    v.to_string()
+                };
+                out.push(text);
+            }
+            t if t & 0x80 != 0 => {
+                // FLOA：32/64bit 解析为浮点文本，1/2/5 号按对应宽度原始字节 hex 呈现
+                let size = match ti & 0x0F {
+                    1 => 1,
+                    2 => 2,
+                    3 => 4,
+                    4 => 8,
+                    5 => 16,
+                    _ => return None, // TYLE 0/6/7 非法：判损坏
+                };
+                let bytes = take_bytes(&mut rest, size)?;
+                match size {
+                    4 => {
+                        let v = if msbf {
+                            f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                        } else {
+                            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                        };
+                        out.push(format_float(v as f64));
+                    }
+                    8 => {
+                        let v = if msbf {
+                            f64::from_be_bytes(try_into8(bytes))
+                        } else {
+                            f64::from_le_bytes(try_into8(bytes))
+                        };
+                        out.push(format_float(v));
+                    }
+                    _ => out.push(hex_string(bytes)),
+                }
+            }
+            t if t & 0x400 != 0 => {
+                // RAWD：u16 长度 + 原始字节
+                let rlen = read_len_prefix(&mut rest, msbf)?;
+                let b = take_bytes(&mut rest, rlen)?;
+                out.push(hex_string(b));
+            }
+            t if t & 0x2000 != 0 => {
+                // TRAI：u16 长度 + 文本直读（官方 DLT_MSG_READ_STRING 口径；
+                // VARI 位按上方条件已被跳过，附加字段字节由本长度语义消费）
+                let tlen = read_len_prefix(&mut rest, msbf)?;
+                let s = take_bytes(&mut rest, tlen)?;
+                let text = String::from_utf8_lossy(s).trim_end_matches('\0').to_string();
+                out.push(text);
+            }
+            // 无基本类型位命中（含仅辅助位置位与 FIXP 单独置位）：判损坏（design D4）
+            _ => return None,
         }
     }
-    // noar 声明数超出实际参数量时按实际呈现（不判损坏，剩余已消费）
     Some(())
+}
+
+/// 消费一个 u16 长度前缀 + 其声明的字节（VARI 名/单位、STRG、RAWD、TRAI 共用）。
+fn read_len_prefix<'a>(rest: &mut &'a [u8], msbf: bool) -> Option<usize> {
+    if rest.len() < 2 {
+        return None;
+    }
+    let n = read_u16(rest, msbf) as usize;
+    *rest = &rest[2..];
+    Some(n)
+}
+
+fn consume_len_prefixed(mut rest: &[u8], msbf: bool) -> Option<&[u8]> {
+    if rest.len() < 2 {
+        return None;
+    }
+    let n = read_u16(rest, msbf) as usize;
+    rest = &rest[2..];
+    if rest.len() < n {
+        return None;
+    }
+    Some(&rest[n..])
+}
+
+fn take_bytes<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    if rest.len() < n {
+        return None;
+    }
+    let b = &rest[..n];
+    *rest = &rest[n..];
+    Some(b)
+}
+
+fn try_into4(b: &[u8]) -> [u8; 4] {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[..4]);
+    a
 }
 
 fn try_into8(b: &[u8]) -> [u8; 8] {

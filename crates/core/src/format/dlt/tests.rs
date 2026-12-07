@@ -116,19 +116,170 @@ fn decode_payload_dispatch_all_types() {
 }
 
 #[test]
-fn decode_unknown_param_type_degrades_to_hex() {
-    // design D10：未知类型按 raw 呈现十六进制，MUST NOT 判损坏。
-    // 0x0000_0800 = 官方 VARI 辅助位：TI 与数据间存在本代不解析的附加字段 → 降级
+fn decode_trai_text_param_and_continues() {
+    // spec「跟踪信息参数按文本呈现」：TRAI = u16 长度 + 文本直读，不停止后续参数
     let mut params = Vec::new();
-    params.extend(gen::uint_param(1, 8, false));
-    params.extend(0x0000_0800u32.to_le_bytes()); // VARI 辅助位：本代不支持
-    params.extend_from_slice(&[0xaa, 0xbb]);
-    params.extend(gen::uint_param(2, 8, false)); // 未知类型后的参数被并入降级 hex
-    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 3);
+    params.extend(gen::trai_param(b"trace-01", false));
+    params.extend(gen::uint_param(2, 8, false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 2);
     let (out, stats) = decode_all(&rec, 256);
-    assert_eq!(stats, DecodeStats::default(), "未知类型不判损坏");
-    // 未知类型后的剩余 payload（含被并入的后续参数编码 TI=0x41）整体 hex，如实降级
-    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [3] [A] [B] [log] [info] 1 aa bb 41 00 00 00 02");
+    assert_eq!(stats, DecodeStats::default(), "TRAI 可解析，不判损坏");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [2] [A] [B] [log] [info] trace-01 2");
+}
+
+#[test]
+fn decode_vari_extra_fields_consumed() {
+    // spec「变量信息附加字段被消费」：附加字段不进正文，基本类型照常解析，后续参数照常
+    // VARI+STRG：名 + u16 数据长 + "abc"
+    let mut params = Vec::new();
+    params.extend(gen::vari_param(0x0000_0200, "name", None, &[0x03, 0x00, b'a', b'b', b'c'], false));
+    params.extend(gen::uint_param(9, 8, false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 2);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [2] [A] [B] [log] [info] abc 9");
+    // VARI+SINT（数值类：名 + 单位 + 数据）
+    let mut params = Vec::new();
+    params.extend(gen::vari_param(0x0000_0021, "rpm", Some("u"), &[0xFB], false)); // -5 i8
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] -5");
+    // VARI+BOOL：布尔只消费名，无单位字段
+    let mut params = Vec::new();
+    params.extend(gen::vari_param(0x0000_0010, "flag", None, &[0x01], false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] true");
+    // VARI+RAWD：名 + u16 数据长 + 原始字节 hex
+    let mut params = Vec::new();
+    params.extend(gen::vari_param(0x0000_0400, "raw", None, &[0x02, 0x00, 0xde, 0xad], false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 1);
+    let (out, _) = decode_all(&rec, 256);
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] de ad");
+}
+
+#[test]
+fn decode_vari_on_trai_ignored() {
+    // spec：TRAI MUST NOT 消费变量信息附加字段——附加字段字节按跟踪信息长度语义处理
+    // TI=TRAI|VARI（0x2800）：数据区首个 u16（实为名长）被当作 TRAI 长度，名字节进入文本
+    let mut params = Vec::new();
+    // 名 "nm"（名长=2）+ "xy"（假装是数据剩余）：TRAI 读 len=2 → 文本 "nm"
+    params.extend(gen::vari_param(0x0000_2000, "nm", None, &[b'x', b'y'], false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 1);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default(), "VARI+TRAI 按 TRAI 分支解析，不判损坏");
+    // 名长 u16=0x0002 被读作 TRAI 长度；名 "nm" 被当作内容 → 正文 "nm"；"xy" 留作剩余
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] nm");
+}
+
+#[test]
+fn decode_aray_stru_flags_ignored() {
+    // spec「数组与结构体标志位被忽略」：ARAY|SINT32=0x123、STRU|UINT32=0x442 按基本类型解析
+    let mut params = Vec::new();
+    params.extend(gen::raw_ti_param(0x0000_0123, &(-3i32).to_le_bytes(), false));
+    params.extend(gen::raw_ti_param(0x0000_0442, &7u32.to_le_bytes(), false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 2);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default(), "ARAY/STRU 位不判损坏不降级");
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [2] [A] [B] [log] [info] -3 7");
+}
+
+#[test]
+fn decode_multi_type_bits_priority_strg() {
+    // spec「多类型位置位取优先序命中分支」：STRG|UINT32=0x240 → 按 STRG 解析
+    let mut params = Vec::new();
+    params.extend(gen::raw_ti_param(0x0000_0240, &[0x01, 0x00, b'Z'], false)); // len=1 + "Z"
+    params.extend(gen::uint_param(4, 8, false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 2);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [2] [A] [B] [log] [info] Z 4");
+}
+
+#[test]
+fn decode_fixp_sint_consumed() {
+    // spec「定点描述字段被消费后数值照常解析」：FIXP|SINT32=0x1023 → 4 字节描述 + 数值
+    let mut params = Vec::new();
+    params.extend(gen::fixp_sint_param(-7, 32, false));
+    params.extend(gen::uint_param(1, 8, false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 2);
+    let (out, stats) = decode_all(&rec, 256);
+    eprintln!("FIXP DBG rec={:02x?} out={:?} stats={:?}", &rec[16..], out, stats);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [2] [A] [B] [log] [info] -7 1");
+}
+
+#[test]
+fn decode_msbf_sint_floa_big_endian() {
+    // spec「有符号整数与浮点按 MSBF 端序解析」：MSBF=1 时大端正确，MUST NOT 按小端误读
+    let mut params = Vec::new();
+    params.extend(gen::sint_param(-2, 32, true)); // ff ff ff fe（BE）
+    params.extend(gen::floa_param(1.5, 32, true)); // 3f c0 00 00（BE）
+    params.extend(gen::floa_param(2.5, 64, true));
+    params.extend(gen::uint_param(0x0102_0304, 32, true));
+    let rec = gen::log_record_ex(0, 0, 1, true, 0, 4, true, "A", "B", &params, 4);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000000 [ECU1] [-] [1] [4] [A] [B] [log] [info] -2 1.5 2.5 16909060");
+}
+
+#[test]
+fn decode_numeric_odd_width_hex() {
+    // spec「未识别参数类型降级为十六进制」重写语义：非常规 TYLE 宽度按对应宽度 hex 呈现
+    // FLOA 1/2/5 号（1/2/16 字节）、SINT/UINT 5 号（16 字节）→ hex，不判损坏，解码继续
+    let mut params = Vec::new();
+    params.extend(gen::raw_ti_param(0x0000_0081, &[0xaa], false)); // FLOA tyle1
+    params.extend(gen::raw_ti_param(0x0000_0082, &[0xbb, 0xcc], false)); // FLOA tyle2
+    params.extend(gen::raw_ti_param(0x0000_0085, &[0x01; 16], false)); // FLOA tyle5
+    params.extend(gen::raw_ti_param(0x0000_0025, &[0x22; 16], false)); // SINT tyle5
+    params.extend(gen::raw_ti_param(0x0000_0045, &[0x33; 16], false)); // UINT tyle5
+    params.extend(gen::uint_param(8, 8, false));
+    let rec = gen::log_record(0, 0, 1, 0, 4, true, "A", "B", &params, 6);
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default(), "非常规宽度不判损坏");
+    let hex16 = |b: u8| (0..16).map(|_| format!("{:02x}", b)).collect::<Vec<_>>().join(" ");
+    let expected_tail = format!("aa bb cc {} {} {} 8", hex16(0x01), hex16(0x22), hex16(0x33));
+    assert_eq!(out[0], format!("1970-01-01 00:00:00.000000 [ECU1] [-] [1] [6] [A] [B] [log] [info] {}", expected_tail));
+}
+
+#[test]
+fn decode_no_type_bits_corrupt() {
+    // spec「无基本类型位命中判损坏」：全零 TI、仅辅助位（ARAY/VARI/STRU）、FIXP 单独置位
+    for ti in [0x0000_0000u32, 0x0000_0100, 0x0000_0800, 0x0000_4000, 0x0000_1000] {
+        let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+            &gen::raw_ti_param(ti, &[0x01, 0x02], false), 1);
+        let good = gen::log_record(0, 0, 2, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+        bytes.extend_from_slice(&good);
+        let (out, stats) = decode_all(&bytes, 256);
+        assert_eq!(out.len(), 1, "TI={:#x} 判损坏重同步，仅后续记录产出", ti);
+        assert_eq!(stats.corrupt_skips, 1, "TI={:#x} 计损坏跳过", ti);
+    }
+}
+
+#[test]
+fn decode_tyle_invalid_corrupt() {
+    // spec「TYLE 宽度声明非法判损坏」：SINT/UINT/FLOA 的 TYLE 0/6/7 号
+    for ti in [0x0000_0020u32, 0x0000_0026, 0x0000_0027, 0x0000_0060, 0x0000_0080, 0x0000_0086] {
+        let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+            &gen::raw_ti_param(ti, &[0x01, 0x02], false), 1);
+        let good = gen::log_record(0, 0, 2, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+        bytes.extend_from_slice(&good);
+        let (out, stats) = decode_all(&bytes, 256);
+        assert_eq!(out.len(), 1, "TI={:#x} TYLE 非法判损坏", ti);
+        assert_eq!(stats.corrupt_skips, 1, "TI={:#x} 计损坏跳过", ti);
+    }
+}
+
+#[test]
+fn decode_noar_exceeds_actual_corrupt() {
+    // spec「参数声明个数超出实际判损坏」：noar=3 但 payload 仅够 1 个参数
+    let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 3);
+    let good = gen::log_record(0, 0, 2, 0, 4, true, "A", "B", &gen::uint_param(2, 8, false), 1);
+    bytes.extend_from_slice(&good);
+    let (out, stats) = decode_all(&bytes, 256);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 1);
 }
 
 #[test]
