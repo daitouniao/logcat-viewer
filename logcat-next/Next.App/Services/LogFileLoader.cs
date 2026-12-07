@@ -37,8 +37,9 @@ public static class LogFileLoader
                 {
                     if (e.Type == "error")
                     {
+                        // 透传事件 params（offset/field 等），丢弃会让 UI 显示哨兵值（如「偏移 -1」）
                         throw new LogcoreException(e.Code ?? LogcoreErrorCodes.Failed,
-                            new Dictionary<string, JsonElement>(StringComparer.Ordinal));
+                            e.Params ?? new Dictionary<string, JsonElement>(StringComparer.Ordinal));
                     }
                     if (e.Type == "done")
                     {
