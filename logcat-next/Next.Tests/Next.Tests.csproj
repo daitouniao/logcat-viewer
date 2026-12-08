@@ -14,6 +14,11 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
   </ItemGroup>
 
+  <!-- 并行度上限：默认按核数全开时泵类测试线程池饥饿误报超时（实验 3 轮全绿且更快） -->
+  <ItemGroup>
+    <None Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Next.App\Next.App.csproj" />
     <ProjectReference Include="..\Next.Interop\Next.Interop.csproj" />
