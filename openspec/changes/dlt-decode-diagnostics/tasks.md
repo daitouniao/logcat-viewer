@@ -31,7 +31,7 @@
 ## 6. 全量收口
 
 - [x] 6.1 全量测试口径：Rust `cargo test`（core + cabi，Rust 口径）+ C# `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release` + `logcat-next` Next.Tests（release dll 口径）+ mcp `npm test`（不涉改动，回归口径），相对基线无新增失败；按 docs/TESTING.md 声明测试口径数字。
-- [ ] 6.2 wt 合入目标分支：`git merge wt/dlt-decode-diagnostics` 合入 **master**（tasks 指定目标分支），合入前按 CI 口径验证（cargo build + run-tests-en-us.sh）。验证：merge 完成且主树全量无新增失败。
+- [x] 6.2 wt 合入目标分支：`git merge wt/dlt-decode-diagnostics` 合入 **master**（tasks 指定目标分支），合入前按 CI 口径验证（cargo build + run-tests-en-us.sh）。验证：merge 完成且主树全量无新增失败。
 
 ## Workflow follow-up
 
