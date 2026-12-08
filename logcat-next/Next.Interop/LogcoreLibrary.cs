@@ -12,6 +12,7 @@ public static class LogcoreLibrary
 
     // C ABI 签名（谁分配谁释放：core 分配的字符串经 FreeString 释放，页缓冲经 FreePage 释放）
     public delegate int PlanFn(IntPtr request, out IntPtr handle, out IntPtr planJson);
+    public delegate int CommitEntryFn(IntPtr handle, IntPtr entry);
     public delegate int HandleFn(IntPtr handle);
     public delegate int FeedFn(IntPtr handle, IntPtr lines, UIntPtr count);
     public delegate int JsonOutFn(IntPtr handle, out IntPtr json);
@@ -239,6 +240,15 @@ public sealed class Exports : IDisposable
     /// <summary>ABI 自省（可选导出）：旧引擎缺符号时为 null，能力按未知处理（design D1）。</summary>
     public LogcoreLibrary.AbiInfoFn? AbiInfo { get; }
 
+    /// <summary>entry 选择提交（可选导出，压缩 change）：旧引擎缺符号时为 null。</summary>
+    public LogcoreLibrary.CommitEntryFn? CommitEntry { get; }
+
+    /// <summary>容器列举扫描发起（可选导出，压缩 change）：旧引擎缺符号时为 null。</summary>
+    public LogcoreLibrary.HandleFn? BeginEntryScan { get; }
+
+    /// <summary>扫描事件轮询（可选导出，压缩 change）：旧引擎缺符号时为 null。</summary>
+    public LogcoreLibrary.JsonOutFn? PollScanEvents { get; }
+
     /// <summary>上下文窗口（可选导出）：旧引擎缺符号时为 null，上下文按不可用处理（design D1）。</summary>
     public LogcoreLibrary.ContextFn? Context { get; }
 
@@ -287,6 +297,9 @@ public sealed class Exports : IDisposable
             ExportFree = Bind<LogcoreLibrary.ExportFreeFn>("logcore_export_free");
             FreePage = Bind<LogcoreLibrary.FreePageFn>("logcore_free_page");
             AbiInfo = TryBind<LogcoreLibrary.AbiInfoFn>("logcore_abi_info");
+            CommitEntry = TryBind<LogcoreLibrary.CommitEntryFn>("logcore_commit_entry");
+            BeginEntryScan = TryBind<LogcoreLibrary.HandleFn>("logcore_begin_entry_scan");
+            PollScanEvents = TryBind<LogcoreLibrary.JsonOutFn>("logcore_poll_scan_events");
             Context = TryBind<LogcoreLibrary.ContextFn>("logcore_context");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");

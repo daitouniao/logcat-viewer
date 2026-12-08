@@ -54,6 +54,8 @@ pub struct Request {
     pub mode: Mode,
     pub proxy: Option<ProxyCfg>,
     pub options: Options,
+    /// 容器 entry 选择（压缩打开，design D3）：缺省为未选择。
+    pub entry: Option<String>,
 }
 
 pub const DEFAULT_PROBE_WINDOW: usize = 8192;
@@ -91,6 +93,7 @@ pub fn parse(json: &str) -> CoreResult<Request> {
     let mut path = None;
     let mut proxy = None;
     let mut serial = None;
+    let mut entry = None;
 
     match kind {
         Kind::File => {
@@ -146,6 +149,17 @@ pub fn parse(json: &str) -> CoreResult<Request> {
             if options.sidecar.is_none() {
                 return Err(CoreError::invalid_arg("options.sidecar.dir"));
             }
+
+            entry = match obj.get("entry") {
+                None => None,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| CoreError::invalid_arg("entry"))?;
+                    Some(s.to_string())
+                }
+            };
         }
         Kind::Device => {
             serial = obj
@@ -164,6 +178,7 @@ pub fn parse(json: &str) -> CoreResult<Request> {
         mode,
         proxy,
         options,
+        entry,
     })
 }
 
@@ -482,6 +497,31 @@ mod tests {
         assert_eq!(parse(&v.to_string()).unwrap().mode, Mode::Off);
         v["mode"] = Value::from("On");
         assert_eq!(parse(&v.to_string()).unwrap().mode, Mode::On);
+    }
+
+    #[test]
+    fn request_entry_field_optional_but_validated() {
+        let req = parse(&base_file_request().to_string()).unwrap();
+        assert_eq!(req.entry, None);
+        let mut v = base_file_request();
+        v["entry"] = Value::from("logs/app.log");
+        assert_eq!(parse(&v.to_string()).unwrap().entry.as_deref(), Some("logs/app.log"));
+        for bad in [Value::from(""), Value::from(3), Value::from(true)] {
+            let mut v = base_file_request();
+            v["entry"] = bad;
+            assert_eq!(request_error(&v).as_deref(), Some("entry"));
+        }
+        // 设备源不受 entry 影响（未声明字段忽略口径不变）
+        let mut v = base_file_request();
+        v["kind"] = Value::from("Device");
+        {
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("path");
+            obj.remove("proxy");
+            obj.remove("sidecar");
+        }
+        v["entry"] = Value::from("x");
+        assert!(parse(&v.to_string()).is_ok());
     }
 
     #[test]

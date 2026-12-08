@@ -15,6 +15,7 @@ serde_json = "1"
 
 [dev-dependencies]
 logcore_core = { path = "../core", features = ["test-support"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [[bin]]
 name = "logcore-test-proxy"

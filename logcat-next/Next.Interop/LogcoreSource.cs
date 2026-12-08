@@ -61,7 +61,8 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher, IContextFetcher, 
                 root.GetProperty("route").GetString()!,
                 root.GetProperty("estimatedSize").ValueKind == JsonValueKind.Null
                     ? null
-                    : root.GetProperty("estimatedSize").GetInt64());
+                    : root.GetProperty("estimatedSize").GetInt64(),
+                ReadCompressed(root));
             return new LogcoreSource(native, handle, plan);
         }
         finally
@@ -76,6 +77,81 @@ public sealed class LogcoreSource : IDisposable, IPageFetcher, IContextFetcher, 
         _gate.Wait();
         try { ThrowIfError(_native, _native.Commit(Handle)); }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// 第二段（entry 选择，压缩 change D3）：容器源携带选中 entry 受理。
+    /// 引擎缺导出时抛 <see cref="NotSupportedException"/>（能力守卫前置判定）。
+    /// </summary>
+    public void CommitEntry(string entry)
+    {
+        _gate.Wait();
+        var commitEntry = _native.CommitEntry
+            ?? throw new NotSupportedException("logcore_commit_entry 导出缺失");
+        var text = Marshal.StringToCoTaskMemUTF8(entry);
+        try { ThrowIfError(_native, commitEntry(Handle, text)); }
+        finally
+        {
+            Marshal.FreeCoTaskMem(text);
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 发起容器列举扫描任务（压缩 change D4）：容器源专用；重复发起取消旧任务。
+    /// 引擎缺导出时抛 <see cref="NotSupportedException"/>。
+    /// </summary>
+    public void BeginEntryScan()
+    {
+        _gate.Wait();
+        var begin = _native.BeginEntryScan
+            ?? throw new NotSupportedException("logcore_begin_entry_scan 导出缺失");
+        try { ThrowIfError(_native, begin(Handle)); }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// 取走扫描事件（压缩 change D4）：JSON 数组元素形状
+    /// <c>{ type, name?, size?, first?, last? }</c>；type ∈ entry / range / done / cancelled / error。
+    /// 引擎缺导出时抛 <see cref="NotSupportedException"/>。
+    /// </summary>
+    public JsonElement[] PollScanEvents()
+    {
+        _gate.Wait();
+        var poll = _native.PollScanEvents
+            ?? throw new NotSupportedException("logcore_poll_scan_events 导出缺失");
+        try
+        {
+            ThrowIfError(_native, poll(Handle, out var ptr));
+            var json = LogcoreJson.Take(_native, ptr);
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.EnumerateArray().ToArray();
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>解析 plan 回执的压缩块（压缩 change D3）：缺块返回 null。</summary>
+    internal static LogcoreCompressedPlan? ReadCompressed(JsonElement root)
+    {
+        if (!root.TryGetProperty("compressed", out var cz) || cz.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var kind = cz.GetProperty("kind").GetString() ?? "";
+        var listing = cz.GetProperty("listing").GetString() ?? "";
+        var entries = new List<LogcoreEntryInfo>();
+        if (cz.TryGetProperty("entries", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in list.EnumerateArray())
+            {
+                entries.Add(new LogcoreEntryInfo(
+                    item.GetProperty("name").GetString() ?? "",
+                    item.GetProperty("size").GetUInt64(),
+                    item.GetProperty("encrypted").GetBoolean(),
+                    item.GetProperty("supported").GetBoolean()));
+            }
+        }
+        return new LogcoreCompressedPlan(kind, listing, entries);
     }
 
     /// <summary>

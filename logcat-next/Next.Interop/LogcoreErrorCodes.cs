@@ -28,6 +28,15 @@ public static class LogcoreErrorCodes
     /// <summary>DLT 首条记录解析失败且无法重同步；params 携带失败记录偏移（offset）。</summary>
     public const int DltDecodeFailed = 21;
 
+    /// <summary>多 entry 容器未携带 entry 选择（压缩打开）。</summary>
+    public const int EntryNotSelected = 22;
+
+    /// <summary>entry 选择在容器中不存在（压缩打开）。</summary>
+    public const int EntryNotFound = 23;
+
+    /// <summary>entry 加密或压缩方法不支持（压缩打开）。</summary>
+    public const int EntryUnsupported = 24;
+
     /// <summary>单页行数上限（与 core 的 MAX_PAGE_ROWS 一致）。</summary>
     public const int MaxPageRows = 4096;
 
@@ -53,6 +62,9 @@ public static class LogcoreErrorCodes
         Panic => "PANIC",
         HandleInvalid => "HANDLE_INVALID",
         DltDecodeFailed => "DLT_DECODE_FAILED",
+        EntryNotSelected => "ENTRY_NOT_SELECTED",
+        EntryNotFound => "ENTRY_NOT_FOUND",
+        EntryUnsupported => "ENTRY_UNSUPPORTED",
         _ => $"UNKNOWN_{code}",
     };
 }

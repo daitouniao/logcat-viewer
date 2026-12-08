@@ -26,6 +26,13 @@ pub const PANIC: i32 = 19;
 pub const HANDLE_INVALID: i32 = 20;
 /// DLT 首条记录解析失败且无法重同步（design D8）；params 携带失败记录偏移。
 pub const DLT_DECODE_FAILED: i32 = 21;
+/// 容器源 commit 未携带 entry 选择（压缩打开，design D3）；params 携带容器类别。
+pub const ENTRY_NOT_SELECTED: i32 = 22;
+/// 所选 entry 在容器中不存在（压缩打开）；params 携带 entry 名。
+pub const ENTRY_NOT_FOUND: i32 = 23;
+/// 所选 entry 采用不支持的成员形态（加密 / 不支持压缩方法 / 嵌套压缩）；
+/// params 携带 entry 名与原因。
+pub const ENTRY_UNSUPPORTED: i32 = 24;
 
 #[derive(Debug, Clone)]
 pub struct CoreError {
@@ -80,6 +87,9 @@ pub fn code_name(code: i32) -> &'static str {
         PANIC => "PANIC",
         HANDLE_INVALID => "HANDLE_INVALID",
         DLT_DECODE_FAILED => "DLT_DECODE_FAILED",
+        ENTRY_NOT_SELECTED => "ENTRY_NOT_SELECTED",
+        ENTRY_NOT_FOUND => "ENTRY_NOT_FOUND",
+        ENTRY_UNSUPPORTED => "ENTRY_UNSUPPORTED",
         _ => "UNKNOWN",
     }
 }
@@ -100,6 +110,9 @@ pub fn param_keys(code: i32) -> &'static [&'static str] {
         REGEX_INVALID => &["reason"],
         SUBSTR_INVALID => &["reason"],
         DLT_DECODE_FAILED => &["offset"],
+        ENTRY_NOT_SELECTED => &["kind"],
+        ENTRY_NOT_FOUND => &["entry"],
+        ENTRY_UNSUPPORTED => &["entry", "reason"],
         _ => &[],
     }
 }
@@ -147,6 +160,9 @@ mod tests {
             (PANIC, 19),
             (HANDLE_INVALID, 20),
             (DLT_DECODE_FAILED, 21),
+            (ENTRY_NOT_SELECTED, 22),
+            (ENTRY_NOT_FOUND, 23),
+            (ENTRY_UNSUPPORTED, 24),
         ];
         for (code, expected) in table {
             assert_eq!(code, expected, "码值漂移：{}", code_name(code));
@@ -159,7 +175,10 @@ mod tests {
         assert_eq!(code_name(19), "PANIC");
         assert_eq!(code_name(20), "HANDLE_INVALID");
         assert_eq!(code_name(21), "DLT_DECODE_FAILED");
-        assert_eq!(code_name(22), "UNKNOWN");
+        assert_eq!(code_name(22), "ENTRY_NOT_SELECTED");
+        assert_eq!(code_name(23), "ENTRY_NOT_FOUND");
+        assert_eq!(code_name(24), "ENTRY_UNSUPPORTED");
+        assert_eq!(code_name(25), "UNKNOWN");
     }
 
     #[test]
@@ -185,6 +204,9 @@ mod tests {
             (PANIC, &[]),
             (HANDLE_INVALID, &[]),
             (DLT_DECODE_FAILED, &["offset"]),
+            (ENTRY_NOT_SELECTED, &["kind"]),
+            (ENTRY_NOT_FOUND, &["entry"]),
+            (ENTRY_UNSUPPORTED, &["entry", "reason"]),
         ];
         for (code, keys) in expected {
             assert_eq!(param_keys(*code), *keys, "params 键集漂移：{}", code_name(*code));

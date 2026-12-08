@@ -37,6 +37,7 @@ Most logcat viewers choke on large captures. This one keeps the text on disk (mm
 | **Level colours**              | V/D/I/W/E/F/A colour-coded                                                                               |
 | **Full record view**           | Double-click a row (`Enter`) to see the untruncated original text                                        |
 | **Incremental reload**         | `F5` re-reads only the appended tail, with line-boundary alignment across batch edges                    |
+| **Compressed logs open directly** | gzip streams (multi-member included) and single-entry `tar.gz` / zip / 7z containers open like plain logs — decompression streams into the same index pipeline; multi-entry containers are rejected with a clear error (entry picking lives in the logcat-next UI) |
 | **Filter while loading**       | Filter edits during a load apply immediately: the published prefix is re-filtered in full, later chunks go through incremental filtering |
 
 ## Filtering

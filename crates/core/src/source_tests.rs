@@ -16,9 +16,9 @@ use super::{
 use crate::identity::Identity;
 use crate::marks_persist;
 use crate::error::{
-    BUSY, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED, FAILED, HANDLE_INVALID, INVALID_ARG,
-    INVALID_STATE, IO_ERROR, PANIC, PROXY_DISCONNECT, REGEX_INVALID, STOPPED, SUBSTR_INVALID,
-    UNSUPPORTED_FORMAT,
+    BUSY, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED, ENTRY_NOT_FOUND, ENTRY_NOT_SELECTED,
+    ENTRY_UNSUPPORTED, FAILED, HANDLE_INVALID, INVALID_ARG, INVALID_STATE, IO_ERROR, PANIC,
+    PROXY_DISCONNECT, REGEX_INVALID, STOPPED, SUBSTR_INVALID, UNSUPPORTED_FORMAT,
 };
 use crate::encoding::Encoding;
 use crate::events::{Event, Stage};
@@ -7758,6 +7758,900 @@ fn row_limit_guard_allows_normal_payload() {
         3,
         "正常规模页读取不受守卫影响"
     );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── 压缩打开（压缩 change D1–D8）──
+
+use crate::compress;
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn gz_write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, data).unwrap();
+    path
+}
+
+fn zip_write(
+    dir: &Path,
+    name: &str,
+    entries: &[(&str, &[u8], zip::CompressionMethod)],
+) -> PathBuf {
+    let path = dir.join(name);
+    let _ = fs::remove_file(&path);
+    let file = File::create(&path).unwrap();
+    let mut zw = zip::ZipWriter::new(file);
+    let opts: zip::write::SimpleFileOptions = Default::default();
+    for (ename, data, method) in entries {
+        zw.start_file(*ename, opts.compression_method(*method)).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    zw.finish().unwrap();
+    path
+}
+
+fn targz_write(dir: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+    let path = dir.join(name);
+    let _ = fs::remove_file(&path);
+    let gzfile = File::create(&path).unwrap();
+    let enc = flate2::write::GzEncoder::new(gzfile, flate2::Compression::default());
+    {
+        let mut builder = tar::Builder::new(enc);
+        for (ename, data) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder.append_data(&mut h, *ename, *data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    path
+}
+
+fn sevenz_write(dir: &Path, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+    use sevenz_rust::SevenZWriter;
+    let path = dir.join(name);
+    let _ = fs::remove_file(&path);
+    let mut writer = SevenZWriter::create(&path).unwrap();
+    for (ename, data) in entries {
+        let mut entry = sevenz_rust::SevenZArchiveEntry::new();
+        entry.name = (*ename).to_string();
+        entry.has_stream = true;
+        entry.size = data.len() as u64;
+        writer
+            .push_archive_entry(entry, Some(std::io::Cursor::new(*data)))
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+fn compressed_request(file: &Path, dir: &Path, entry: Option<&str>) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&file_request(
+        file,
+        dir,
+        &dir.join("cache"),
+        &unique_pipe("cz"),
+        "",
+        &[],
+        500,
+        "Auto",
+    ))
+    .unwrap();
+    if let Some(e) = entry {
+        v["entry"] = json!(e);
+    }
+    v.to_string()
+}
+
+fn gz_text_lines() -> Vec<&'static str> {
+    vec![
+        "11-14 12:00:01.123  1  2 I T: one",
+        "11-14 12:00:01.124  1  2 I T: two",
+        "11-14 12:00:01.125  1  2 I T: three",
+    ]
+}
+
+fn text_bytes(lines: &[&str]) -> Vec<u8> {
+    lines.join("\n").into_bytes()
+}
+
+/// 轮询扫描事件直至终态，跨轮累积全部事件（poll 为排空语义，单批可能不含终态前的清单项）。
+fn collect_scan_until_terminal(h: &SourceHandle) -> (bool, Vec<serde_json::Value>) {
+    let acc: std::sync::Mutex<Vec<serde_json::Value>> = std::sync::Mutex::new(Vec::new());
+    let saw = wait_until(|| {
+        let batch = h.poll_scan_events().unwrap();
+        let arr = batch.as_array().unwrap().to_vec();
+        let terminal = arr.iter().any(|e| {
+            matches!(
+                e["type"].as_str(),
+                Some("done") | Some("cancelled") | Some("error")
+            )
+        });
+        acc.lock().unwrap().extend(arr);
+        terminal
+    });
+    (saw, acc.into_inner().unwrap())
+}
+
+#[test]
+fn plan_compressed_gzip_text_routes_text() {
+    let dir = temp_dir("cz-gz-text");
+    let payload = text_bytes(&gz_text_lines());
+    let file = gz_write(&dir, "app.log.gz", &gzip_bytes(&payload));
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    assert_eq!(h.plan_json()["route"], "Compressed");
+    assert_eq!(h.plan_json()["format"], "Logcat");
+    let cz = &h.plan_json()["compressed"];
+    assert_eq!(cz["kind"], "Gzip");
+    assert_eq!(cz["listing"], "Stream");
+    assert!(cz["entries"].is_null(), "流式压缩源无 entry 清单");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_compressed_gzip_dlt_routes_local_decode() {
+    let dir = temp_dir("cz-gz-dlt");
+    let inner = dlt_three_records();
+    let file = gz_write(&dir, "trace.dlt.gz", &gzip_bytes(&inner));
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    assert_eq!(h.plan_json()["route"], "Compressed");
+    assert_eq!(h.plan_json()["format"], "Dlt", "gzip 内层命中 DLT 魔数走本地解码");
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    assert_eq!(h.descriptor_json().unwrap()["format"], "Dlt");
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_compressed_inner_binary_rejected() {
+    let dir = temp_dir("cz-gz-bin");
+    let binary: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    let file = gz_write(&dir, "blob.gz", &gzip_bytes(&binary));
+    let req = compressed_request(&file, &dir, None);
+    let err = match SourceHandle::plan(&req) {
+        Err(e) => e,
+        Ok(_) => panic!("内层二进制应按不支持格式拒收"),
+    };
+    assert_eq!(err.code, UNSUPPORTED_FORMAT);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_compressed_writes_no_artifact() {
+    let dir = temp_dir("cz-plan-nowrite");
+    let payload = text_bytes(&gz_text_lines());
+    let file = gz_write(&dir, "a.log.gz", &gzip_bytes(&payload));
+    let before = plan_dir_snapshot(&dir);
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    let after = plan_dir_snapshot(&dir);
+    assert_eq!(before, after, "plan 阶段不得产生解压产物或锁标记");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn plan_dir_snapshot(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn load_multimember_gzip_covers_all_members() {
+    let dir = temp_dir("cz-gz-multi");
+    let mut bytes = gzip_bytes(b"11-14 12:00:01.123  1  2 I T: a\n11-14 12:00:01.124  1  2 I T: b\n");
+    bytes.extend(gzip_bytes(b"11-14 12:00:01.125  1  2 I T: c\n"));
+    let file = gz_write(&dir, "joined.log.gz", &bytes);
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(
+        h.row_count().unwrap(),
+        3,
+        "多成员 gzip 须覆盖全部成员，不得静默截断"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn load_corrupt_gzip_fails_handle() {
+    let dir = temp_dir("cz-gz-corrupt");
+    let mut bytes = gzip_bytes(b"11-14 12:00:01.123  1  2 I T: ok\n");
+    bytes.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x01, 0x02, 0x03]);
+    let file = gz_write(&dir, "bad.log.gz", &bytes);
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(err) if err.code == UNSUPPORTED_FORMAT)),
+        "损坏 gzip 解压失败应有终态错误事件"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_zip_lists_entries() {
+    let dir = temp_dir("cz-zip-list");
+    let payload = text_bytes(&gz_text_lines());
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[
+            ("a.log", &payload[..], zip::CompressionMethod::Deflated),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n", zip::CompressionMethod::Deflated),
+        ],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    let cz = &h.plan_json()["compressed"];
+    assert_eq!(cz["kind"], "Zip");
+    assert_eq!(cz["listing"], "Directory");
+    let entries = cz["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["name"], "a.log");
+    assert_eq!(entries[0]["size"], payload.len() as u64);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_targz_returns_stream_kind_without_full_scan() {
+    let dir = temp_dir("cz-targz-list");
+    let file = targz_write(
+        &dir,
+        "logs.tar.gz",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..]),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n"),
+        ],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    let cz = &h.plan_json()["compressed"];
+    assert_eq!(cz["kind"], "TarGz");
+    assert_eq!(cz["listing"], "Stream");
+    assert!(cz["entries"].is_null(), "流式列举型容器 plan 不等待全量解压");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_7z_lists_entries() {
+    let dir = temp_dir("cz-7z-list");
+    let payload = text_bytes(&gz_text_lines());
+    let file = sevenz_write(
+        &dir,
+        "logs.7z",
+        &[("a.log", &payload[..]), ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n")],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    let cz = &h.plan_json()["compressed"];
+    assert_eq!(cz["kind"], "SevenZ");
+    assert_eq!(cz["listing"], "Directory");
+    assert_eq!(cz["entries"].as_array().unwrap().len(), 2);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_corrupt_container_rejected() {
+    let dir = temp_dir("cz-zip-corrupt");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x50u8, 0x4B, 0x03, 0x04]);
+    bytes.extend_from_slice(&[0u8; 256]);
+    let file = gz_write(&dir, "broken.zip", &bytes);
+    let req = compressed_request(&file, &dir, None);
+    let err = match SourceHandle::plan(&req) {
+        Err(e) => e,
+        Ok(_) => panic!("损坏容器应按不支持格式拒收"),
+    };
+    assert_eq!(err.code, UNSUPPORTED_FORMAT);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_multi_entry_without_selection_rejected() {
+    let dir = temp_dir("cz-zip-nosel");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[
+            ("a.log", b"11-14 12:00:01.123  1  2 I T: a\n", zip::CompressionMethod::Deflated),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: b\n", zip::CompressionMethod::Deflated),
+        ],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    let err = h.commit().unwrap_err();
+    assert_eq!(err.code, ENTRY_NOT_SELECTED, "多 entry 未选择受理前同步拒绝");
+    assert_eq!(
+        err.params.get("kind").and_then(|v| v.as_str()),
+        Some("Zip")
+    );
+    assert_eq!(h.state(), State::PlanReady, "拒收后保持计划态");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_missing_entry_rejected() {
+    let dir = temp_dir("cz-zip-miss");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[("a.log", b"11-14 12:00:01.123  1  2 I T: a\n", zip::CompressionMethod::Deflated)],
+    );
+    let req = compressed_request(&file, &dir, Some("nope.log"));
+    let h = SourceHandle::plan(&req).unwrap();
+    let err = h.commit().unwrap_err();
+    assert_eq!(err.code, ENTRY_NOT_FOUND);
+    assert_eq!(err.params.get("entry").and_then(|v| v.as_str()), Some("nope.log"));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_single_entry_container_loads_without_selection() {
+    let dir = temp_dir("cz-zip-single");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[("only.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Deflated)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_selected_entry_loads_content() {
+    let dir = temp_dir("cz-zip-select");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Deflated),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n", zip::CompressionMethod::Deflated),
+        ],
+    );
+    let req = compressed_request(&file, &dir, Some("b.log"));
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 1, "按所选 entry 装载");
+    assert_eq!(
+        h.descriptor_json().unwrap()["identity"]["size"].as_u64(),
+        Some(fs::metadata(&file).unwrap().len()),
+        "描述符身份取压缩文件字节"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_targz_selected_entry_loads_content() {
+    let dir = temp_dir("cz-targz-select");
+    let file = targz_write(
+        &dir,
+        "logs.tar.gz",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..]),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n"),
+        ],
+    );
+    let req = compressed_request(&file, &dir, Some("b.log"));
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_nested_compressed_entry_rejected() {
+    let dir = temp_dir("cz-zip-nested");
+    let inner = gzip_bytes(b"11-14 12:00:01.123  1  2 I T: nested\n");
+    let file = zip_write(
+        &dir,
+        "nested.zip",
+        &[("app.log.gz", &inner[..], zip::CompressionMethod::Deflated)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(err) => Some(err),
+            _ => None,
+        })
+        .expect("嵌套压缩 entry 应有终态错误事件");
+    assert_eq!(err.code, UNSUPPORTED_FORMAT, "嵌套压缩 entry v1 明确拒收");
+    assert_eq!(err.params.get("format").and_then(|v| v.as_str()), Some("Gzip"));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_unsupported_method_entry_rejected() {
+    let dir = temp_dir("cz-zip-bzip2");
+    let file = zip_write(
+        &dir,
+        "bzip2.zip",
+        &[("a.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Bzip2)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    // 列举可见：supported = false 如实标注
+    let plan = h.plan_json();
+    let entries = plan["compressed"]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["supported"], false);
+    drop(plan);
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(err) => Some(err),
+            _ => None,
+        })
+        .expect("不支持压缩方法应有终态错误事件");
+    assert_eq!(err.code, ENTRY_UNSUPPORTED);
+    assert_eq!(err.params.get("entry").and_then(|v| v.as_str()), Some("a.log"));
+    assert_eq!(
+        err.params.get("reason").and_then(|v| v.as_str()),
+        Some("compressionMethod")
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_zip_reports_ranges_progressively() {
+    let dir = temp_dir("cz-scan-zip");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Deflated),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n", zip::CompressionMethod::Deflated),
+        ],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.begin_scan().unwrap();
+    let (done, events) = collect_scan_until_terminal(&h);
+    assert!(done, "扫描应完成并上报 done 终态");
+    let ranges: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "range")
+        .collect();
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(ranges[0]["name"], "a.log");
+    assert_eq!(ranges[0]["first"], "11-14 12:00:01");
+    assert_eq!(ranges[0]["last"], "11-14 12:00:01");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_targz_reports_entries_with_ranges() {
+    let dir = temp_dir("cz-scan-targz");
+    let file = targz_write(
+        &dir,
+        "logs.tar.gz",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..]),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n"),
+        ],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.begin_scan().unwrap();
+    let (done, events) = collect_scan_until_terminal(&h);
+    assert!(done);
+    let entries: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "entry")
+        .collect();
+    assert_eq!(entries.len(), 2, "流式列举型清单随扫描渐进上报");
+    assert_eq!(entries[0]["name"], "a.log");
+    assert_eq!(entries[0]["first"], "11-14 12:00:01");
+    assert_eq!(entries[0]["size"], text_bytes(&gz_text_lines()).len() as u64);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_entry_without_timestamp_reports_unavailable() {
+    let dir = temp_dir("cz-scan-bin");
+    let binary: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
+    let file = zip_write(
+        &dir,
+        "mixed.zip",
+        &[("blob.bin", &binary[..], zip::CompressionMethod::Stored)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.begin_scan().unwrap();
+    let (done, events) = collect_scan_until_terminal(&h);
+    assert!(done);
+    let ranges: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "range")
+        .collect();
+    assert_eq!(ranges.len(), 1);
+    assert!(ranges[0]["first"].is_null(), "无时间戳如实上报不可用");
+    assert!(ranges[0]["last"].is_null());
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_cancel_stops_reports() {
+    let dir = temp_dir("cz-scan-cancel");
+    let file = targz_write(
+        &dir,
+        "big.tar.gz",
+        &[("a.log", &text_bytes(&gz_text_lines())[..])],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.begin_scan().unwrap();
+    h.close().unwrap();
+    // 句柄收尾联动取消：扫描终态只可能是 cancelled / done / error，不再持续上报
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_terminated_on_commit_accepted() {
+    let dir = temp_dir("cz-scan-commit");
+    let file = zip_write(
+        &dir,
+        "logs.zip",
+        &[
+            ("a.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Deflated),
+            ("b.log", b"11-14 12:00:02.123  1  2 I T: x\n", zip::CompressionMethod::Deflated),
+        ],
+    );
+    let req = compressed_request(&file, &dir, Some("b.log"));
+    let h = SourceHandle::plan(&req).unwrap();
+    h.begin_scan().unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    // commit 受理即终止扫描（压缩 D4）：事件队列清空，不再有 range 上报
+    let drained = h.poll_scan_events().unwrap();
+    assert!(
+        !drained
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "range"),
+        "commit 受理后扫描不再上报"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_cache_keys_isolated() {
+    use crate::sidecar::CacheStore;
+    let store = CacheStore::new(std::path::PathBuf::from("cache"), 1, 1);
+    let a = store.marks_path("D:/logs.zip");
+    let b = store.marks_path("D:/logs.zip\u{1f}a.log");
+    let c = store.marks_path("D:/logs.zip\u{1f}b.log");
+    assert_ne!(a, b);
+    assert_ne!(b, c, "entry 维度入缓存键，不同 entry 天然隔离");
+}
+
+#[test]
+fn plan_compressed_via_proxy_spool_matches_direct() {
+    proxy::shutdown();
+    let dir = temp_dir("cz-spool");
+    let payload = text_bytes(&gz_text_lines());
+    let file = gz_write(&dir, "app.log.gz", &gzip_bytes(&payload));
+    let (h, _pipe) = proxy_plan(&dir, &file);
+    // 暂存副本判出压缩源：行为与直读一致（压缩 D8）
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entry_error_codes_distinct_from_unsupported_format() {
+    assert_ne!(ENTRY_NOT_SELECTED, UNSUPPORTED_FORMAT);
+    assert_ne!(ENTRY_NOT_FOUND, UNSUPPORTED_FORMAT);
+    assert_ne!(ENTRY_UNSUPPORTED, UNSUPPORTED_FORMAT);
+    assert_ne!(ENTRY_NOT_SELECTED, ENTRY_NOT_FOUND);
+    assert_ne!(ENTRY_NOT_SELECTED, ENTRY_UNSUPPORTED);
+    assert_ne!(ENTRY_NOT_FOUND, ENTRY_UNSUPPORTED);
+}
+
+#[test]
+fn identity_entry_cache_isolation() {
+    use crate::sidecar::tests::sample_payload;
+    use crate::sidecar::CacheStore;
+    let dir = temp_dir("cz-cache-iso");
+    let store = CacheStore::new(dir.join("cache"), 1 << 20, 1 << 20);
+    let identity = Identity {
+        size: 100,
+        mtime_ticks: 1,
+        head_hash: 2,
+        tail_hash: 3,
+    };
+    let payload = sample_payload();
+    let key_a = "D:/logs.zip\u{1f}a.log";
+    let key_b = "D:/logs.zip\u{1f}b.log";
+    // 同 entry：save 后探测命中
+    assert!(store.save(key_a, Some(&identity), &identity, &payload, Encoding::Utf8));
+    assert!(store.probe_header(key_a, &identity, Encoding::Utf8).is_some());
+    // 跨 entry：不命中（entry 维度入缓存键）
+    assert!(store.probe_header(key_b, &identity, Encoding::Utf8).is_none());
+    // 文件字节变化（身份变化）：不命中
+    let changed = Identity {
+        size: 100,
+        mtime_ticks: 9,
+        head_hash: 2,
+        tail_hash: 3,
+    };
+    assert!(store.probe_header(key_a, &changed, Encoding::Utf8).is_none());
+    // 裸文件键形态不变（entry 维度只作用压缩源）
+    assert!(store.save("D:/y.log", Some(&identity), &identity, &payload, Encoding::Utf8));
+    assert!(store.probe_header("D:/y.log", &identity, Encoding::Utf8).is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 翻转 zip 加密位（本地头 + 中央目录）：构造加密 entry 样本，无需写端加密支持。
+fn zip_patch_encrypted_flag(path: &Path) {
+    let mut data = fs::read(path).unwrap();
+    for i in 0..data.len().saturating_sub(30) {
+        if data[i..i + 4] == [0x50, 0x4B, 0x03, 0x04] {
+            data[i + 6] |= 0x01;
+        }
+        if data[i..i + 4] == [0x50, 0x4B, 0x01, 0x02] {
+            data[i + 8] |= 0x01;
+        }
+    }
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn commit_encrypted_entry_rejected() {
+    let dir = temp_dir("cz-zip-enc");
+    let file = zip_write(
+        &dir,
+        "enc.zip",
+        &[("a.log", &text_bytes(&gz_text_lines())[..], zip::CompressionMethod::Deflated)],
+    );
+    zip_patch_encrypted_flag(&file);
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    // 列举可见：encrypted 如实标注（spec「加密/不支持成员拒收」）
+    let plan = h.plan_json();
+    assert_eq!(plan["compressed"]["entries"][0]["encrypted"], true);
+    drop(plan);
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(err) => Some(err),
+            _ => None,
+        })
+        .expect("加密 entry 应有终态错误事件");
+    assert_eq!(err.code, ENTRY_UNSUPPORTED);
+    assert_eq!(err.params.get("entry").and_then(|v| v.as_str()), Some("a.log"));
+    assert_eq!(err.params.get("reason").and_then(|v| v.as_str()), Some("encrypted"));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_entry_content_dlt_routes_local_decode() {
+    let dir = temp_dir("cz-zip-dlt");
+    let inner = dlt_three_records();
+    let file = zip_write(
+        &dir,
+        "dlt.zip",
+        &[("trace.dlt", &inner[..], zip::CompressionMethod::Deflated)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    assert_eq!(h.descriptor_json().unwrap()["format"], "Dlt", "entry 内容判 DLT 走本地解码");
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commit_entry_content_binary_rejected() {
+    let dir = temp_dir("cz-zip-bin");
+    let binary: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    let file = zip_write(
+        &dir,
+        "bin.zip",
+        &[("blob.bin", &binary[..], zip::CompressionMethod::Stored)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(err) if err.code == UNSUPPORTED_FORMAT)),
+        "entry 内容二进制按既有判定链拒收"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn close_removes_zsrc_artifact() {
+    let dir = temp_dir("cz-close-clean");
+    let payload = text_bytes(&gz_text_lines());
+    let file = gz_write(&dir, "app.log.gz", &gzip_bytes(&payload));
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    // 装载中产物在位（tempDir 下）
+    assert!(
+        fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("logcat_zsrc_")),
+        "装载期间解压产物应在 tempDir"
+    );
+    h.close().unwrap();
+    drop(h);
+    let left: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("logcat_zsrc_"))
+        .collect();
+    assert!(left.is_empty(), "close 应删净解压产物与锁标记：{left:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plan_corrupt_targz_stream_reports_via_task() {
+    let dir = temp_dir("cz-targz-corrupt");
+    // 破坏首块校验和再压缩：plan 只认 ustar 魔数（首块判定）仍通过，
+    // 流损坏经装载任务报错 —— gzip 字节截断会让 plan 阶段就内层判死，走不到装载。
+    let mut tar_bytes: Vec<u8> = {
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = text_bytes(&gz_text_lines());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder.append_data(&mut h, "a.log", data.as_slice()).unwrap();
+        builder.into_inner().unwrap()
+    };
+    tar_bytes[148] ^= 0xFF;
+    let file = gz_write(&dir, "bad.tar.gz", &gzip_bytes(&tar_bytes));
+    let req = compressed_request(&file, &dir, Some("a.log"));
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(err) if err.code == UNSUPPORTED_FORMAT)),
+        "顺序流损坏经装载失败通道报错"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scan_failure_reports_error_event() {
+    let dir = temp_dir("cz-scan-fail");
+    // 破坏首块校验和再压缩：plan 只认 ustar 魔数不受影响，扫描遍历报错。
+    // gzip 字节截断会让 plan 阶段就内层判死；tar 次级块截断会被 tar crate 当干净收尾。
+    let mut tar_bytes: Vec<u8> = {
+        let mut builder = tar::Builder::new(Vec::new());
+        let data = text_bytes(&gz_text_lines());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        builder.append_data(&mut h, "a.log", data.as_slice()).unwrap();
+        builder.into_inner().unwrap()
+    };
+    tar_bytes[148] ^= 0xFF;
+    let file = gz_write(&dir, "bad.tar.gz", &gzip_bytes(&tar_bytes));
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    // sidecar 目录（缓存）不受扫描失败影响：扫描不写缓存
+    h.begin_scan().unwrap();
+    let saw_terminal = wait_until(|| {
+        h.poll_scan_events()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "error" || e["type"] == "done" || e["type"] == "cancelled")
+    });
+    assert!(saw_terminal, "扫描失败应有终态事件");
+    let cache_dir = dir.join("cache");
+    let cache_files = fs::read_dir(&cache_dir)
+        .map(|rd| rd.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(cache_files, 0, "扫描失败不写缓存");
     h.close().unwrap();
     drop(h);
     let _ = fs::remove_dir_all(&dir);

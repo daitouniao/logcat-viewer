@@ -9,4 +9,9 @@
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
+  <!-- 压缩 plan 信息解析保持 internal，仅测试工程可见（压缩 change D3） -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Next.Tests" />
+  </ItemGroup>
+
 </Project>

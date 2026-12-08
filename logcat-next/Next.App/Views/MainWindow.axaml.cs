@@ -108,6 +108,7 @@ public partial class MainWindow : Window
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
         _vm.ConfirmClearMarks = ConfirmClearMarksAsync;
         _vm.ConfirmFileChanged = ConfirmFileChangedAsync;
+        _vm.SetEntrySelector(ShowEntrySelectAsync);
         BuildLogContextMenu();
         _vm.ColumnSetApplied += OnColumnSetApplied;
         DataContext = _vm;
@@ -1827,6 +1828,28 @@ public partial class MainWindow : Window
     /// 外部变更确认对话框（design D3）：沿采集清空确认的内联构造模式；文件缺失时换用
     /// 「已不存在」文案。文案与按钮随运行时语言切换即时刷新。
     /// </summary>
+    /// <summary>
+    /// 容器 entry 选择对话框（压缩 change D3）：模态呈现，确认返回 entry 名、取消返回 null；
+    /// 句柄生命周期由装载流程续管（取消 / 确认都交回 LoadFileAsync 决定）。
+    /// </summary>
+    async Task<string?> ShowEntrySelectAsync(
+        LogcoreSource source, LogcoreCompressedPlan compressed, CancellationToken token)
+    {
+        var vm = new EntrySelectViewModel(LocalizationService.Instance, source, compressed, token);
+        var dialog = new EntrySelectWindow(LocalizationService.Instance, vm);
+        try
+        {
+            return await dialog.ShowDialog<string?>(this);
+        }
+        finally
+        {
+            if (!token.IsCancellationRequested)
+            {
+                // 语言切换订阅随 Closed 解绑；无收尾动作
+            }
+        }
+    }
+
     async Task<bool> ConfirmFileChangedAsync(string path, bool missing)
     {
         var ok = new Button { Content = _vm.FileChangeConfirmOk, IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
