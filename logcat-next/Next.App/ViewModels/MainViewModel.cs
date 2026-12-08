@@ -217,7 +217,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    /// <summary>解码警告段：已知码逐个本地化计数（spec 解码警告呈现）。</summary>
+    /// <summary>解码警告段：已知码逐个本地化计数（spec 解码警告呈现）。
+    /// DLT_SKIP_* 细分码族（dlt-decode-diagnostics 只追加）有意走未知码回退：
+    /// 用户可见计数由聚合码承载，细分码不重复展示，出现时记 StartupLog 便于发现。</summary>
     string DecodeWarningText()
     {
         var parts = new List<string>();

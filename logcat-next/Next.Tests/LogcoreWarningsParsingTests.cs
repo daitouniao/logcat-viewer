@@ -104,6 +104,25 @@ public class LogcoreWarningsParsingTests
         Assert.Equal(1UL, descriptor.Warnings[1].Count);
     }
 
+    /// <summary>细分跳过码（DLT_SKIP_* 只追加族，dlt-decode-diagnostics）按既有形状解析。</summary>
+    [Fact]
+    public void FineGrainedSkipCodeParsing()
+    {
+        var descriptor = Parse(DescriptorJson(DltColumnsJson, """
+            [
+              {"code":"DLT_RECORD_SKIPPED","count":2},
+              {"code":"DLT_SKIP_LEN_MIN","count":1},
+              {"code":"DLT_SKIP_PARAM_TYLE","count":1}
+            ]
+            """));
+
+        Assert.Equal(3, descriptor.Warnings.Count);
+        Assert.Equal("DLT_SKIP_LEN_MIN", descriptor.Warnings[1].Code);
+        Assert.Equal(1UL, descriptor.Warnings[1].Count);
+        Assert.Equal("DLT_SKIP_PARAM_TYLE", descriptor.Warnings[2].Code);
+        Assert.Equal(1UL, descriptor.Warnings[2].Count);
+    }
+
     [Fact]
     public void MissingColumnsAndWarningsFallBackToEmpty()
     {

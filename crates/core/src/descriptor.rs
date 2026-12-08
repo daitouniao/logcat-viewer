@@ -146,8 +146,23 @@ pub struct WarningEntry {
     pub count: u64,
 }
 
-/// 已知警告码集（新增只追加，宿主按 code 映射文案）。
-pub const WARNING_CODES: [&str; 2] = ["DLT_RECORD_SKIPPED", "DLT_TRUNCATED"];
+/// 已知警告码集（新增只追加，宿主按 code 映射文案）：
+/// 聚合口径两码 + DLT 解码失败诊断细分码族 `DLT_SKIP_*`（dlt-decode-diagnostics design D3）。
+pub const WARNING_CODES: [&str; 13] = [
+    "DLT_RECORD_SKIPPED",
+    "DLT_TRUNCATED",
+    "DLT_SKIP_MAGIC",
+    "DLT_SKIP_LEN_MIN",
+    "DLT_SKIP_LEN_MAX",
+    "DLT_SKIP_EOF_RESIDUE",
+    "DLT_SKIP_LAYER",
+    "DLT_SKIP_CONTROL_LEN",
+    "DLT_SKIP_NONVERBOSE_LEN",
+    "DLT_SKIP_PARAM_TYPE",
+    "DLT_SKIP_PARAM_TYLE",
+    "DLT_SKIP_PARAM_SHORT",
+    "DLT_SKIP_PARAM_NOAR",
+];
 
 /// 警告码合法性校验：未知码拒绝（描述符出口不携带未声明码）。
 pub fn validate_warnings(warnings: &[WarningEntry]) -> Result<(), String> {

@@ -1,17 +1,32 @@
-//! DLT 解码器测试（tasks 4.2–4.8 断言）。
+//! DLT 解码器测试（tasks 4.2–4.8 断言 + dlt-decode-diagnostics 诊断事件断言）。
 
 use super::super::gen;
-use super::{composite_tag, subtype_level, DecodeStats, DltDecoder, MAX_RECORD_BYTES};
+use super::{
+    composite_tag, subtype_level, DecodeStats, DiagRecorder, DltDecoder, FailReason,
+    MAX_RECORD_BYTES,
+};
 
-/// 全文件解码：生成字节流 → 解码器两块推进 → 行集合与统计。
+/// 全文件解码（无诊断断言需求）：生成字节流 → 解码器两块推进 → 行集合与统计。
 fn decode_all(bytes: &[u8], chunk: usize) -> (Vec<String>, DecodeStats) {
+    let (out, stats, _) = decode_diag(bytes, 0, chunk);
+    (out, stats)
+}
+
+/// 全文件解码并回收诊断记录器（payload 快照长度可配）。
+fn decode_diag(bytes: &[u8], snap: usize, chunk: usize) -> (Vec<String>, DecodeStats, DiagRecorder) {
     let mut dec = DltDecoder::new();
+    let mut diag = DiagRecorder::new(snap);
     let mut out = Vec::new();
     for piece in bytes.chunks(chunk.max(1)) {
-        dec.feed(piece, &mut out);
+        dec.feed(piece, &mut out, &mut diag);
     }
-    dec.finish(&mut out);
-    (out, dec.stats())
+    dec.finish(&mut out, &mut diag);
+    (out, dec.stats(), diag)
+}
+
+/// 首条细节事件行 → JSON（限流内必有）。
+fn first_detail(diag: &DiagRecorder) -> serde_json::Value {
+    serde_json::from_str(&diag.details()[0]).unwrap()
 }
 
 #[test]
@@ -505,3 +520,221 @@ fn decode_large_file_streaming_memory_bound() {
     assert_eq!(s1, DecodeStats::default());
 }
 
+
+// ── dlt-decode-diagnostics：细分原因码与诊断事件 ──
+
+#[test]
+fn skip_codes_wire_format_constants() {
+    // design D3 十一码线格式清单
+    let cases = [
+        (FailReason::Magic, "DLT_SKIP_MAGIC"),
+        (FailReason::LenMin, "DLT_SKIP_LEN_MIN"),
+        (FailReason::LenMax, "DLT_SKIP_LEN_MAX"),
+        (FailReason::EofResidue, "DLT_SKIP_EOF_RESIDUE"),
+        (FailReason::Layer, "DLT_SKIP_LAYER"),
+        (FailReason::ControlLen, "DLT_SKIP_CONTROL_LEN"),
+        (FailReason::NonVerboseLen, "DLT_SKIP_NONVERBOSE_LEN"),
+        (FailReason::ParamType, "DLT_SKIP_PARAM_TYPE"),
+        (FailReason::ParamTyle, "DLT_SKIP_PARAM_TYLE"),
+        (FailReason::ParamShort, "DLT_SKIP_PARAM_SHORT"),
+        (FailReason::ParamNoar, "DLT_SKIP_PARAM_NOAR"),
+    ];
+    assert_eq!(FailReason::ALL.len(), 11);
+    for (reason, wire) in cases {
+        assert_eq!(reason.wire(), wire);
+    }
+}
+
+#[test]
+fn verbose_param_type_miss_maps_to_skip() {
+    // 无基本类型位命中 → DLT_SKIP_PARAM_TYPE，聚合 corrupt 语义不变
+    let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0, &[0x01, 0x02], false), 1);
+    bytes.extend_from_slice(&gen::log_record(0, 0, 2, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 1));
+    let (out, stats, diag) = decode_diag(&bytes, 0, 256);
+    assert_eq!(out.len(), 1, "损坏记录被丢弃，后续记录产出");
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::ParamType), (1, 0));
+    let ev = first_detail(&diag);
+    assert_eq!(ev["reason"], "DLT_SKIP_PARAM_TYPE");
+}
+
+#[test]
+fn verbose_param_tyle_invalid_maps_to_skip() {
+    // TYLE 宽度声明非法 → DLT_SKIP_PARAM_TYLE
+    let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0026, &[0x01, 0x02], false), 1);
+    bytes.extend_from_slice(&gen::log_record(0, 0, 2, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 1));
+    let (out, stats, diag) = decode_diag(&bytes, 0, 256);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::ParamTyle), (1, 0));
+}
+
+#[test]
+fn verbose_param_short_maps_to_skip() {
+    // 参数数据字节不足 → DLT_SKIP_PARAM_SHORT（STRG 声明 10 字节只给 2 字节）
+    let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b'], false), 1);
+    bytes.extend_from_slice(&gen::log_record(0, 0, 2, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 1));
+    let (out, stats, diag) = decode_diag(&bytes, 0, 256);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::ParamShort), (1, 0));
+    assert_eq!(diag.bucket(FailReason::ParamNoar), (0, 0), "数据不足与 Noar 超出互不混淆");
+}
+
+#[test]
+fn verbose_param_noar_overflow_maps_to_skip() {
+    // Noar 声明个数超出实际可容纳 → DLT_SKIP_PARAM_NOAR（判据：下一参数类型信息读不到）
+    let mut bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 3);
+    bytes.extend_from_slice(&gen::log_record(0, 0, 2, 0, 4, true, "A", "B",
+        &gen::uint_param(2, 8, false), 1));
+    let (out, stats, diag) = decode_diag(&bytes, 0, 256);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::ParamNoar), (1, 0));
+}
+
+#[test]
+fn diag_layer_reason_for_v0_header() {
+    // htyp 版本位非 v1 → DLT_SKIP_LAYER
+    let mut bytes = gen::storage(0, 0, "ECU1");
+    bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x20]); // v0, len=32
+    bytes.extend_from_slice(&[0u8; 32]);
+    bytes.extend_from_slice(&gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::uint_param(1, 8, false), 1));
+    let (out, stats, diag) = decode_diag(&bytes, 0, 1024);
+    assert_eq!(out.len(), 1);
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::Layer), (1, 0));
+}
+
+#[test]
+fn diag_event_carries_absolute_offset() {
+    // 事件偏移锚定解码对象：前导完好记录之后损坏记录的起始绝对偏移
+    let good = gen::log_record(10, 0, 1, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+    let mut bytes = good.clone();
+    bytes.extend(gen::corrupt_record(b"zz")); // len=0 → LenMin
+    let (_, stats, diag) = decode_diag(&bytes, 0, 64);
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::LenMin), (1, good.len() as u64));
+    let ev = first_detail(&diag);
+    assert_eq!(ev["offset"], good.len() as u64);
+}
+
+#[test]
+fn diag_event_header_snapshot_20_bytes() {
+    // 完整 20 字节头部快照（存储头 + 标准头），结构字段可读
+    let good = gen::log_record(10, 0, 1, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
+    let mut bytes = good;
+    bytes.extend(gen::corrupt_record(b"zz"));
+    let (_, _, diag) = decode_diag(&bytes, 0, 1024);
+    let ev = first_detail(&diag);
+    let header = ev["header"].as_str().unwrap();
+    assert_eq!(header.split(' ').count(), 20);
+    assert!(header.starts_with("44 4c 54 01"), "快照以存储头魔数开头");
+    assert_eq!(ev["declaredLen"], 0); // corrupt_record 声明 len=0
+    assert_eq!(ev["htyp"], 0x20);
+    assert_eq!(ev["ecu"], "ECU1");
+    assert_eq!(ev["mcnt"], 1);
+}
+
+#[test]
+fn diag_event_snapshot_truncated_marks_short_record() {
+    // EOF 残余不足一条：快照按实际可得字节，缺字段显式缺省（无 declaredLen/mcnt）
+    let mut bytes = [0x44u8, 0x4C, 0x54, 0x01].to_vec();
+    bytes.extend_from_slice(&[0x00, 0x00]);
+    let (out, stats, diag) = decode_diag(&bytes, 0, 256);
+    assert!(out.is_empty());
+    assert_eq!(stats.corrupt_skips, 1);
+    assert_eq!(diag.bucket(FailReason::EofResidue), (1, 0));
+    let ev = first_detail(&diag);
+    assert_eq!(ev["header"].as_str().unwrap().split(' ').count(), 6);
+    assert!(ev.get("declaredLen").is_none());
+    assert!(ev.get("mcnt").is_none());
+    assert_eq!(ev["reason"], "DLT_SKIP_EOF_RESIDUE");
+}
+
+#[test]
+fn diag_events_capped_at_detail_limit() {
+    // 150 条损坏：细节行封顶 100，分桶计数全量 150
+    let mut bytes = Vec::new();
+    for _ in 0..150 {
+        bytes.extend(gen::corrupt_record(b"x"));
+    }
+    let (_, stats, diag) = decode_diag(&bytes, 0, 1024);
+    assert_eq!(stats.corrupt_skips, 150);
+    assert_eq!(diag.details().len(), super::DETAIL_LIMIT);
+    assert_eq!(diag.bucket(FailReason::LenMin).0, 150);
+    assert_eq!(diag.total_skips(), 150);
+}
+
+#[test]
+fn diag_bucket_counts_match_total_skips() {
+    // 聚合口径两码计数 == 各细分桶计数之和（corrupt / truncated 各自对账）
+    let mut bytes = Vec::new();
+    bytes.extend(gen::corrupt_record(b"a")); // LenMin → corrupt
+    bytes.extend(gen::corrupt_record(b"b")); // LenMin → corrupt
+    let (_, stats, diag) = decode_diag(&bytes, 0, 1024);
+    let corrupt_sum: u64 = FailReason::ALL
+        .iter()
+        .filter(|r| **r != FailReason::LenMax)
+        .map(|r| diag.bucket(*r).0)
+        .sum();
+    assert_eq!(corrupt_sum, stats.corrupt_skips);
+    assert_eq!(diag.bucket(FailReason::LenMax).0, stats.truncated_skips);
+}
+
+#[test]
+fn diag_bucket_first_offset_recorded() {
+    // 分桶记首次出现偏移，计数含全部出现次数
+    let good = gen::nonverbose_record(0, 1, 4660, &[0xe8, 0x03]);
+    let mut bytes = good.clone();
+    bytes.extend(gen::corrupt_record(b"y"));
+    bytes.extend(gen::corrupt_record(b"z"));
+    let (_, _, diag) = decode_diag(&bytes, 0, 4096);
+    assert_eq!(diag.bucket(FailReason::LenMin), (2, good.len() as u64));
+}
+
+#[test]
+fn diag_event_no_payload_by_default() {
+    // 默认档（快照关）：事件不含 payload 字段
+    let bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b'], false), 1);
+    let (_, _, diag) = decode_diag(&bytes, 0, 256);
+    let ev = first_detail(&diag);
+    assert_eq!(ev["reason"], "DLT_SKIP_PARAM_SHORT");
+    assert!(ev.get("payload").is_none());
+}
+
+#[test]
+fn diag_event_payload_snapshot_truncated_to_record_bounds() {
+    // 快照长度 4：payload 前 4 字节（实际可得 12 字节 → 截到 4），不超记录边界
+    let bytes = gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b', b'c', b'd', b'e', b'f'], false), 1);
+    let (_, _, diag) = decode_diag(&bytes, 4, 256);
+    let ev = first_detail(&diag);
+    assert_eq!(ev["reason"], "DLT_SKIP_PARAM_SHORT");
+    assert_eq!(ev["payload"], "00 02 00 00");
+}
+
+#[test]
+fn diag_control_len_and_nonverbose_len_reasons() {
+    // 控制消息与 non-verbose payload 不足各归其码
+    // 控制消息：MSTP=3，payload 仅 2 字节
+    let msin = (3u8 << 1);
+    let ctl = gen::record(0, 0, "ECU1", 1, false, None, None, None,
+        Some((msin, 0, "CM", "TST")), &[0x01, 0x02]);
+    let (_, _, diag) = decode_diag(&ctl, 0, 256);
+    assert_eq!(diag.bucket(FailReason::ControlLen), (1, 0));
+    // non-verbose：payload 仅 2 字节（不足 4 字节标识）
+    let nv = gen::record(0, 0, "ECU1", 1, false, None, None, None,
+        Some((4u8 << 5, 0, "TAPP", "TCTX")), &[0x01, 0x02]);
+    let (_, _, diag) = decode_diag(&nv, 0, 256);
+    assert_eq!(diag.bucket(FailReason::NonVerboseLen), (1, 0));
+}

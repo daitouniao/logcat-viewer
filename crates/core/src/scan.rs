@@ -309,6 +309,8 @@ fn scan_stream_judging(
         return (None, None);
     }
     let mut decoder = (filled == 4 && head == crate::format::DLT_MAGIC).then(DltDecoder::new);
+    // 探针扫描不落诊断文件：一次性丢弃记录器（分桶不外泄）
+    let mut throwaway = crate::format::dlt::decode::DiagRecorder::new(0);
     let mut scan = TimeScan::new();
     let mut done: u64 = 0;
     {
@@ -320,7 +322,7 @@ fn scan_stream_judging(
             match &mut decoder {
                 Some(d) => {
                     let mut lines = Vec::new();
-                    d.feed(chunk, &mut lines);
+                    d.feed(chunk, &mut lines, &mut throwaway);
                     for line in lines.drain(..) {
                         scan.feed_line(line.as_bytes());
                     }
@@ -346,7 +348,7 @@ fn scan_stream_judging(
         }
         if let Some(d) = &mut decoder {
             let mut lines = Vec::new();
-            d.finish(&mut lines);
+            d.finish(&mut lines, &mut throwaway);
             for line in lines.drain(..) {
                 scan.feed_line(line.as_bytes());
             }

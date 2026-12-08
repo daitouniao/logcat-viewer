@@ -7332,9 +7332,11 @@ fn dlt_middle_corruption_counts_warnings() {
     assert_eq!(h.row_count().unwrap(), 3, "损坏记录被跳过，其余正常产出");
     let desc = h.descriptor_json().unwrap();
     let warnings = desc["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "损坏跳过计一次");
+    assert_eq!(warnings.len(), 2, "聚合损坏 + 细分码（dlt-decode-diagnostics）");
     assert_eq!(warnings[0]["code"], "DLT_RECORD_SKIPPED");
     assert_eq!(warnings[0]["count"], 1);
+    assert_eq!(warnings[1]["code"], "DLT_SKIP_LEN_MIN");
+    assert_eq!(warnings[1]["count"], 1);
     h.close().unwrap();
     drop(h);
     assert_no_dlt_artifact(&dir);
@@ -8654,5 +8656,390 @@ fn scan_failure_reports_error_event() {
     assert_eq!(cache_files, 0, "扫描失败不写缓存");
     h.close().unwrap();
     drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ── DLT 解码诊断（dlt-decode-diagnostics change：tasks 3.1–3.5 / 4.1）──
+
+/// 诊断文件名集合（非锁标记的 `logcat_dtdiag_<纯数字>` 文件）。
+fn dtdiag_files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_string();
+            n.starts_with("logcat_dtdiag_")
+                && !n.ends_with(".lock")
+                && p.is_file()
+        })
+        .collect()
+}
+
+fn dlt_request_snap(file: &Path, dir: &Path, snap: u64) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&dlt_request(file, dir, "Auto")).unwrap();
+    v["options"]["dltPayloadSnapshot"] = json!(snap);
+    v.to_string()
+}
+
+/// 完好 + 损坏 + 完好：损坏记录（len=0 → LenMin）位于首条记录之后。
+fn dlt_corrupt_middle() -> (Vec<u8>, usize) {
+    let good = dlt_one_record();
+    let mut bytes = good.clone();
+    bytes.extend(gen::corrupt_record(b"garbage"));
+    bytes.extend(dlt_one_record());
+    bytes.extend(dlt_one_record());
+    (bytes, good.len())
+}
+
+#[test]
+fn dlt_diag_file_survives_source_close() {
+    let dir = temp_dir("dlt-diag-survive");
+    let (bytes, _) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3);
+    // 装载完成即有诊断文件：元数据头 + 细节事件
+    let diags = dtdiag_files(&dir);
+    assert_eq!(diags.len(), 1, "诊断文件应在 tempDir：{:?}", dtdiag_files(&dir));
+    let content = fs::read_to_string(&diags[0]).unwrap();
+    assert!(content.starts_with("# dlt-diag v1\n"), "元数据头起始");
+    assert!(content.contains("# object "), "解码对象标识在位");
+    assert!(content.contains("# time "), "生成时间在位");
+    assert!(content.contains("DLT_SKIP_LEN_MIN"), "损坏事件已记录");
+    // 源关闭：解码产物删净，诊断文件保留（design D2 租约解耦）
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    assert_eq!(dtdiag_files(&dir).len(), 1, "源关闭后诊断文件保留");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_file_summary_written_on_normal_finish() {
+    let dir = temp_dir("dlt-diag-summary");
+    let (bytes, good_len) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    h.close().unwrap();
+    drop(h);
+    let diag = &dtdiag_files(&dir)[0];
+    let content = fs::read_to_string(diag).unwrap();
+    // 汇总段：行数、分桶（count + 首次偏移）、聚合口径合计
+    assert!(content.contains("# summary\n"), "收尾汇总段在位");
+    assert!(content.contains("# rows 3\n"), "总解码行数 3");
+    assert!(
+        content.contains(&format!("# DLT_SKIP_LEN_MIN count=1 first={good_len}\n")),
+        "分桶计数与首次偏移在位"
+    );
+    assert!(content.contains("# DLT_RECORD_SKIPPED total=1\n"), "聚合损坏合计");
+    assert!(content.contains("# DLT_TRUNCATED total=0\n"), "聚合超长合计");
+    assert!(!content.contains("# cancelled"), "正常完成无取消标注");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_path_in_error_detail_on_first_record_failure() {
+    let dir = temp_dir("dlt-diag-firstfail");
+    let mut bytes = vec![0x44u8, 0x4C, 0x54, 0x01];
+    bytes.extend_from_slice(&[0x00u8; 32]);
+    let file = dlt_write(&dir, "bad.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Failed);
+    let events = h.poll_events().unwrap();
+    let err = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Error(err) => Some(err),
+            _ => None,
+        })
+        .expect("应有终态错误事件");
+    assert_eq!(err.code, DLT_DECODE_FAILED);
+    // design D7：错误详情附诊断文件路径字段
+    let diag_path = err
+        .params
+        .get("diagPath")
+        .and_then(|v| v.as_str())
+        .expect("终态错误应携带 diagPath");
+    assert!(Path::new(diag_path).starts_with(&dir), "diagPath 指向 tempDir");
+    let content = fs::read_to_string(diag_path).unwrap();
+    assert!(content.contains("# summary\n"));
+    assert!(content.contains("# rows 0\n"), "首条失败零行");
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    assert!(Path::new(diag_path).exists(), "失败收尾后诊断文件保留");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_summary_written_on_cancel() {
+    let dir = temp_dir("dlt-diag-cancel");
+    let (bytes, _) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.hold_loader();
+    h.commit().unwrap();
+    h.cancel().unwrap();
+    h.release_loader();
+    // 取消后解码产物删净、诊断文件保留且汇总段标注未完整解码（spec「取消收尾汇总照写」）
+    assert!(wait_until(|| {
+        !fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("logcat_dlt_"))
+    }));
+    let diags = dtdiag_files(&dir);
+    assert_eq!(diags.len(), 1, "取消收尾诊断文件保留");
+    let content = fs::read_to_string(&diags[0]).unwrap();
+    assert!(content.contains("# summary\n"), "取消出口汇总段照写");
+    assert!(content.contains("# cancelled true\n"), "取消标注在位");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_write_failure_does_not_block_decode() {
+    // best-effort：诊断文件命名冲突耗尽重试 → 创建放弃，解码与警告不受影响
+    let dir = temp_dir("dlt-diag-blocked");
+    let (bytes, _) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    // 序号拨到预占用段：产物 seq 取 base，诊断 seq 取 base+1.. 起连续冲突 ≥ 重试上限 8
+    set_seq_for_test(300_000);
+    for k in 300_001..=300_040 {
+        fs::write(dir.join(format!("logcat_dtdiag_{k}")), b"occupied").unwrap();
+    }
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 3, "诊断创建失败不阻断解码");
+    let desc = h.descriptor_json().unwrap();
+    let warnings = desc["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "警告计数不受诊断缺失影响");
+    h.close().unwrap();
+    drop(h);
+    assert_no_dlt_artifact(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_payload_snapshot_absent_by_default() {
+    // 默认档（快照关）：事件不含 payload 字段
+    let dir = temp_dir("dlt-diag-nosnap");
+    let mut bytes = dlt_one_record();
+    bytes.extend(gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b'], false), 1));
+    bytes.extend(dlt_one_record());
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let content = fs::read_to_string(&dtdiag_files(&dir)[0]).unwrap();
+    let event_line = content.lines().find(|l| l.starts_with("{\"offset\"")).unwrap();
+    let ev: serde_json::Value = serde_json::from_str(event_line).unwrap();
+    assert_eq!(ev["reason"], "DLT_SKIP_PARAM_SHORT");
+    assert!(ev.get("payload").is_none(), "默认档不记 payload");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_payload_snapshot_truncated_to_record_bounds() {
+    // 快照长度 4：payload 前 4 字节，不超配置值与记录边界
+    let dir = temp_dir("dlt-diag-snap4");
+    let mut bytes = dlt_one_record();
+    bytes.extend(gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b', b'c', b'd', b'e', b'f'], false), 1));
+    bytes.extend(dlt_one_record());
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request_snap(&file, &dir, 4);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let content = fs::read_to_string(&dtdiag_files(&dir)[0]).unwrap();
+    let event_line = content.lines().find(|l| l.starts_with("{\"offset\"")).unwrap();
+    let ev: serde_json::Value = serde_json::from_str(event_line).unwrap();
+    assert_eq!(ev["reason"], "DLT_SKIP_PARAM_SHORT");
+    assert_eq!(ev["payload"], "00 02 00 00");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_warnings_carry_fine_grained_codes() {
+    // 细分原因码随警告计数下发（{ code, count } 形状不变），聚合在前细分在后
+    let dir = temp_dir("dlt-warn-fine");
+    let (bytes, _) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let warnings = h.descriptor_json().unwrap()["warnings"].as_array().unwrap().clone();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0]["code"], "DLT_RECORD_SKIPPED");
+    assert_eq!(warnings[0]["count"], 1);
+    assert_eq!(warnings[1]["code"], "DLT_SKIP_LEN_MIN");
+    assert_eq!(warnings[1]["count"], 1);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_aggregate_warning_counts_unchanged() {
+    // 聚合口径 = 细分之和：LenMin + ParamShort 两类损坏 → RECORD_SKIPPED=2 + 两条细分
+    let dir = temp_dir("dlt-warn-agg");
+    let mut bytes = dlt_one_record();
+    bytes.extend(gen::corrupt_record(b"g1")); // LenMin
+    bytes.extend(gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
+        &gen::raw_ti_param(0x0000_0200, &[0x0a, 0x00, b'a', b'b'], false), 1)); // ParamShort
+    bytes.extend(dlt_one_record());
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 2);
+    let warnings = h.descriptor_json().unwrap()["warnings"].as_array().unwrap().clone();
+    assert_eq!(warnings.len(), 3, "聚合 1 + 细分 2");
+    assert_eq!(warnings[0]["code"], "DLT_RECORD_SKIPPED");
+    assert_eq!(warnings[0]["count"], 2, "聚合损坏 = 各细分之和");
+    let codes: Vec<&str> = warnings[1..].iter().map(|w| w["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&"DLT_SKIP_LEN_MIN"));
+    assert!(codes.contains(&"DLT_SKIP_PARAM_SHORT"));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_display_path_unchanged_with_diag_detail() {
+    // 诊断存在时源描述显示路径仍取用户所选源文件（design D7 不碰显示路径口径）
+    let dir = temp_dir("dlt-diag-display");
+    let (bytes, _) = dlt_corrupt_middle();
+    let file = dlt_write(&dir, "sample.dlt", &bytes);
+    let req = dlt_request(&file, &dir, "Auto");
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    let desc = h.descriptor_json().unwrap();
+    assert_eq!(desc["displayPath"], file.to_string_lossy().as_ref());
+    assert!(
+        !desc["displayPath"].as_str().unwrap().contains("logcat_dtdiag_"),
+        "显示路径不得出现诊断文件路径"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_offset_anchored_to_gzip_stream() {
+    // gzip+DLT 直解：诊断文件标识解压流为解码对象，事件偏移为解压流内偏移
+    let dir = temp_dir("dlt-diag-gz");
+    let good = dlt_one_record();
+    let mut inner = good.clone();
+    inner.extend(gen::corrupt_record(b"g"));
+    inner.extend(dlt_one_record());
+    let file = gz_write(&dir, "trace.dlt.gz", &gzip_bytes(&inner));
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 2);
+    let diags = dtdiag_files(&dir);
+    assert_eq!(diags.len(), 1, "直解诊断文件应在 tempDir");
+    let content = fs::read_to_string(&diags[0]).unwrap();
+    assert!(content.contains("(decompressed stream)"), "元数据头标识解压流：{}", content.lines().nth(1).unwrap_or(""));
+    assert!(
+        content.contains(&format!("# DLT_SKIP_LEN_MIN count=1 first={}\n", good.len())),
+        "事件偏移为解压流内偏移（首条记录之后）"
+    );
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlt_diag_written_for_compressed_entry_decode() {
+    // zip entry 暂存解码：诊断文件元数据头标识暂存副本（zsrc）
+    let dir = temp_dir("dlt-diag-zip");
+    let mut inner = dlt_one_record();
+    inner.extend(gen::corrupt_record(b"g"));
+    inner.extend(dlt_one_record());
+    let file = zip_write(
+        &dir,
+        "dlt.zip",
+        &[("trace.dlt", &inner[..], zip::CompressionMethod::Deflated)],
+    );
+    let req = compressed_request(&file, &dir, None);
+    let h = SourceHandle::plan(&req).unwrap();
+    h.commit().unwrap();
+    wait_state(&h, State::Loaded);
+    assert_eq!(h.row_count().unwrap(), 2);
+    let diags = dtdiag_files(&dir);
+    assert_eq!(diags.len(), 1);
+    let content = fs::read_to_string(&diags[0]).unwrap();
+    assert!(
+        content.contains("# object ") && content.contains("logcat_zsrc_"),
+        "元数据头标识暂存副本为解码对象"
+    );
+    // 暂存副本内偏移：损坏记录位于首条记录之后（zsrc 即解压流）
+    let good_len = dlt_one_record().len();
+    assert!(content.contains(&format!("# DLT_SKIP_LEN_MIN count=1 first={good_len}\n")));
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn maintain_reclaims_orphan_diag_file() {
+    // 无锁标记诊断文件按前缀识别回收（design D2 孤儿模型）
+    let dir = temp_dir("dlt-diag-maintain");
+    fs::write(dir.join("logcat_dtdiag_7"), b"# dlt-diag v1\n").unwrap();
+    let req = json!({
+        "cacheDir": dir.join("cache").to_string_lossy(),
+        "tempDir": dir.to_string_lossy(),
+        "entryLimitBytes": 8_388_608,
+        "dirLimitBytes": 134_217_728,
+    })
+    .to_string();
+    crate::maintain::maintain(&req).unwrap();
+    assert!(!dir.join("logcat_dtdiag_7").exists(), "孤儿诊断文件被维护回收");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn maintain_skips_diag_file_with_marker() {
+    // 同名标记被占用（并发装载中）→ 跳过不回收
+    let dir = temp_dir("dlt-diag-maintain-held");
+    let diag = dir.join("logcat_dtdiag_8");
+    fs::write(&diag, b"# dlt-diag v1\n").unwrap();
+    let held = locks::claim(&diag).unwrap();
+    let req = json!({
+        "cacheDir": dir.join("cache").to_string_lossy(),
+        "tempDir": dir.to_string_lossy(),
+        "entryLimitBytes": 8_388_608,
+        "dirLimitBytes": 134_217_728,
+    })
+    .to_string();
+    crate::maintain::maintain(&req).unwrap();
+    assert!(diag.exists(), "标记占用的诊断文件跳过");
+    drop(held);
     let _ = fs::remove_dir_all(&dir);
 }

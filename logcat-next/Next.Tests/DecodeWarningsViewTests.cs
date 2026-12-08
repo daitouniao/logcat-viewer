@@ -87,6 +87,23 @@ public class DecodeWarningsViewTests
         Assert.Equal("已加载 10 行", vm.StatusText);
     }
 
+    /// <summary>
+    /// 细分跳过码（DLT_SKIP_* 只追加族，dlt-decode-diagnostics）按未知码回退：
+    /// 不阻塞呈现；用户可见计数由聚合码承载，细分码不重复展示。
+    /// </summary>
+    [Fact]
+    public void FineGrainedSkipCodeIsIgnoredGracefully()
+    {
+        var vm = new MainViewModel(MakeLoc());
+        vm.AttachDocumentForTest(new MarkTestSupport.StubView { TotalRows = 10 }, 10);
+        vm.SetDecodeWarningsForTest(
+            new LogcoreWarning("DLT_RECORD_SKIPPED", 2),
+            new LogcoreWarning("DLT_SKIP_PARAM_TYLE", 2));
+
+        Assert.Contains("已跳过 2 条无法解码的损坏记录", vm.StatusText);
+        Assert.DoesNotContain("DLT_SKIP", vm.StatusText);
+    }
+
     /// <summary>警告与错误不互相覆盖：后续错误提示按既有通道呈现，警告段只挂在装载完成文案。</summary>
     [Fact]
     public void LaterErrorReplacesWarningText()

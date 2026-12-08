@@ -22,6 +22,9 @@ const LIVE_PREFIX: &str = "logcat_live_";
 const DLT_PREFIX: &str = "logcat_dlt_";
 /// 解压产物（压缩 change D2）：`logcat_zsrc_<纯数字>` 文件，与解码产物同生命周期。
 const ZSRC_PREFIX: &str = "logcat_zsrc_";
+/// DLT 解码诊断文件（dlt-decode-diagnostics design D2）：`logcat_dtdiag_<纯数字>`，
+/// 不领租约（无锁标记），按孤儿模型回收——活过源关闭与会话，下次启动清除。
+const DTDIAG_PREFIX: &str = "logcat_dtdiag_";
 const LIVE_EXT: &str = ".log";
 const LOCK_EXT: &str = ".lock";
 const DEFAULT_ENTRY_LIMIT: u64 = 1 << 30;
@@ -229,6 +232,7 @@ fn maintain_temp(dir: &Path, stats: &mut Stats) {
             || is_capture_file(name, meta)
             || is_decode_file(name, meta)
             || is_zsrc_file(name, meta)
+            || is_dtdiag_file(name)
         {
             match locks::try_take(&locks::marker_path(path)) {
                 Ok(held) => {
@@ -334,6 +338,14 @@ fn is_zsrc_file(name: &str, meta: &fs::Metadata) -> bool {
 
 fn is_zsrc_name(name: &str) -> bool {
     name.strip_prefix(ZSRC_PREFIX)
+        .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+/// 诊断文件：`logcat_dtdiag_<纯数字>`（无扩展名）。不进 marker_owner——
+/// 诊断文件本无锁标记，凭空出现的同名 .lock 不视为其归属。
+fn is_dtdiag_file(name: &str) -> bool {
+    name.strip_prefix(DTDIAG_PREFIX)
         .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or(false)
 }

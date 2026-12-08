@@ -28,7 +28,9 @@ use crate::events::{Event, EventQueue, Progress, Stage};
 use crate::compress;
 use crate::compress::Kind as CKind;
 use crate::format;
-use crate::format::dlt::decode::{DecodeStats, DltDecoder, WIRE_DLT_RECORD_SKIPPED, WIRE_DLT_TRUNCATED};
+use crate::format::dlt::decode::{
+    DecodeStats, DiagRecorder, DltDecoder, FailReason, WIRE_DLT_RECORD_SKIPPED, WIRE_DLT_TRUNCATED,
+};
 use crate::identity::Identity;
 use crate::locks;
 use crate::marks::Marks;
@@ -2537,6 +2539,14 @@ fn compressed_load_core(
     enter_stage(shared, Stage::Decoding, estimate);
     let plan_format = inner.lock().unwrap().format;
     let direct_decode = info.kind == CKind::Gzip && plan_format == Format::Dlt;
+    let snap_len = inner.lock().unwrap().request.options.dlt_payload_snapshot;
+    let mut recorder = DiagRecorder::new(snap_len);
+    // gzip+DLT 直解的诊断文件：解码对象 = 解压流（元数据头如实标识，design D4）
+    let mut diag = if direct_decode {
+        create_diag_file(&temp_dir, &format!("{} (decompressed stream)", open_path))
+    } else {
+        None
+    };
     let mut decoder = DltDecoder::new();
     let mut decode_lines: Vec<String> = Vec::new();
     let mut decode_rows: u64 = 0;
@@ -2547,7 +2557,7 @@ fn compressed_load_core(
         progress_out += chunk.len() as u64;
         shared.progress.advance(progress_out);
         if direct_decode {
-            decoder.feed(chunk, &mut decode_lines);
+            decoder.feed(chunk, &mut decode_lines, &mut recorder);
             for line in decode_lines.drain(..) {
                 decode_rows += 1;
                 std::io::Write::write_all(&mut zsrc_writer, line.as_bytes())
@@ -2591,13 +2601,23 @@ fn compressed_load_core(
     };
     drop(sink);
     match extract_result {
-        Err(e) => return Err(e),
+        Err(e) => {
+            // 提取中断（取消/IO 错误）：诊断收尾照写已记录事件（design D6 取消出口）
+            flush_diag(
+                &mut diag,
+                &recorder,
+                decode_rows,
+                decoder.stats(),
+                shared.cancelled.load(Ordering::SeqCst),
+            );
+            return Err(e);
+        }
         Ok(()) => {}
     }
 
     // gzip+DLT 单遍直解收尾：finish 余行、首条失败判据（与解码装载同口径）
     if direct_decode {
-        decoder.finish(&mut decode_lines);
+        decoder.finish(&mut decode_lines, &mut recorder);
         let mut werr = None;
         for line in decode_lines.drain(..) {
             decode_rows += 1;
@@ -2614,16 +2634,27 @@ fn compressed_load_core(
             .map(|e| io_error(zsrc_str.clone(), &e));
         drop(zsrc_writer);
         let stats = decoder.stats();
+        // 诊断收尾（design D6 三出口同口径，best-effort）
+        flush_diag(
+            &mut diag,
+            &recorder,
+            decode_rows,
+            stats,
+            shared.cancelled.load(Ordering::SeqCst),
+        );
         if let Some(e) = werr.or(flush_err) {
             return Err(e);
         }
         if decode_rows == 0 && stats.corrupt_skips + stats.truncated_skips > 0 {
-            return Err(CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)));
+            return Err(with_diag_path(
+                CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)),
+                &diag,
+            ));
         }
         {
             let mut g = inner.lock().unwrap();
             if let Some(desc) = g.descriptor.as_mut() {
-                desc.warnings = build_warnings(&stats);
+                desc.warnings = build_warnings(&stats, &recorder);
             }
         }
         // 直解产物即规范文本产物：装载 src = zsrc
@@ -2923,6 +2954,10 @@ fn load_decode(
     // 解码阶段：字节进度、记录粒度取消（规范「解码进度与取消」）
     enter_stage(shared, Stage::Decoding, Some(total));
     let mut src = open_source(decode_src).map_err(|e| io_error(decode_src.to_string(), &e))?;
+    let snap_len = inner.lock().unwrap().request.options.dlt_payload_snapshot;
+    let mut recorder = DiagRecorder::new(snap_len);
+    // 诊断文件 best-effort（design D1/D2）：创建失败不影响解码，事件仅入分桶
+    let mut diag = create_diag_file(&temp_dir, decode_src);
     let mut decoder = DltDecoder::new();
     let mut writer = std::io::BufWriter::new(out);
     let mut lines: Vec<String> = Vec::new();
@@ -2944,7 +2979,7 @@ fn load_decode(
         if read == 0 {
             break 'decode Ok(());
         }
-        decoder.feed(&buf[..read], &mut lines);
+        decoder.feed(&buf[..read], &mut lines, &mut recorder);
         off += read as u64;
         for line in lines.drain(..) {
             rows += 1;
@@ -2959,7 +2994,7 @@ fn load_decode(
     let result = match decode_result {
         Err(e) => Err(e),
         Ok(()) => {
-            decoder.finish(&mut lines);
+            decoder.finish(&mut lines, &mut recorder);
             let mut write_err = None;
             for line in lines.drain(..) {
                 rows += 1;
@@ -2979,13 +3014,24 @@ fn load_decode(
                 let stats = decoder.stats();
                 // 首条失败不打开（规范「重同步与损坏计数」）：零行 + 存在跳过 = 首条失败
                 if rows == 0 && stats.corrupt_skips + stats.truncated_skips > 0 {
-                    Err(CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)))
+                    Err(with_diag_path(
+                        CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)),
+                        &diag,
+                    ))
                 } else {
                     Ok(stats)
                 }
             }
         }
     };
+    // 诊断收尾（design D6 三出口同口径，best-effort）
+    flush_diag(
+        &mut diag,
+        &recorder,
+        rows,
+        decoder.stats(),
+        shared.cancelled.load(Ordering::SeqCst),
+    );
     drop(writer);
     let stats = match result {
         Ok(stats) => stats,
@@ -2996,7 +3042,7 @@ fn load_decode(
     {
         let mut g = inner.lock().unwrap();
         if let Some(desc) = g.descriptor.as_mut() {
-            desc.warnings = build_warnings(&stats);
+            desc.warnings = build_warnings(&stats, &recorder);
         }
     }
 
@@ -3025,8 +3071,9 @@ fn load_decode(
     Ok(())
 }
 
-/// 警告计数组装：有跳过才产码，无警告为空集合。
-fn build_warnings(stats: &DecodeStats) -> Vec<WarningEntry> {
+/// 警告计数组装：有跳过才产码，无警告为空集合。聚合口径两码在前，
+/// 细分原因码（只追加族）随后（spec「细分原因码随描述可读」）。
+fn build_warnings(stats: &DecodeStats, recorder: &DiagRecorder) -> Vec<WarningEntry> {
     let mut warnings = Vec::new();
     if stats.corrupt_skips > 0 {
         warnings.push(WarningEntry {
@@ -3039,6 +3086,15 @@ fn build_warnings(stats: &DecodeStats) -> Vec<WarningEntry> {
             code: WIRE_DLT_TRUNCATED,
             count: stats.truncated_skips,
         });
+    }
+    for reason in FailReason::ALL {
+        let (count, _) = recorder.bucket(reason);
+        if count > 0 {
+            warnings.push(WarningEntry {
+                code: reason.wire(),
+                count,
+            });
+        }
     }
     warnings
 }
@@ -3078,6 +3134,93 @@ fn planned_dlt_path(temp: &Path) -> PathBuf {
 /// 解压产物命名（压缩 change D2）：`logcat_zsrc_<序号>`，maintain 按前缀识别回收。
 fn planned_zsrc_path(temp: &Path) -> PathBuf {
     temp.join(format!("logcat_zsrc_{}", next_seq()))
+}
+
+/// 诊断文件命名（dlt-decode-diagnostics design D1）：`logcat_dtdiag_<纯数字>`，
+/// 无扩展名与解码产物同风格；maintain 按前缀识别回收。
+fn planned_dtdiag_path(temp: &Path) -> PathBuf {
+    temp.join(format!("logcat_dtdiag_{}", next_seq()))
+}
+
+/// 诊断文件独占创建（best-effort，design D2/D6）：不创建锁标记（不领租约，源关闭/
+/// 取消/失败收尾均不删除）；冲突递增重试，创建失败返回 None 静默放弃。
+/// 文件以元数据头起始：格式版本、解码对象标识、生成时间。
+type DiagFile = (PathBuf, std::io::BufWriter<std::fs::File>);
+
+fn create_diag_file(temp: &Path, decode_src: &str) -> Option<DiagFile> {
+    for _ in 0..8 {
+        let path = planned_dtdiag_path(temp);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let mut w = std::io::BufWriter::new(file);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = std::io::Write::write_all(&mut w, b"# dlt-diag v1\n");
+                let _ = std::io::Write::write_all(
+                    &mut w,
+                    format!("# object {}\n", decode_src).as_bytes(),
+                );
+                let _ = std::io::Write::write_all(&mut w, format!("# time {}\n", ts).as_bytes());
+                return Some((path, w));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// 诊断收尾（design D6 三出口同口径：正常完成 / 终态失败 / 取消）：
+/// 细节行 + 汇总段，best-effort 静默吞写错误。取消时汇总段标注未完整解码。
+fn flush_diag(
+    diag: &mut Option<DiagFile>,
+    recorder: &DiagRecorder,
+    rows: u64,
+    stats: DecodeStats,
+    cancelled: bool,
+) {
+    use std::io::Write;
+    let Some((_, w)) = diag.as_mut() else {
+        return;
+    };
+    for line in recorder.details() {
+        let _ = w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n"));
+    }
+    let _ = w.write_all(b"# summary\n");
+    let _ = w.write_all(format!("# rows {}\n", rows).as_bytes());
+    if cancelled {
+        let _ = w.write_all(b"# cancelled true\n");
+    }
+    for reason in FailReason::ALL {
+        let (count, first) = recorder.bucket(reason);
+        if count > 0 {
+            let _ = w.write_all(
+                format!("# {} count={} first={}\n", reason.wire(), count, first).as_bytes(),
+            );
+        }
+    }
+    let _ = w.write_all(
+        format!("# {} total={}\n", WIRE_DLT_RECORD_SKIPPED, stats.corrupt_skips).as_bytes(),
+    );
+    let _ = w.write_all(
+        format!("# {} total={}\n", WIRE_DLT_TRUNCATED, stats.truncated_skips).as_bytes(),
+    );
+    let _ = w.flush();
+}
+
+/// DLT 终态错误附诊断文件路径字段（design D7）：仅当诊断文件创建成功；
+/// 不改源描述显示路径口径。
+fn with_diag_path(mut err: CoreError, diag: &Option<DiagFile>) -> CoreError {
+    if let Some((p, _)) = diag {
+        err = err.with("diagPath", Value::from(p.to_string_lossy().to_string()));
+    }
+    err
 }
 
 /// 先取得同名锁标记、再独占创建解压产物（与解码产物同形）。

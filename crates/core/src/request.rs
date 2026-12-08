@@ -44,6 +44,8 @@ pub struct Options {
     pub sidecar: Option<SidecarCfg>,
     /// 宿主显式编码；`None` 表示自动判定。
     pub encoding: Option<Encoding>,
+    /// DLT 诊断 payload 快照长度（design D5）：0 = 关（默认），正值按可得字节截取。
+    pub dlt_payload_snapshot: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -257,12 +259,23 @@ fn parse_options(value: Option<&Value>) -> CoreResult<Options> {
         },
     };
 
+    let dlt_payload_snapshot = match obj.get("dltPayloadSnapshot") {
+        None => 0,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| CoreError::invalid_arg("options.dltPayloadSnapshot"))?;
+            n as usize
+        }
+    };
+
     Ok(Options {
         probe_window_bytes,
         probe_threshold,
         temp_dir: PathBuf::from(temp_dir),
         sidecar,
         encoding,
+        dlt_payload_snapshot,
     })
 }
 
