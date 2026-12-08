@@ -3,7 +3,16 @@ using System.Text.Json;
 namespace Next.Interop;
 
 /// <summary>plan 结果：路由与预估大小；采集源大小未知为 null。</summary>
-public sealed record LogcorePlan(string Route, long? EstimatedSize);
+public sealed record LogcorePlan(string Route, long? EstimatedSize, LogcoreCompressedPlan? Compressed = null);
+
+/// <summary>
+/// 压缩源 plan 信息（压缩 change D3/D4）：kind 为 Gzip 时无 entry 语义；
+/// listing = Directory 时 entries 即完整清单（zip/7z），Stream 时清单随扫描任务上报（tar.gz）。
+/// </summary>
+public sealed record LogcoreCompressedPlan(string Kind, string Listing, IReadOnlyList<LogcoreEntryInfo> Entries);
+
+/// <summary>容器 entry 清单项（目录列举型容器 plan 即返回）。</summary>
+public sealed record LogcoreEntryInfo(string Name, ulong Size, bool Encrypted, bool Supported);
 
 /// <summary>源格式声明的数据列（引擎契约：id 跨版本稳定，宿主按 id 取值）。</summary>
 public sealed record LogcoreColumnDef(string Id, string LabelKey, uint Width);

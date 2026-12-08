@@ -45,6 +45,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     AdbDevice? _selectedDevice;
     string? _captureFilePath;
     string? _openedFilePath;
+    /// <summary>当前文档来自容器 entry 时的选择（压缩 change D3）：F5 重载保留。</summary>
+    string? _openedEntry;
     string? _fallbackCopyPath;
     bool _captureDeviceLost;
     bool _followEnabled = true;
@@ -835,6 +837,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>文件选择对话框（打开与指定编码共用）；取消返回 null（design D2）。</summary>
     async Task<string?> PickLogFileAsync(TopLevel topLevel, string title)
     {
+        // 压缩扩展名按能力放行（压缩 change D6）：能力支持才入过滤引导；旧引擎仍可经
+        // 「所有文件」选择压缩文件，引擎按既有嗅探明确拒收，行为自洽
+        string[] patterns = Capabilities.CompressedOpen == CapabilitySupport.Supported
+            ? ["*.log", "*.txt", "*.dlt", "*.gz", "*.zip", "*.tar.gz", "*.tgz", "*.7z"]
+            : ["*.log", "*.txt", "*.dlt"];
         var files = await topLevel.StorageProvider.OpenFilePickerAsync(
             new Avalonia.Platform.Storage.FilePickerOpenOptions
             {
@@ -845,7 +852,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 [
                     new FilePickerFileType(_loc["Open.FileTypeLog"])
                     {
-                        Patterns = ["*.log", "*.txt", "*.dlt"],
+                        Patterns = patterns,
                     },
                     new FilePickerFileType(_loc["Open.FileTypeAll"]) { Patterns = ["*.*"] },
                 ],
@@ -853,8 +860,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         return files.Count > 0 && files[0].Path is { } path ? path.LocalPath : null;
     }
 
-    /// <summary>装载流程：plan → commit → 轮询事件至 done；错误落在状态栏（spec 数据来源不可用）。</summary>
-    public async Task LoadFileAsync(string path, OpenEncoding encoding = OpenEncoding.Auto)
+    /// <summary>
+    /// 装载流程：plan →（容器源：entry 选择）→ commit → 轮询事件至 done；错误落在状态栏
+    /// （spec 数据来源不可用）。容器 entry 选择发生在视图重置之前：取消选择不改变当前文档。
+    /// </summary>
+    public async Task LoadFileAsync(string path, OpenEncoding encoding = OpenEncoding.Auto, string? entry = null)
     {
         if (CaptureActive)
         {
@@ -863,23 +873,37 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         // 进入源获取前等待启动维护结束（design D4/D8）：已完成时不产生额外等待，未完成时不冻结界面
         await _waitForMaintenance();
+        await Dispatcher.UIThread.InvokeAsync(() => _loadCts?.Cancel());
+
         var cts = new CancellationTokenSource();
         long generation = 0;
-        await Dispatcher.UIThread.InvokeAsync(() =>
-        {
-            _loadCts?.Cancel();
-            _loadCts = cts;
-            ResetForLoad();
-            generation = BeginLoad(path);
-        });
-
-        var token = cts.Token;
         var progress = new Progress<LogcoreProgress>(p => ApplyProgress(generation, path, p));
         try
         {
+            var token = cts.Token;
+            var source = LogFileLoader.Plan(path, AppStorage.Roots, encoding);
+            var selected = entry;
+            if (selected is null)
+            {
+                var resolution = await ResolveEntryAsync(source, token);
+                if (resolution.Cancelled)
+                {
+                    // 用户取消 entry 选择：整体取消，不进入装载、不重置视图
+                    source.Dispose();
+                    return;
+                }
+                selected = resolution.Entry;
+            }
+            // commit 点（压缩 D3）：此后按既有装载流程呈现
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                _loadCts = cts;
+                ResetForLoad();
+                generation = BeginLoad(path);
+            });
             // 装载成功才回调记录最近文件（含 0 行文件）；失败 / 取消不记录（design D4）
-            var outcome = await LogFileLoader.LoadAsync(
-                path, AppStorage.Roots, AppStorage.Settings.AddRecentFile, token, progress, encoding);
+            var outcome = await LogFileLoader.FinishAsync(
+                source, path, selected, AppStorage.Settings.AddRecentFile, token, progress);
             var old = _source;
             _source = outcome.Source;
             _ = Task.Run(() => old?.Dispose());
@@ -888,6 +912,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 _openedFilePath = path;
+                _openedEntry = selected;
                 _captureFilePath = null;
                 // 状态栏编码段随装载回执（design D7）；失败 / 取消不写入（ResetForLoad 已清）
                 _descriptorEncoding = outcome.Descriptor.Encoding;
@@ -1151,6 +1176,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>清空全部标记确认对话框委托（窗口注入，测试可替换）；取消零副作用。</summary>
     public Func<Task<bool>>? ConfirmClearMarks { get; set; }
+
+    /// <summary>
+    /// entry 选择界面委托（压缩 change D3）：容器源多 entry 时在 plan 与 commit 之间
+    /// 由窗口宿主提供选择；返回 null 表示用户取消。无宿主注册时多 entry 容器按
+    /// ENTRY_NOT_SELECTED 明确失败，不猜测 entry。
+    /// </summary>
+    Func<LogcoreSource, LogcoreCompressedPlan, CancellationToken, Task<string?>>? _entrySelector;
+
+    public void SetEntrySelector(
+        Func<LogcoreSource, LogcoreCompressedPlan, CancellationToken, Task<string?>> selector)
+    {
+        _entrySelector = selector;
+    }
 
     /// <summary>外部变更确认对话框委托（窗口注入，测试可替换）；参数为路径与「文件已缺失」标记；缺省视为确认。</summary>
     public Func<string, bool, Task<bool>>? ConfirmFileChanged { get; set; }
@@ -1736,7 +1774,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             return;
         }
-        await LoadFileAsync(_openedFilePath!);
+        // F5 重载保留 entry 选择（压缩 D3）：entry 不复存在按装载失败呈现（spec「重载保留 entry」）
+        await LoadFileAsync(_openedFilePath!, entry: _openedEntry);
     }
 
     /// <summary>装载成功后启动监测（design D5/D7）：启动前停止旧监测，以新装载为基线。</summary>
@@ -1782,7 +1821,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 return;   // 取消静默；文档已切换或已开始采集不重载
             }
-            await LoadFileAsync(path);
+            // 外部变更整份重载保留 entry 选择（压缩 change D3 / spec「重载保留 entry」）：
+            // entry 不复存在按装载失败呈现（core 同步或终态明确拒收）
+            await LoadFileAsync(path, entry: _openedEntry);
         });
     }
 
@@ -2352,6 +2393,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _fallbackCopyPath = null;
         _captureFilePath = null;
         _openedFilePath = null;
+        _openedEntry = null;
         _descriptorEncoding = null;
         _liveProvider = null;
         SetCaptureState(CaptureState.Idle);
@@ -2426,11 +2468,54 @@ public sealed class MainViewModel : INotifyPropertyChanged
         LogcoreErrorCodes.NotFound => "Error.Load.NotFound",
         LogcoreErrorCodes.UnsupportedFormat => "Error.Load.UnsupportedFormat",
         LogcoreErrorCodes.IoError => "Error.Load.IoError",
+        LogcoreErrorCodes.EntryNotSelected => "Error.Load.EntryNotSelected",
+        LogcoreErrorCodes.EntryNotFound => "Error.Load.EntryNotFound",
+        LogcoreErrorCodes.EntryUnsupported => "Error.Load.EntryUnsupported",
         LogcoreErrorCodes.ProxyLaunchFailed
             or LogcoreErrorCodes.ProxyDisconnect
             or LogcoreErrorCodes.ProxyLaunchTimeout => "Error.Load.ProxyUnavailable",
         _ => "Error.LoadFailed",
     };
+
+    /// <summary>
+    /// 容器 entry 选择解析（压缩 change D3）：单 entry 容器免选择；多 entry 弹选择框；
+    /// 流式列举型（tar.gz）清单与时间范围都随扫描渐进。返回 null = 用户取消。
+    /// </summary>
+    /// <summary>entry 解析结果：Entry 为 null 且 Cancelled 为 false 表示无需选择（普通文件 / gzip）。</summary>
+    private readonly record struct EntryResolution(string? Entry, bool Cancelled);
+
+    async Task<EntryResolution> ResolveEntryAsync(LogcoreSource source, CancellationToken token)
+    {
+        var compressed = source.PlanInfo.Compressed;
+        if (compressed is null || compressed.Kind == "Gzip")
+        {
+            // 无需选择：直接进入装载（gzip 无 entry 维度）
+            return new EntryResolution(null, false);
+        }
+        if (compressed.Listing == "Directory" && compressed.Entries.Count == 1)
+        {
+            // 单 entry 容器免选择（压缩 D3）；核心侧同样会自动补全，双保险
+            return new EntryResolution(compressed.Entries[0].Name, false);
+        }
+        var selector = _entrySelector;
+        if (selector is null)
+        {
+            throw new LogcoreException(
+                LogcoreErrorCodes.EntryNotSelected,
+                new Dictionary<string, System.Text.Json.JsonElement>(StringComparer.Ordinal));
+        }
+        var chosen = await selector(source, compressed, token);
+        return new EntryResolution(chosen, chosen is null);
+    }
+
+    /// <summary>
+    /// 打开对话框日志过滤模式（压缩 change D6）：能力支持才追加压缩扩展名引导；
+    /// 「所有文件」兜底恒在，旧引擎经它选择压缩文件按既有嗅探明确拒收。
+    /// </summary>
+    internal static string[] OpenFilterPatterns(CapabilitySupport compressedOpen) =>
+        compressedOpen == CapabilitySupport.Supported
+            ? ["*.log", "*.txt", "*.dlt", "*.gz", "*.zip", "*.tar.gz", "*.tgz", "*.7z"]
+            : ["*.log", "*.txt", "*.dlt"];
 
     /// <summary>装载开始：递增代次、清空进度并回到通用加载文案（design D8/D9）。</summary>
     internal long BeginLoad(string path)

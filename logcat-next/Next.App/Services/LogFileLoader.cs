@@ -20,12 +20,43 @@ public static class LogFileLoader
         Action<string>? onLoaded,
         CancellationToken token,
         IProgress<LogcoreProgress>? progress = null,
-        OpenEncoding encoding = OpenEncoding.Auto)
+        OpenEncoding encoding = OpenEncoding.Auto,
+        string? entry = null)
     {
-        var source = LogcoreSource.Plan(BuildRequest(path, roots, encoding));
+        var source = Plan(path, roots, encoding);
+        return await FinishAsync(source, path, entry, onLoaded, token, progress);
+    }
+
+    /// <summary>
+    /// 第一段拆分（压缩 change D3）：plan 完成返回句柄供调用方读取压缩信息
+    /// （entry 选择对话框在 plan 与 commit 之间进行）。失败抛异常且不产生句柄。
+    /// </summary>
+    public static LogcoreSource Plan(string path, StorageRoots roots, OpenEncoding encoding = OpenEncoding.Auto)
+    {
+        return LogcoreSource.Plan(BuildRequest(path, roots, encoding));
+    }
+
+    /// <summary>
+    /// 第二段拆分（压缩 change D3）：携带 entry 选择（容器源）或缺省提交，轮询事件至终态。
+    /// </summary>
+    public static async Task<LogLoadOutcome> FinishAsync(
+        LogcoreSource source,
+        string path,
+        string? entry,
+        Action<string>? onLoaded,
+        CancellationToken token,
+        IProgress<LogcoreProgress>? progress = null)
+    {
         try
         {
-            source.Commit();
+            if (entry is null)
+            {
+                source.Commit();
+            }
+            else
+            {
+                source.CommitEntry(entry);
+            }
             var throttle = new LoadProgressThrottle();
             ReportProgress(source, progress, throttle);   // 受理后立即上报首个快照（design D2）
 

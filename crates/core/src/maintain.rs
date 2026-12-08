@@ -20,6 +20,8 @@ const SPOOL_PREFIX: &str = "logcat_spool_";
 const LIVE_PREFIX: &str = "logcat_live_";
 /// 本地解码产物前缀（design 产物命名）。
 const DLT_PREFIX: &str = "logcat_dlt_";
+/// 解压产物（压缩 change D2）：`logcat_zsrc_<纯数字>` 文件，与解码产物同生命周期。
+const ZSRC_PREFIX: &str = "logcat_zsrc_";
 const LIVE_EXT: &str = ".log";
 const LOCK_EXT: &str = ".lock";
 const DEFAULT_ENTRY_LIMIT: u64 = 1 << 30;
@@ -223,7 +225,11 @@ fn maintain_temp(dir: &Path, stats: &mut Stats) {
             }
             continue;
         }
-        if is_spool_dir(name, meta) || is_capture_file(name, meta) || is_decode_file(name, meta) {
+        if is_spool_dir(name, meta)
+            || is_capture_file(name, meta)
+            || is_decode_file(name, meta)
+            || is_zsrc_file(name, meta)
+        {
             match locks::try_take(&locks::marker_path(path)) {
                 Ok(held) => {
                     drop(held);
@@ -270,7 +276,7 @@ fn maintain_temp(dir: &Path, stats: &mut Stats) {
 /// `.lock` 标记名 → 对应产物名。
 fn marker_owner(name: &str) -> Option<String> {
     let base = name.strip_suffix(LOCK_EXT)?;
-    if is_spool_name(base) || is_live_name(base) || is_dlt_name(base) {
+    if is_spool_name(base) || is_live_name(base) || is_dlt_name(base) || is_zsrc_name(base) {
         Some(base.to_string())
     } else {
         None
@@ -317,6 +323,17 @@ fn is_decode_file(name: &str, meta: &fs::Metadata) -> bool {
 
 fn is_dlt_name(name: &str) -> bool {
     name.strip_prefix(DLT_PREFIX)
+        .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+/// 解压产物：`logcat_zsrc_<纯数字>` 文件（压缩 change D2，无扩展名）。
+fn is_zsrc_file(name: &str, meta: &fs::Metadata) -> bool {
+    meta.is_file() && is_zsrc_name(name)
+}
+
+fn is_zsrc_name(name: &str) -> bool {
+    name.strip_prefix(ZSRC_PREFIX)
         .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
         .unwrap_or(false)
 }
@@ -468,6 +485,18 @@ mod tests {
         assert!(!locks::marker_path(&spool).exists());
         assert!(!capture.exists());
         assert!(!locks::marker_path(&capture).exists());
+    }
+
+    #[test]
+    fn maintain_recovers_orphan_zsrc_artifacts() {
+        let cache = temp_dir("maint-zsrc-cache");
+        let temp = temp_dir("maint-zsrc-temp");
+        let zsrc = temp.join("logcat_zsrc_7");
+        fs::write(&zsrc, b"decompressed log bytes").unwrap();
+        let stats = run(&cache, &temp, DEFAULT_ENTRY_LIMIT, DEFAULT_DIR_LIMIT);
+        assert_eq!(stats.removed_orphans, 1, "无主解压产物按前缀识别回收");
+        assert!(!zsrc.exists());
+        assert!(!locks::marker_path(&zsrc).exists());
     }
 
     #[test]

@@ -29,6 +29,7 @@ const ABI_VERSION: u32 = 1;
 
 /// 本构建支持的增量能力标识（字典序、无重复）。
 const ABI_CAPABILITIES: &[&str] = &[
+    "compressedOpen",
     "contextWindow",
     "crashKinds",
     "encodingOverride",
@@ -130,6 +131,50 @@ pub extern "C" fn logcore_commit(handle: *mut SourceHandle) -> i32 {
     guard(|| match unsafe { handle.as_ref() } {
         Some(h) => finish(h.commit()),
         None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
+/// beginScan：容器源发起列举扫描任务（压缩 change D4）；重复发起取消旧任务。
+#[no_mangle]
+pub extern "C" fn logcore_begin_entry_scan(handle: *mut SourceHandle) -> i32 {
+    guard(|| match unsafe { handle.as_ref() } {
+        Some(h) => finish(h.begin_scan()),
+        None => record(CoreError::invalid_arg("handle")),
+    })
+}
+
+/// pollScanEvents：取走扫描事件（JSON 数组）；无任务返回空数组。
+#[no_mangle]
+pub extern "C" fn logcore_poll_scan_events(
+    handle: *mut SourceHandle,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        let h = match unsafe { handle.as_ref() } {
+            Some(h) => h,
+            None => return record(CoreError::invalid_arg("handle")),
+        };
+        let events = match h.poll_scan_events() {
+            Ok(v) => v,
+            Err(e) => return record(e),
+        };
+        finish(write_json_out(out_json, &events))
+    })
+}
+
+/// commitEntry：携带 entry 选择提交（压缩 change D3）；语义同 commit。
+#[no_mangle]
+pub extern "C" fn logcore_commit_entry(handle: *mut SourceHandle, entry: *const c_char) -> i32 {
+    guard(|| {
+        let h = match unsafe { handle.as_ref() } {
+            Some(h) => h,
+            None => return record(CoreError::invalid_arg("handle")),
+        };
+        let entry = match unsafe { text_arg(entry, "entry") } {
+            Ok(v) => v,
+            Err(e) => return record(e),
+        };
+        finish(h.commit_entry(entry))
     })
 }
 
@@ -1087,6 +1132,7 @@ mod tests {
         assert_eq!(
             caps,
             vec![
+                "compressedOpen",
                 "contextWindow",
                 "crashKinds",
                 "encodingOverride",
@@ -1140,6 +1186,23 @@ mod tests {
     }
 
     #[test]
+    fn abi_info_reports_compressed_open_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            caps.contains(&"compressedOpen"),
+            "能力集须报告压缩打开支持"
+        );
+    }
+
+    #[test]
     fn abi_info_reports_context_window_capability() {
         let mut out: *mut c_char = std::ptr::null_mut();
         assert_eq!(logcore_abi_info(&mut out), OK);
@@ -1185,6 +1248,137 @@ mod tests {
         );
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    #[test]
+    fn abi_capabilities_include_compressed_open() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(caps.contains(&"compressedOpen"), "能力表须含压缩打开");
+    }
+
+    /// zip 夹具：两 entry 的多 entry 容器（entry 字段受理与扫描轮询共用）。
+    fn zip_two_entries(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        use std::io::Write as _;
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts: zip::write::SimpleFileOptions = Default::default();
+        zw.start_file("a.log", opts).unwrap();
+        zw.write_all(b"11-14 12:00:01.123  1  2 I T: one\n").unwrap();
+        zw.start_file("b.log", opts).unwrap();
+        zw.write_all(b"11-14 12:00:02.123  1  2 I T: two\n").unwrap();
+        zw.finish().unwrap();
+        path
+    }
+
+    fn zip_request(path: &std::path::Path, dir: &std::path::Path, entry: Option<&str>) -> String {
+        let mut v: Value = serde_json::from_str(&file_request(
+            path,
+            dir,
+            &dir,
+            "logcore-ffi-zip",
+            "",
+            &[],
+            500,
+            "Auto",
+        ))
+        .unwrap();
+        if let Some(e) = entry {
+            v["entry"] = Value::from(e);
+        }
+        v.to_string()
+    }
+
+    #[test]
+    fn open_entry_field_accepted() {
+        let dir = temp_dir("ffi-cz-entry");
+        let file = zip_two_entries(&dir, "logs.zip");
+        let (code, handle, plan) = plan(&zip_request(&file, &dir, Some("b.log")));
+        assert_eq!(code, OK);
+        assert_eq!(plan["route"], "Compressed");
+        assert_eq!(plan["compressed"]["kind"], "Zip");
+        assert_eq!(plan["compressed"]["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(logcore_commit(handle), OK);
+        assert!(wait_until(|| handle_ref(handle).state() == State::Loaded));
+        let desc = descriptor(handle);
+        assert_eq!(desc["rowCount"], 1, "按所选 entry 装载");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_unknown_field_still_ignored() {
+        let dir = temp_dir("ffi-cz-unknown");
+        let file = text_file(&dir, "a.log", &["11-14 12:00:01.123  1  2 I T: hello"]);
+        let mut v: Value =
+            serde_json::from_str(&file_request(&file, &dir, &dir, "logcore-ffi-unk", "", &[], 500, "Auto"))
+                .unwrap();
+        v["unknownTop"] = Value::from(1);
+        let (code, handle, _) = plan(&v.to_string());
+        assert_eq!(code, OK, "未知字段沿用既有忽略口径");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_poll_accepted_on_container() {
+        let dir = temp_dir("ffi-cz-scan");
+        let file = zip_two_entries(&dir, "logs.zip");
+        let (code, handle, _) = plan(&zip_request(&file, &dir, None));
+        assert_eq!(code, OK);
+        assert_eq!(logcore_begin_entry_scan(handle), OK);
+        // poll 为排空语义（与宿主逐批累积一致）：跨轮累积事件，终态恰为最后一条
+        let acc: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+        let done = wait_until(|| {
+            let mut out: *mut c_char = std::ptr::null_mut();
+            if logcore_poll_scan_events(handle, &mut out) != OK {
+                return false;
+            }
+            let events = take(out);
+            let arr = events.as_array().unwrap().to_vec();
+            let saw = arr.iter().any(|e| e["type"] == "done");
+            acc.lock().unwrap().extend(arr);
+            saw
+        });
+        assert!(done, "扫描应上报 done 终态");
+        let events = Value::Array(acc.into_inner().unwrap());
+        let ranges: Vec<&Value> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "range")
+            .collect();
+        assert_eq!(ranges.len(), 2, "目录列举型逐 entry 补报时间范围");
+        assert_eq!(ranges[0]["first"], "11-14 12:00:01");
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_entry_requires_selection() {
+        let dir = temp_dir("ffi-cz-nosel");
+        let file = zip_two_entries(&dir, "logs.zip");
+        let (code, handle, _) = plan(&zip_request(&file, &dir, None));
+        assert_eq!(code, OK);
+        let code = logcore_commit(handle);
+        assert_ne!(code, OK, "多 entry 未选择受理拒绝");
+        let err = take_error();
+        assert_eq!(err["code"], logcore_core::error::ENTRY_NOT_SELECTED);
+        assert_eq!(logcore_close(handle), OK);
+        assert_eq!(logcore_free_handle(handle), OK);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

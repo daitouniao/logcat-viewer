@@ -29,12 +29,14 @@ public sealed class EngineCapabilities
         CapabilitySupport encodingOverride,
         CapabilitySupport contextWindow,
         string? abiVersion,
-        string? engineVersion)
+        string? engineVersion,
+        CapabilitySupport compressedOpen = CapabilitySupport.Unknown)
     {
         EncodingOverride = encodingOverride;
         ContextWindow = contextWindow;
         AbiVersion = abiVersion;
         EngineVersion = engineVersion;
+        CompressedOpen = compressedOpen;
     }
 
     /// <summary>显式编码覆盖能力（`encodingOverride`）。</summary>
@@ -42,6 +44,10 @@ public sealed class EngineCapabilities
 
     /// <summary>上下文窗口能力（`contextWindow`）。</summary>
     public CapabilitySupport ContextWindow { get; }
+
+    /// <summary>压缩打开能力（`compressedOpen`，压缩 change）：未知时打开入口照常，
+    /// 引擎按既有嗅探拒收压缩文件；对话框与扩展名放行走此判定。</summary>
+    public CapabilitySupport CompressedOpen { get; }
 
     /// <summary>ABI 兼容版本（诊断用，可为 null）。</summary>
     public string? AbiVersion { get; }
@@ -75,7 +81,8 @@ public sealed class EngineCapabilities
                 has.Contains("encodingOverride") ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
                 has.Contains("contextWindow") ? CapabilitySupport.Supported : CapabilitySupport.Unsupported,
                 abi,
-                engine);
+                engine,
+                has.Contains("compressedOpen") ? CapabilitySupport.Supported : CapabilitySupport.Unsupported);
         }
         catch (Exception)
         {

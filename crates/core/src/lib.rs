@@ -5,6 +5,7 @@
 //! C ABI 面在 `crates/cabi`，调试壳在 `crates/cli`。
 
 pub mod aggregate;
+pub mod compress;
 pub mod crash;
 pub mod descriptor;
 pub mod encoding;
@@ -26,6 +27,7 @@ pub mod query;
 pub mod request;
 pub mod result;
 pub mod route;
+pub mod scan;
 pub mod segment;
 pub mod sidecar;
 pub mod source;

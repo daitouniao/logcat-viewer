@@ -13,6 +13,9 @@ pub enum Route {
     /// 本地解码（design D2）：core 本地执行解码，解码对象（直读文件或暂存副本）
     /// 由 core 内部记录，不出现在描述符。
     LocalDecode,
+    /// 压缩打开（压缩 change D2/D3）：压缩源与容器源解压落产物后装载，
+    /// 解码对象与 entry 选择由 core 内部记录，不出现在描述符。
+    Compressed,
 }
 
 impl Route {
@@ -22,12 +25,13 @@ impl Route {
             Route::ProxySpool => "ProxySpool",
             Route::DeviceStream => "DeviceStream",
             Route::LocalDecode => "LocalDecode",
+            Route::Compressed => "Compressed",
         }
     }
 
     pub fn channel(self) -> &'static str {
         match self {
-            Route::LocalDirect | Route::LocalDecode => "Local",
+            Route::LocalDirect | Route::LocalDecode | Route::Compressed => "Local",
             Route::ProxySpool => "FileProxy",
             Route::DeviceStream => "AdbCapture",
         }
@@ -235,8 +239,10 @@ impl Descriptor {
     pub fn lease_kind(&self) -> LeaseKind {
         match self.route {
             Route::LocalDirect => LeaseKind::None,
-            // 暂存目录、采集文件与解码产物均为关闭即删的临时产物（D13 / D4）
-            Route::ProxySpool | Route::DeviceStream | Route::LocalDecode => LeaseKind::Ephemeral,
+            // 暂存目录、采集文件、解码产物与解压产物均为关闭即删的临时产物（D13 / D4 / 压缩 D2）
+            Route::ProxySpool | Route::DeviceStream | Route::LocalDecode | Route::Compressed => {
+                LeaseKind::Ephemeral
+            }
         }
     }
 
@@ -352,6 +358,14 @@ mod tests {
                 "C:\\logs\\a.dlt".into(),
                 "C:\\temp\\logcat_dlt_1.txt".into(),
                 Some("logcat_dlt_1".into()),
+            ),
+            Route::Compressed => Descriptor::skeleton(
+                route,
+                Some(ident()),
+                LoadMode::Progressive,
+                Some("C:\\logs\\a.log.gz".into()),
+                "C:\\temp\\logcat_zsrc_1".into(),
+                Some("logcat_zsrc_1".into()),
             ),
         }
     }

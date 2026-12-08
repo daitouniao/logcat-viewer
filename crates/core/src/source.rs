@@ -20,11 +20,13 @@ use serde_json::{json, Value};
 use crate::descriptor::{Descriptor, Format, LoadMode, Route, WarningEntry};
 use crate::encoding::{self, Encoding};
 use crate::error::{
-    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED, FAILED,
-    HANDLE_INVALID, INTERNAL, INVALID_STATE, IO_ERROR, NOT_FOUND, PANIC, PROXY_DISCONNECT,
-    STOPPED, UNSUPPORTED_FORMAT,
+    io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED,
+    ENTRY_NOT_FOUND, ENTRY_NOT_SELECTED, FAILED, HANDLE_INVALID, INTERNAL, INVALID_STATE,
+    IO_ERROR, NOT_FOUND, PANIC, PROXY_DISCONNECT, STOPPED, UNSUPPORTED_FORMAT,
 };
 use crate::events::{Event, EventQueue, Progress, Stage};
+use crate::compress;
+use crate::compress::Kind as CKind;
 use crate::format;
 use crate::format::dlt::decode::{DecodeStats, DltDecoder, WIRE_DLT_RECORD_SKIPPED, WIRE_DLT_TRUNCATED};
 use crate::identity::Identity;
@@ -38,6 +40,7 @@ use crate::proxy::{self, ProxyLease};
 use crate::request::{self, Kind, Mode, Request};
 use crate::result::ResultSet;
 use crate::route;
+use crate::scan;
 use crate::segment::{LineFeeder, LiveIndex, LiveMeta, LiveSnapshot, Segment, Store};
 use crate::sidecar::{CacheStore, Header, Payload};
 use crate::state::{self, Op, State};
@@ -474,6 +477,16 @@ impl Shared {
     }
 }
 
+/// 压缩源信息（压缩 change D2/D3）：plan 判定的形态、容器清单与 entry 选择。
+#[derive(Clone)]
+struct CompressedInfo {
+    kind: CKind,
+    /// 目录列举型容器的 plan 清单；流式列举型（tar.gz）为 `None`，随扫描任务上报。
+    entries: Option<Vec<compress::EntryInfo>>,
+    /// 选中 entry；gzip 流恒为 `None`。
+    entry: Option<String>,
+}
+
 struct Inner {
     request: Request,
     route: Route,
@@ -503,6 +516,15 @@ struct Inner {
     /// 本地解码产物（design D3/D5）：路径与锁标记，生命周期 = 源句柄。
     decode_artifact: Option<PathBuf>,
     decode_marker: Option<File>,
+    /// 解压产物（压缩 change D2）：路径与锁标记，生命周期 = 源句柄。
+    zsrc_artifact: Option<PathBuf>,
+    zsrc_marker: Option<File>,
+    /// 压缩源信息：`Route::Compressed` 与代理暂存判出压缩时 Some。
+    compressed: Option<CompressedInfo>,
+    /// 进行中的列举扫描任务：commit 受理 / 句柄收尾时取消（压缩 D4）。
+    scan_job: Option<Arc<scan::ScanJobState>>,
+    /// 扫描作业本体：`ScanJob` 释放即取消并 join，须存活至句柄收尾（压缩 D4）。
+    scan_worker: Option<scan::ScanJob>,
     /// 采集文件写句柄：消费者写入与句柄定位读共用同一文件对象（D5）。
     capture_file: Option<Arc<File>>,
     sender: Option<Sender<Batch>>,
@@ -574,6 +596,134 @@ pub struct SourceHandle {
     lifecycle: Mutex<()>,
     /// 会话内标记集合：独立锁，与 `inner` 不嵌套；关闭后由查询继续持有冻结状态。
     marks: Arc<Marks>,
+}
+
+/// 压缩源 plan 判定（压缩 change D1）：形态分类 + 容器目录列举 / 内层判定。
+/// plan 不写盘：判定样本全部来自内存中的解压首块。
+fn plan_compressed(
+    mut inner: Inner,
+    req: &Request,
+    open_path: &str,
+    display: &str,
+    sample: &[u8],
+) -> CoreResult<Box<SourceHandle>> {
+    let family = match compress::detect_family(sample) {
+        Some(f) => f,
+        None => return Err(reject_unsupported("Binary")),
+    };
+    let kind = match family {
+        compress::Family::Zip => CKind::Zip,
+        compress::Family::SevenZ => CKind::SevenZ,
+        compress::Family::Gzip => {
+            compress::classify_gzip(sample).ok_or_else(|| compress_unsupported("Gzip"))?
+        }
+    };
+    let identity = Identity::capture(Path::new(open_path))
+        .map_err(|e| direct_error(display, &e))?;
+    let mut info = CompressedInfo {
+        kind,
+        entries: None,
+        entry: req.entry.clone(),
+    };
+    let mut estimated = Value::Null;
+
+    match kind {
+        CKind::Gzip => {
+            let inner_sample = gzip_inner_prefix(sample, req.options.probe_window_bytes)
+                .ok_or_else(|| compress_unsupported("Gzip"))?;
+            // 内层命中 DLT 魔数走本地解码（压缩 D1）
+            if format::detect_format(&inner_sample) == Some(format::FormatDetect::Dlt) {
+                inner.format = Format::Dlt;
+            } else if !probe::sample_is_text(&inner_sample, req.options.probe_threshold) {
+                return Err(reject_unsupported("Binary"));
+            } else if format::looks_like_dlt_export(&inner_sample) {
+                inner.format = Format::Dlt;
+            }
+            if inner.format == Format::Logcat {
+                inner.plan_encoding = Some(match req.options.encoding {
+                    Some(enc) => enc,
+                    None => encoding::detect(&inner_sample, req.options.probe_threshold),
+                });
+                estimated = compress::estimate_gzip_size(Path::new(open_path))
+                    .map(|v| Value::from(v))
+                    .unwrap_or(Value::Null);
+            }
+        }
+        CKind::Zip => {
+            let entries = compress::list_zip(Path::new(open_path))?;
+            if entries.len() == 1 && info.entry.is_none() {
+                // 单 entry 容器免选择（压缩 D3）；显式传入的 entry 不覆盖（含错名，commit 校验拒收）
+                info.entry = Some(entries[0].name.clone());
+            }
+            info.entries = Some(entries);
+        }
+        CKind::SevenZ => {
+            let entries = compress::list_7z(Path::new(open_path))?;
+            if entries.len() == 1 && info.entry.is_none() {
+                info.entry = Some(entries[0].name.clone());
+            }
+            info.entries = Some(entries);
+        }
+        CKind::TarGz => {
+            // 流式列举型：plan 不等待全量列举（压缩 D4）
+        }
+    }
+
+    let entries_json = match &info.entries {
+        Some(entries) => Value::Array(
+            entries
+                .iter()
+                .map(|e| {
+                    json!({
+                        "name": e.name,
+                        "size": e.size,
+                        "encrypted": e.encrypted,
+                        "supported": e.supported,
+                    })
+                })
+                .collect(),
+        ),
+        None => Value::Null,
+    };
+    inner.compressed = Some(info);
+    inner.route = Route::Compressed;
+    inner.plan_identity = Some(identity);
+    inner.plan = json!({
+        "route": "Compressed",
+        "format": inner.format.wire(),
+        "estimatedSize": estimated,
+        "compressed": {
+            "kind": kind.wire(),
+            "listing": match kind.listing() {
+                compress::Listing::Directory => "Directory",
+                compress::Listing::Stream => "Stream",
+            },
+            "entries": entries_json,
+        },
+    });
+    Ok(Box::new(SourceHandle::new(inner)))
+}
+
+fn compress_unsupported(kind: &'static str) -> CoreError {
+    CoreError::new(UNSUPPORTED_FORMAT).with("format", Value::from(kind))
+}
+
+/// 解压样本首块（上限 `cap` 字节）；中途损坏返回已解出部分（空内层返回空向量）。
+fn gzip_inner_prefix(sample: &[u8], cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::MultiGzDecoder::new(sample);
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        if out.len() >= cap {
+            break;
+        }
+        match decoder.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    Some(out)
 }
 
 fn state_from(v: u8) -> State {
@@ -692,6 +842,10 @@ impl SourceHandle {
                     direct_ok = true;
                     match probe::read_window(&mut f, req.options.probe_window_bytes) {
                         Ok(sample) => {
+                            // 压缩魔数先于 DLT 判定与嗅探（压缩 change D1 / 规范「不支持的格式拒绝」）
+                            if compress::detect_family(&sample).is_some() {
+                                return plan_compressed(inner, &req, &open_path, &display, &sample);
+                            }
                             // 魔数先于嗅探与代理决策（design D14 / 规范「魔数判定与格式路由」）
                             if format::detect_format(&sample) == Some(format::FormatDetect::Dlt) {
                                 let identity = Identity::capture(Path::new(&open_path))
@@ -793,6 +947,63 @@ impl SourceHandle {
         Ok(Box::new(SourceHandle::new(inner)))
     }
 
+    /// 发起列举扫描任务（压缩 change D4）：容器源专用；重复发起取消旧任务。
+    /// 任务状态挂在句柄上，事件经 `poll_scan_events` 渐进上报。
+    pub fn begin_scan(&self) -> CoreResult<()> {
+        if self.state() != State::PlanReady {
+            return Err(CoreError::new(INVALID_STATE));
+        }
+        let (kind, path) = {
+            let inner = self.inner.lock().unwrap();
+            match &inner.compressed {
+                Some(info) if info.kind != CKind::Gzip => (
+                    info.kind,
+                    PathBuf::from(open_path_for(
+                        inner.request.path.as_deref().unwrap_or_default(),
+                    )),
+                ),
+                _ => return Err(CoreError::new(INVALID_STATE)),
+            }
+        };
+        let job = scan::begin(kind, path);
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(old) = inner.scan_job.replace(Arc::clone(&job.state_handle())) {
+            old.cancel();
+        }
+        // 旧作业本体释放即取消并 join；新作业存活至句柄收尾（ScanJob Drop 语义）。
+        let old_worker = inner.scan_worker.replace(job);
+        drop(old_worker);
+        Ok(())
+    }
+
+    /// 取走扫描事件（压缩 D4）：JSON 数组；无进行中任务返回空数组。
+    pub fn poll_scan_events(&self) -> CoreResult<Value> {
+        let inner = self.inner.lock().unwrap();
+        Ok(inner
+            .scan_job
+            .as_ref()
+            .map(|job| job.poll_events())
+            .unwrap_or(Value::Array(Vec::new())))
+    }
+
+    /// commit 携带 entry 选择（压缩 D3）：对话框流程在 plan 之后下发选择。
+    pub fn commit_entry(&self, entry: &str) -> CoreResult<()> {
+        if entry.is_empty() {
+            return Err(CoreError::invalid_arg("entry"));
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.plan_valid {
+                return Err(CoreError::new(INVALID_STATE));
+            }
+            match &mut inner.compressed {
+                Some(info) if info.kind != CKind::Gzip => info.entry = Some(entry.to_string()),
+                _ => return Err(CoreError::new(INVALID_STATE)),
+            }
+        }
+        self.commit()
+    }
+
     fn new(inner: Inner) -> Self {
         Self {
             shared: Arc::new(Shared::new()),
@@ -809,6 +1020,28 @@ impl SourceHandle {
         let mut inner = self.inner.lock().unwrap();
         if !inner.plan_valid {
             return Err(CoreError::new(INVALID_STATE));
+        }
+
+        // 容器 entry 选择同步校验（压缩 D3 / D5）：受理前按专属码拒绝，不进装载线程
+        if inner.route == Route::Compressed {
+            if let Some(info) = &inner.compressed {
+                if info.kind != CKind::Gzip {
+                    let list = info.entries.as_ref();
+                    match (info.entry.as_deref(), list) {
+                        (None, Some(l)) if l.len() > 1 => {
+                            return Err(CoreError::new(ENTRY_NOT_SELECTED)
+                                .with("kind", Value::from(info.kind.wire())));
+                        }
+                        (Some(e), Some(l)) => {
+                            if !l.iter().any(|it| it.name == e) {
+                                return Err(CoreError::new(ENTRY_NOT_FOUND)
+                                    .with("entry", Value::from(e)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         if inner.route == Route::ProxySpool {
@@ -1679,6 +1912,11 @@ fn new_inner(req: Request) -> Inner {
         capture_marker: None,
         decode_artifact: None,
         decode_marker: None,
+        zsrc_artifact: None,
+        zsrc_marker: None,
+        compressed: None,
+        scan_job: None,
+        scan_worker: None,
         capture_file: None,
         sender: None,
         consumer: None,
@@ -1714,6 +1952,16 @@ fn cleanup_resources(inner: &mut Inner) {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(locks::marker_path(&path));
     }
+    // 解压产物与锁标记同规（压缩 change D2）
+    if let Some(path) = inner.zsrc_artifact.take() {
+        inner.zsrc_marker.take();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(locks::marker_path(&path));
+    }
+    if let Some(job) = inner.scan_job.take() {
+        job.cancel();
+    }
+    drop(inner.scan_worker.take());
     if let Some(enc) = inner.cache_marked {
         if let (Some(store), Some(path)) = (inner.cache.clone(), inner.request.path.clone()) {
             store.unmark_in_use(&path, enc);
@@ -1818,6 +2066,7 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
         Route::ProxySpool => load_proxy(&inner, &shared, &marks),
         Route::DeviceStream => Ok(()),
         Route::LocalDecode => load_decode_local(&inner, &shared, &marks),
+        Route::Compressed => load_compressed(&inner, &shared, &marks),
     };
     match result {
         Ok(()) => {
@@ -2059,6 +2308,12 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
             drop(file);
             return load_decode(inner, shared, marks, &dest_display, true);
         }
+        // 暂存副本判出压缩源（压缩 change D8）：按压缩装载执行，解压对象 = 暂存副本，
+        // 行为与直读一致；多 entry 容器未带 entry 时按专属码拒收（MCP 重试携带 entry）
+        if compress::detect_family(&sample).is_some() {
+            drop(file);
+            return load_compressed_from_spool(inner, shared, marks, &dest_display, probe_threshold);
+        }
         if !probe::sample_is_text(&sample, probe_threshold) {
             return Err(reject_unsupported("Binary"));
         }
@@ -2097,6 +2352,477 @@ fn load_proxy(inner: &Arc<Mutex<Inner>>, shared: &Arc<Shared>, marks: &Arc<Marks
     check_cancel(shared)?;
     store_result(inner, shared, Arc::new(payload), size, file)?;
     Ok(())
+}
+
+// ── 压缩源装载（压缩 change D2 / D3 / D8）──
+
+/// 压缩装载入口（直读压缩源）：信息来自 plan 判定，解压对象 = 用户所选源文件本体。
+fn load_compressed(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+) -> CoreResult<()> {
+    // commit 受理即自动终止扫描任务（压缩 D4）：选择已完成，扫描不再上报。
+    {
+        let mut g = inner.lock().unwrap();
+        if let Some(job) = g.scan_job.take() {
+            job.cancel();
+        }
+    }
+    let (display, open_path, info) = {
+        let g = inner.lock().unwrap();
+        (
+            g.request.path.clone().unwrap(),
+            open_path_for(&g.request.path.clone().unwrap()),
+            g.compressed
+                .clone()
+                .ok_or_else(|| CoreError::new(INTERNAL))?,
+        )
+    };
+    compressed_load_core(inner, shared, marks, &display, &open_path, info, None)
+}
+
+/// 压缩装载入口（代理暂存副本判出压缩源，压缩 D8）：信息按副本头部合成。
+fn load_compressed_from_spool(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+    spool_path: &str,
+    probe_threshold: f64,
+) -> CoreResult<()> {
+    let (req_entry, probe_window) = {
+        let g = inner.lock().unwrap();
+        (
+            g.request.entry.clone(),
+            g.request.options.probe_window_bytes,
+        )
+    };
+    let mut file = open_source(spool_path).map_err(|e| direct_error(spool_path, &e))?;
+    let sample =
+        probe::read_window(&mut file, probe_window).map_err(|e| direct_error(spool_path, &e))?;
+    drop(file);
+    let family = compress::detect_family(&sample).ok_or_else(|| reject_unsupported("Binary"))?;
+    let (kind, entries) = match family {
+        compress::Family::Zip => (CKind::Zip, Some(compress::list_zip(Path::new(spool_path))?)),
+        compress::Family::SevenZ => {
+            (CKind::SevenZ, Some(compress::list_7z(Path::new(spool_path))?))
+        }
+        compress::Family::Gzip => (
+            compress::classify_gzip(&sample).ok_or_else(|| compress_unsupported("Gzip"))?,
+            None,
+        ),
+    };
+    let mut info = CompressedInfo {
+        kind,
+        entries,
+        entry: req_entry,
+    };
+    let mut plan_encoding = None;
+    if kind == CKind::Gzip {
+        // 内层判定（压缩 D1）：DLT / 文本 / 二进制；编码按解压样本判定
+        let inner_sample = gzip_inner_prefix(&sample, probe_window)
+            .ok_or_else(|| compress_unsupported("Gzip"))?;
+        if format::detect_format(&inner_sample) == Some(format::FormatDetect::Dlt)
+            || format::looks_like_dlt_export(&inner_sample)
+        {
+            {
+                let mut g = inner.lock().unwrap();
+                g.format = Format::Dlt;
+                if let Some(desc) = g.descriptor.as_mut() {
+                    desc.format = Format::Dlt;
+                }
+            }
+            return compressed_load_core(inner, shared, marks, spool_path, spool_path, info, None);
+        }
+        if !probe::sample_is_text(&inner_sample, probe_threshold) {
+            return Err(reject_unsupported("Binary"));
+        }
+        let mut g = inner.lock().unwrap();
+        plan_encoding = Some(encoding::detect(&inner_sample, probe_threshold));
+        g.plan_encoding = plan_encoding;
+    } else {
+        if let Some(list) = &info.entries {
+            if list.len() == 1 {
+                info.entry = Some(list[0].name.clone());
+            }
+        }
+        if info.entry.is_none() {
+            return Err(CoreError::new(ENTRY_NOT_SELECTED)
+                .with("kind", Value::from(kind.wire())));
+        }
+    }
+    compressed_load_core(inner, shared, marks, spool_path, spool_path, info, plan_encoding)
+}
+
+/// 压缩装载主体：解压落临时产物，再走既有索引路径（压缩 D2）。
+/// gzip+DLT 组合单遍直解（解码器对解压流，不落中间 DLT 文件）；容器 entry 判 DLT 走两段
+/// （zsrc 产物 → 解码产物）。缓存键带 entry 维度（压缩 D3）：命中免索引、不免解压。
+fn compressed_load_core(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+    display: &str,
+    open_path: &str,
+    info: CompressedInfo,
+    plan_encoding: Option<Encoding>,
+) -> CoreResult<()> {
+    let (plan_identity, cache, cache_hit, override_encoding, probe_threshold, probe_window, temp_dir) = {
+        let mut g = inner.lock().unwrap();
+        (
+            g.plan_identity.clone(),
+            g.cache.clone(),
+            g.cache_hit.take(),
+            g.request.options.encoding,
+            g.request.options.probe_threshold,
+            g.request.options.probe_window_bytes,
+            g.request.options.temp_dir.clone(),
+        )
+    };
+
+    // entry 选择校验（压缩 D3）：多 entry 未选择按专属码拒收；已知清单校验存在性
+    let entry = match info.kind {
+        CKind::Gzip => None,
+        _ => {
+            let e = info.entry.clone().ok_or_else(|| {
+                CoreError::new(ENTRY_NOT_SELECTED).with("kind", Value::from(info.kind.wire()))
+            })?;
+            if let Some(list) = &info.entries {
+                if !list.iter().any(|it| it.name == e) {
+                    return Err(CoreError::new(ENTRY_NOT_FOUND).with("entry", Value::from(e)));
+                }
+            }
+            Some(e)
+        }
+    };
+
+    let identity =
+        Identity::capture(Path::new(open_path)).map_err(|e| direct_error(display, &e))?;
+    check_cancel(shared)?;
+    let changed = plan_identity.as_ref() != Some(&identity);
+    let key = cache_key(display, entry.as_deref());
+
+    // 磁盘预检（压缩 D2）：估算需求 = 解压后大小（元数据可得时），不足报错不开始
+    let estimate = match info.kind {
+        CKind::Gzip => compress::estimate_gzip_size(Path::new(open_path)),
+        _ => info
+            .entries
+            .as_ref()
+            .and_then(|list| {
+                entry
+                    .as_ref()
+                    .and_then(|e| list.iter().find(|it| it.name == *e))
+                    .map(|it| it.size)
+            }),
+    };
+    if let Some(total) = estimate {
+        if let Some(avail) = available_space(&temp_dir) {
+            if avail < total + total / 2 {
+                return Err(CoreError::new(IO_ERROR)
+                    .with("path", Value::from(temp_dir.to_string_lossy().to_string()))
+                    .with("osError", Value::from(DISK_FULL_OS_ERROR)));
+            }
+        }
+    }
+
+    // 解压产物：锁标记先于创建，独占创建冲突递增重试（压缩 D2，与解码产物同形）
+    let (zsrc, zsrc_marker, zsrc_out) = create_zsrc_artifact(&temp_dir)
+        .map_err(|e| io_error(temp_dir.to_string_lossy().to_string(), &e))?;
+    {
+        let mut g = inner.lock().unwrap();
+        g.zsrc_artifact = Some(zsrc.clone());
+        g.zsrc_marker = Some(zsrc_marker);
+    }
+
+    // 解压阶段（Stage::Decoding）：进度按解压输出字节，块粒度取消
+    enter_stage(shared, Stage::Decoding, estimate);
+    let plan_format = inner.lock().unwrap().format;
+    let direct_decode = info.kind == CKind::Gzip && plan_format == Format::Dlt;
+    let mut decoder = DltDecoder::new();
+    let mut decode_lines: Vec<String> = Vec::new();
+    let mut decode_rows: u64 = 0;
+    let mut progress_out: u64 = 0;
+    let zsrc_str = zsrc.to_string_lossy().to_string();
+    let mut zsrc_writer = std::io::BufWriter::new(zsrc_out);
+    let mut sink = |chunk: &[u8]| -> CoreResult<()> {
+        progress_out += chunk.len() as u64;
+        shared.progress.advance(progress_out);
+        if direct_decode {
+            decoder.feed(chunk, &mut decode_lines);
+            for line in decode_lines.drain(..) {
+                decode_rows += 1;
+                std::io::Write::write_all(&mut zsrc_writer, line.as_bytes())
+                    .and_then(|_| std::io::Write::write_all(&mut zsrc_writer, b"\n"))
+                    .map_err(|e| io_error(zsrc_str.clone(), &e))?;
+            }
+            Ok(())
+        } else {
+            std::io::Write::write_all(&mut zsrc_writer, chunk)
+                .map_err(|e| io_error(zsrc_str.clone(), &e))
+        }
+    };
+    let noop_progress = &mut |_: u64| {};
+    let cancelled = check_cancel_hook(shared);
+    let extract_result = match info.kind {
+        CKind::Gzip => {
+            let src = open_source(open_path).map_err(|e| direct_error(display, &e))?;
+            compress::stream_gzip(src, &mut sink, noop_progress, &cancelled)
+        }
+        CKind::Zip => compress::stream_zip_entry(
+            Path::new(open_path),
+            entry.as_deref().unwrap_or_default(),
+            &mut sink,
+            noop_progress,
+            &cancelled,
+        ),
+        CKind::SevenZ => compress::stream_7z_entry(
+            Path::new(open_path),
+            entry.as_deref().unwrap_or_default(),
+            &mut sink,
+            noop_progress,
+            &cancelled,
+        ),
+        CKind::TarGz => compress::stream_tar_entry(
+            Path::new(open_path),
+            entry.as_deref().unwrap_or_default(),
+            &mut sink,
+            noop_progress,
+            &cancelled,
+        ),
+    };
+    drop(sink);
+    match extract_result {
+        Err(e) => return Err(e),
+        Ok(()) => {}
+    }
+
+    // gzip+DLT 单遍直解收尾：finish 余行、首条失败判据（与解码装载同口径）
+    if direct_decode {
+        decoder.finish(&mut decode_lines);
+        let mut werr = None;
+        for line in decode_lines.drain(..) {
+            decode_rows += 1;
+            if werr.is_none() {
+                if let Err(e) = std::io::Write::write_all(&mut zsrc_writer, line.as_bytes())
+                    .and_then(|_| std::io::Write::write_all(&mut zsrc_writer, b"\n"))
+                {
+                    werr = Some(io_error(zsrc_str.clone(), &e));
+                }
+            }
+        }
+        let flush_err = std::io::Write::flush(&mut zsrc_writer)
+            .err()
+            .map(|e| io_error(zsrc_str.clone(), &e));
+        drop(zsrc_writer);
+        let stats = decoder.stats();
+        if let Some(e) = werr.or(flush_err) {
+            return Err(e);
+        }
+        if decode_rows == 0 && stats.corrupt_skips + stats.truncated_skips > 0 {
+            return Err(CoreError::new(DLT_DECODE_FAILED).with("offset", Value::from(0u64)));
+        }
+        {
+            let mut g = inner.lock().unwrap();
+            if let Some(desc) = g.descriptor.as_mut() {
+                desc.warnings = build_warnings(&stats);
+            }
+        }
+        // 直解产物即规范文本产物：装载 src = zsrc
+        return load_compressed_text(
+            inner,
+            shared,
+            marks,
+            &zsrc,
+            &identity,
+            changed,
+            cache,
+            cache_hit,
+            key,
+            plan_encoding,
+            override_encoding,
+            probe_threshold,
+            open_path,
+        );
+    }
+    let flush_err = std::io::Write::flush(&mut zsrc_writer)
+        .err()
+        .map(|e| io_error(zsrc_str.clone(), &e));
+    drop(zsrc_writer);
+    if let Some(e) = flush_err {
+        return Err(e);
+    }
+    check_cancel(shared)?;
+
+    // entry 内容判定（压缩 D5）：解压产物头部走既有判定链——DLT 走解码装载，二进制拒收
+    {
+        let mut pf = open_source(&zsrc_str).map_err(|e| direct_error(&zsrc_str, &e))?;
+        let head = probe::read_window(&mut pf, probe_window)
+            .map_err(|e| direct_error(&zsrc_str, &e))?;
+        drop(pf);
+        // 嵌套压缩 entry（压缩 D5 / proposal 非目标）：v1 明确拒收，不递归
+        if let Some(family) = compress::detect_family(&head) {
+            let name = match family {
+                compress::Family::Zip => "Zip",
+                compress::Family::SevenZ => "SevenZ",
+                compress::Family::Gzip => "Gzip",
+            };
+            return Err(CoreError::new(UNSUPPORTED_FORMAT).with("format", Value::from(name)));
+        }
+        if format::detect_format(&head) == Some(format::FormatDetect::Dlt)
+            || format::looks_like_dlt_export(&head)
+        {
+            let r = load_decode(inner, shared, marks, &zsrc_str, false);
+            if r.is_ok() {
+                // 描述符身份按压缩源字节（压缩 D3）；解码装载会覆写为产物身份，此处纠正
+                let mut g = inner.lock().unwrap();
+                if let Some(desc) = g.descriptor.as_mut() {
+                    desc.identity = Some(identity.clone());
+                }
+            }
+            return r;
+        }
+        if !probe::sample_is_text(&head, probe_threshold) {
+            return Err(reject_unsupported("Binary"));
+        }
+    }
+
+    load_compressed_text(
+        inner,
+        shared,
+        marks,
+        &zsrc,
+        &identity,
+        changed,
+        cache,
+        cache_hit,
+        key,
+        plan_encoding,
+        override_encoding,
+        probe_threshold,
+        open_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_compressed_text(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    marks: &Arc<Marks>,
+    zsrc: &Path,
+    identity: &Identity,
+    changed: bool,
+    cache: Option<Arc<CacheStore>>,
+    cache_hit: Option<Header>,
+    key: String,
+    plan_encoding: Option<Encoding>,
+    override_encoding: Option<Encoding>,
+    probe_threshold: f64,
+    open_path: &str,
+) -> CoreResult<()> {
+    let zsrc_str = zsrc.to_string_lossy().to_string();
+    let file = Arc::new(open_source(&zsrc_str).map_err(|e| io_error(zsrc_str.clone(), &e))?);
+    let size = file
+        .metadata()
+        .map_err(|e| io_error(zsrc_str.clone(), &e))?
+        .len();
+    // 编码（压缩 D2）：产物 = 解压后字节，按其判定；显式指定优先，身份未变沿用 plan 判定
+    let encoding = match override_encoding {
+        Some(enc) => enc,
+        None => match plan_encoding {
+            Some(enc) if !changed => enc,
+            _ => detect_file_encoding(&file, size, probe_threshold),
+        },
+    };
+    {
+        let mut g = inner.lock().unwrap();
+        g.encoding = encoding;
+        if let Some(desc) = g.descriptor.as_mut() {
+            desc.encoding = encoding;
+            if changed {
+                desc.identity = Some(identity.clone());
+                desc.load_mode = LoadMode::Progressive;
+            }
+        }
+    }
+    let hit = if changed { None } else { cache_hit };
+    let decoded = match hit {
+        Some(_header) => cache
+            .as_ref()
+            .and_then(|store| store.load(&key, identity, encoding)),
+        None => None,
+    };
+    let (payload, doc_size, pending) = match decoded {
+        Some(p) => (Arc::new(p), size, None),
+        // 压缩源专用解析：读取上限 = 解压产物大小（identity.size 是压缩文件大小，
+        // 不能作产物读取上限）；缓存身份 = 压缩文件字节（压缩 D3），键带 entry 维度
+        None => parse_compressed_source(
+            inner, shared, &key, &file, identity, encoding, &cache, size, open_path,
+        )?,
+    };
+    check_cancel(shared)?;
+    let for_restore = Arc::clone(&payload);
+    store_result(inner, shared, payload, doc_size, file)?;
+    if let Some(cache) = cache.as_ref() {
+        let path = cache.marks_path(&key);
+        marks_persist::load_into(&path, identity, &for_restore, marks);
+        check_cancel(shared)?;
+        install_marks_writer(inner, shared, marks, path, identity, &for_restore);
+    }
+    inner.lock().unwrap().pending_save = pending;
+    Ok(())
+}
+
+/// 压缩源专用解析（压缩 change D2/D3）：与 `parse_source` 同构，差异两点——
+/// 读取上限取调用方给出的产物大小；sidecar 身份用压缩文件字节（before/after 一致），
+/// 使缓存键口径与 plan 探测 / 装载命中一致。
+#[allow(clippy::too_many_arguments)]
+fn parse_compressed_source(
+    inner: &Arc<Mutex<Inner>>,
+    shared: &Arc<Shared>,
+    display: &str,
+    file: &File,
+    identity: &Identity,
+    encoding: Encoding,
+    cache: &Option<Arc<CacheStore>>,
+    size: u64,
+    open_path: &str,
+) -> CoreResult<(Arc<Payload>, u64, Option<PendingSave>)> {
+    enter_stage(shared, Stage::Indexing, Some(size));
+    let (payload, segments) = stream_load(
+        file,
+        display,
+        size,
+        encoding,
+        shared.chunk_sizes(),
+        &shared.progress,
+        &check_cancel_hook(shared),
+        &pause_hook(shared),
+        &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
+    )?;
+    shared.live.publish(segments, Arc::new(LiveMeta::default()));
+    let payload = Arc::new(payload);
+    let mut pending = None;
+    if let Some(store) = cache {
+        {
+            let mut g = inner.lock().unwrap();
+            if g.cache_marked.is_none() {
+                store.mark_in_use(display, encoding);
+                g.cache_marked = Some(encoding);
+            }
+        }
+        // after = 再取一次压缩源身份：装载期间源文件未变才落盘（与直读同语义）
+        let after = Identity::capture(Path::new(open_path)).ok();
+        if after.as_ref() == Some(identity) {
+            pending = Some(PendingSave {
+                store: store.clone(),
+                display: display.to_string(),
+                before: identity.clone(),
+                after: identity.clone(),
+                payload: Arc::clone(&payload),
+                encoding,
+            });
+        }
+    }
+    Ok((payload, size, pending))
 }
 
 /// 行数守卫：超过本代上限一律走既有失败通道，不新增公开错误码。
@@ -2347,6 +3073,47 @@ fn create_decode_artifact(temp: &Path) -> std::io::Result<(PathBuf, File, File)>
 
 fn planned_dlt_path(temp: &Path) -> PathBuf {
     temp.join(format!("logcat_dlt_{}", next_seq()))
+}
+
+/// 解压产物命名（压缩 change D2）：`logcat_zsrc_<序号>`，maintain 按前缀识别回收。
+fn planned_zsrc_path(temp: &Path) -> PathBuf {
+    temp.join(format!("logcat_zsrc_{}", next_seq()))
+}
+
+/// 先取得同名锁标记、再独占创建解压产物（与解码产物同形）。
+fn create_zsrc_artifact(temp: &Path) -> std::io::Result<(PathBuf, File, File)> {
+    fs::create_dir_all(temp)?;
+    loop {
+        let path = planned_zsrc_path(temp);
+        let marker_path = locks::marker_path(&path);
+        let marker = match locks::claim(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let mut opts = File::options();
+        opts.write(true).read(true).create_new(true);
+        match opts.open(&path) {
+            Ok(file) => return Ok((path, marker, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(marker);
+                let _ = fs::remove_file(&marker_path);
+            }
+            Err(e) => {
+                drop(marker);
+                let _ = fs::remove_file(&marker_path);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// 压缩源缓存键：显示路径 + entry 维度（压缩 D3）——不同 entry 天然隔离。
+fn cache_key(display: &str, entry: Option<&str>) -> String {
+    match entry {
+        Some(e) => format!("{}\u{1f}{}", display, e),
+        None => display.to_string(),
+    }
 }
 
 /// Windows ERROR_DISK_FULL（磁盘预检不足时的 osError 参数值）。
