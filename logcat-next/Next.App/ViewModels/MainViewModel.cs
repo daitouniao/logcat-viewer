@@ -884,17 +884,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             var token = cts.Token;
             var source = LogFileLoader.Plan(path, AppStorage.Roots, encoding);
-            var selected = entry;
-            if (selected is null)
+            string? selected;
+            try
             {
-                var resolution = await ResolveEntryAsync(source, token);
-                if (resolution.Cancelled)
+                selected = entry;
+                if (selected is null)
                 {
-                    // 用户取消 entry 选择：整体取消，不进入装载、不重置视图
-                    source.Dispose();
-                    return;
+                    var resolution = await ResolveEntryAsync(source, token);
+                    if (resolution.Cancelled)
+                    {
+                        // 用户取消 entry 选择：整体取消，不进入装载、不重置视图
+                        source.Dispose();
+                        return;
+                    }
+                    selected = resolution.Entry;
                 }
-                selected = resolution.Entry;
+            }
+            catch
+            {
+                // entry 解析失败（含无宿主的多 entry 容器）：句柄尚未移交，就地释放
+                source.Dispose();
+                throw;
             }
             // commit 点（压缩 D3）：此后按既有装载流程呈现
             await Dispatcher.UIThread.InvokeAsync(() =>
@@ -943,17 +953,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            // 被下一次装载顶替，静默
+            // 被下一次装载顶替，静默（监测由新装载接管）
         }
         catch (LogcoreUnavailableException e)
         {
             // 组件缺失（design D2）：呈现面只带探测路径，开发者指引进诊断日志
+            await Dispatcher.UIThread.InvokeAsync(StopFileMonitor);   // 装载失败停监测（design D7）
             StartupLog.Write("ERROR", $"logcore 原生库不可用：{e.Message}", e);
             await SetErrorAsync("Error.LogcoreMissing", e.ProbePath);
         }
         catch (LogcoreException e)
         {
             // 文件原因的装载失败：移除该最近条目（design D9）；取消与组件不可用不移除
+            await Dispatcher.UIThread.InvokeAsync(StopFileMonitor);   // 装载失败停监测（design D7）
             AppStorage.Settings.RemoveRecentFiles([path]);
             if (e.Code == LogcoreErrorCodes.DltDecodeFailed)
             {
@@ -978,6 +990,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (Exception e)
         {
+            await Dispatcher.UIThread.InvokeAsync(StopFileMonitor);   // 装载失败停监测（design D7）
             AppStorage.Settings.RemoveRecentFiles([path]);
             await SetErrorAsync("Error.OpenFailed", e.Message);
         }

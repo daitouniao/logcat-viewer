@@ -367,8 +367,10 @@ public class MainViewModelReloadTests
 
         await PumpUntil(vm.ReloadCurrentFileAsync(), ReloadTimeout);
 
-        Assert.Equal("NOTFOUND", vm.StatusText);   // 走既有装载失败文案，不残留半新半旧视图
-        Assert.Null(vm.Provider);
+        Assert.Equal("NOTFOUND", vm.StatusText);   // 走既有装载失败文案
+        // plan 阶段失败发生在 commit 之前：不进入装载，旧文档视图保留（无半新半旧内容）
+        Assert.NotNull(vm.Provider);
+        Assert.Equal(1ul, vm.TotalRows);
     }
 
     // ── 2.4 手动重新加载入口与门控 ──
