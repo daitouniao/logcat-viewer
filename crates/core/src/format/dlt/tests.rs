@@ -70,6 +70,37 @@ fn decode_extra_fields_in_bit_order() {
 }
 
 #[test]
+fn version_bits_not_validated_produces_row() {
+    // 版本位非 1 不校验（dlt-version-align）：真实样本形态 htyp=0x15（版本 0、UEH+WEID+WTMS）按 v1 布局正常解析
+    let mut rec = gen::record(50, 0, "MOBI", 1, false, Some(1), None, Some(500),
+        Some((1u8 | (4u8 << 5), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+    assert_eq!(rec[16], 0x35, "前置：生成器基线为 v1 + UEH + WEID + WTMS");
+    rec[16] = 0x15; // 抹掉版本位（0x35 & 0x1F），布局与其余字节完全不变
+    let (out, stats) = decode_all(&rec, 256);
+    assert_eq!(stats, DecodeStats::default(), "MUST NOT 判损坏跳过");
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0],
+        "1970-01-01 00:00:50.000000 [MOBI] [-] [1] [1] [TAPP] [TCTX] [log] [info] Hello"
+    );
+}
+
+#[test]
+fn version_bits_two_records_advance() {
+    // 版本 0 与版本 1 记录相邻：两条均产出且流式推进边界正确
+    let mut a = gen::log_record(10, 0, 1, 0, 3, true, "A", "B", &gen::uint_param(7, 32, false), 1);
+    let b = gen::log_record(20, 0, 2, 0, 4, true, "C", "D", &gen::str_param("x", false), 1);
+    a[16] &= 0x1F; // 第一条版本位抹零
+    let mut bytes = a;
+    bytes.extend_from_slice(&b);
+    let (out, stats) = decode_all(&bytes, 64);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], "1970-01-01 00:00:10.000000 [ECU1] [-] [1] [1] [A] [B] [log] [warn] 7");
+    assert_eq!(out[1], "1970-01-01 00:00:20.000000 [ECU1] [-] [2] [1] [C] [D] [log] [info] x");
+}
+
+#[test]
 fn decode_resync_after_corrupt_len() {
     // 损坏长度字段后对齐到下一个魔数；跳过计数正确
     let good = gen::log_record(10, 0, 1, 0, 4, true, "A", "B", &gen::uint_param(1, 8, false), 1);
@@ -601,17 +632,17 @@ fn verbose_param_noar_overflow_maps_to_skip() {
 }
 
 #[test]
-fn diag_layer_reason_for_v0_header() {
-    // htyp 版本位非 v1 → DLT_SKIP_LAYER
+fn diag_v0_header_decodes_without_layer() {
+    // htyp 版本位非 v1 不校验（dlt-version-align）：长度自洽的 v0 记录正常产出，无 Layer 触发
     let mut bytes = gen::storage(0, 0, "ECU1");
-    bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x20]); // v0, len=32
-    bytes.extend_from_slice(&[0u8; 32]);
+    bytes.extend_from_slice(&[0x00, 0x01, 0x00, 0x20]); // v0、无 UEH、len=32（含标准头）
+    bytes.extend_from_slice(&[0u8; 28]); // 16 + 32 = 48 字节，长度自洽
     bytes.extend_from_slice(&gen::log_record(0, 0, 1, 0, 4, true, "A", "B",
         &gen::uint_param(1, 8, false), 1));
     let (out, stats, diag) = decode_diag(&bytes, 0, 1024);
-    assert_eq!(out.len(), 1);
-    assert_eq!(stats.corrupt_skips, 1);
-    assert_eq!(diag.bucket(FailReason::Layer), (1, 0));
+    assert_eq!(out.len(), 2, "v0 记录按 non-verbose hex 产出，后续完好记录照常");
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(diag.bucket(FailReason::Layer), (0, 0));
 }
 
 #[test]

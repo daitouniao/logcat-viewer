@@ -433,17 +433,8 @@ fn decode_record(rec: &[u8], snap: Option<usize>) -> Result<String, RecFail> {
         });
     }
     let htyp = rec[16];
-    if htyp >> 5 != 1 {
-        // 仅支持 v1（design Non-Goals：非 v1 不在本期）
-        return Err(RecFail {
-            reason: FailReason::Layer,
-            declared_len: Some(len),
-            htyp: Some(htyp),
-            ecu: Some(trim_name(&rec[12..16])),
-            mcnt: Some(rec[17]),
-            payload_hex: None,
-        });
-    }
+    // 版本位（bit5-7）不参与校验：任何版本值一律按 v1 标准头布局解析
+    // （对齐官方 dlt-viewer 索引口径——未知版本默认 lengthOffset=2 继续）。
     let msbf = htyp & 0x02 != 0;
     let seconds = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
     let micros = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
