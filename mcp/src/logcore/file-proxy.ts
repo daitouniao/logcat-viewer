@@ -4,11 +4,10 @@
  * 设置文件与图形界面宿主同源：读取 `next-settings.json` 的 `FileProxy` 节
  * （PascalCase，与 C# NextSettingsStore 一致）。发现顺序：
  * 环境变量 `LOGCAT_MCP_SETTINGS_FILE` → `config.json` 的 `settingsPath`
- * → `<用户应用数据目录>/logcat-next/next-settings.json`。
- * 每次打开读取，不缓存；缺失、不可读或损坏一律按关闭处理，绝不阻断打开。
+ * → 未显式提供即关闭（不读取隐式默认位置）。
+ * 默认关闭；每次打开读取，不缓存；缺失、不可读或损坏一律按关闭处理，绝不阻断打开。
  */
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 import type { McpConfig } from './config.js';
@@ -88,12 +87,12 @@ export function tokenizeLaunchArgs(template: unknown): string[] {
   return tokens;
 }
 
-/** 发现设置文件路径；固定位置兜底总是有值。 */
+/** 发现设置文件路径；两个显式来源都未提供时返回 null（默认关闭）。 */
 export function resolveSettingsFilePath(
   configDir: string,
   config: McpConfig,
   env: NodeJS.ProcessEnv = process.env,
-): string {
+): string | null {
   const explicit = env[FILE_PROXY_SETTINGS_ENV];
   if (typeof explicit === 'string' && explicit !== '') {
     return explicit;
@@ -102,8 +101,7 @@ export function resolveSettingsFilePath(
   if (typeof fromConfig === 'string' && fromConfig !== '') {
     return isAbsolute(fromConfig) ? fromConfig : join(configDir, fromConfig);
   }
-  const appData = env['LOCALAPPDATA'] ?? join(homedir(), 'AppData', 'Local');
-  return join(appData, 'logcat-next', 'next-settings.json');
+  return null;
 }
 
 /** 解析设置文档（C# schema）；任何结构/类型异常都按关闭处理。 */
@@ -138,13 +136,16 @@ export function parseFileProxySettings(document: unknown): FileProxySettings {
   };
 }
 
-/** 每次打开读取设置文件；缺失、不可读或解析失败按关闭处理（不抛错）。 */
+/** 每次打开读取设置文件；未显式配置、缺失、不可读或解析失败一律按关闭处理（不抛错）。 */
 export function readFileProxySettings(
   configDir: string,
   config: McpConfig,
   env: NodeJS.ProcessEnv = process.env,
 ): FileProxySettings {
   const file = resolveSettingsFilePath(configDir, config, env);
+  if (file === null) {
+    return OFF_FILE_PROXY;
+  }
   try {
     return parseFileProxySettings(JSON.parse(readFileSync(file, 'utf8')));
   } catch {

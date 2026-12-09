@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Next.App.Storage;
 
 namespace Next.App.Services;
 
@@ -42,6 +43,13 @@ public static class FileProxyConfig
         "auto" => FileProxyMode.Auto,
         _ => FileProxyMode.Off,
     };
+
+    /// <summary>
+    /// 设置对话框初始模式：无文件代理配置（含从未保存）时默认自动；
+    /// 已有配置时按保存值解析，无法识别回退关闭。
+    /// </summary>
+    public static FileProxyMode InitialMode(FileProxySettings? settings)
+        => settings is null ? FileProxyMode.Auto : ParseMode(settings.Mode);
 
     /// <summary>引擎打开请求的 mode 线格式。</summary>
     public static string ToWire(this FileProxyMode mode) => mode switch

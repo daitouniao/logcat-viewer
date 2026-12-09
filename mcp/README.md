@@ -23,7 +23,7 @@ logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `T
   "cacheDir": "D:\\logcat-mcp-cache",
   "entryLimitBytes": 1073741824,
   "dirLimitBytes": 1073741824,
-  "settingsPath": "D:\\logcat-next\\next-settings.json"
+  "settingsPath": "<logcat-next 应用目录>/next-settings.json"
 }
 ```
 
@@ -32,7 +32,7 @@ logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `T
 | `cacheDir` | 缓存目录覆盖（须为绝对路径） |
 | `entryLimitBytes` | 单个缓存条目上限（正整数） |
 | `dirLimitBytes` | 缓存目录总量上限（正整数） |
-| `settingsPath` | 界面宿主设置文件路径（相对路径按配置目录解析） |
+| `settingsPath` | 界面宿主设置文件路径（相对路径按配置目录解析）；显式提供才启用文件代理复用 |
 
 环境变量 `LOGCAT_MCP_CACHE_DIR` 可覆盖缓存目录，优先级高于配置文件（测试隔离与多实例分目录用）。
 
@@ -42,9 +42,9 @@ logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `T
 
 ## 文件代理
 
-`list` 打开文档时复用界面宿主的文件代理设置，MCP 不提供查询或修改代理配置的工具。
-设置文件发现顺序：环境变量 `LOGCAT_MCP_SETTINGS_FILE` → `config.json` 的
-`settingsPath` → `%LOCALAPPDATA%\logcat-next\next-settings.json`。每次打开读取，不缓存；
+`list` 打开文档时的文件代理默认关闭：只有显式提供设置文件路径时才复用界面宿主的文件代理设置，
+MCP 不提供查询或修改代理配置的工具。设置文件发现顺序：环境变量 `LOGCAT_MCP_SETTINGS_FILE` →
+`config.json` 的 `settingsPath` → 未显式提供即关闭（不读取任何隐式默认位置）。每次打开读取，不缓存；
 缺失、不可读或配置项损坏一律按关闭处理，不阻断打开。
 
 - 关闭：本地直读，文件不可读报既有文件错误；

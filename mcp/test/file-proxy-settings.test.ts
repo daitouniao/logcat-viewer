@@ -41,7 +41,7 @@ after(() => {
 });
 
 describe('file proxy settings discovery', () => {
-  it('env var wins over config and fixed location', () => {
+  it('env var wins over config', () => {
     const configDir = path.join(dir, 'conf');
     const config: McpConfig = { settingsPath: 'from-config.json' };
     const resolved = resolveSettingsFilePath(configDir, config, {
@@ -60,10 +60,21 @@ describe('file proxy settings discovery', () => {
     );
   });
 
-  it('fixed location uses LOCALAPPDATA/logcat-next/next-settings.json', () => {
+  it('no explicit source resolves to null (default off)', () => {
     assert.equal(
       resolveSettingsFilePath(path.join(dir, 'conf'), {}, { LOCALAPPDATA: 'D:\\appdata' }),
-      path.join('D:\\appdata', 'logcat-next', 'next-settings.json'),
+      null,
+    );
+  });
+
+  it('default location file is never read without explicit configuration', () => {
+    const appData = path.join(dir, 'appdata');
+    const legacyDir = path.join(appData, 'logcat-next');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(path.join(legacyDir, 'next-settings.json'), JSON.stringify(SAMPLE), 'utf8');
+    assert.deepEqual(
+      readFileProxySettings(dir, {}, { LOCALAPPDATA: appData }),
+      OFF_FILE_PROXY,
     );
   });
 
@@ -170,13 +181,13 @@ describe('file proxy settings parsing', () => {
 
 describe('config.settingsPath validation', () => {
   it('settingsPath is accepted only as a non-empty string', () => {
-    // 具体校验在 readConfig；此处只固化解析器的容错口径（缺失按固定位置）。
+    // 具体校验在 readConfig；此处只固化解析器的容错口径（缺失即无路径 / 关闭）。
     const file = path.join(dir, 'unused.json');
     mkdirSync(dir, { recursive: true });
     writeFileSync(file, '{}', 'utf8');
     assert.equal(
       resolveSettingsFilePath(dir, {}, { LOCALAPPDATA: 'D:\\appdata' }),
-      path.join('D:\\appdata', 'logcat-next', 'next-settings.json'),
+      null,
     );
   });
 });

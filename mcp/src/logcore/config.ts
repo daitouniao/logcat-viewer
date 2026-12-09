@@ -29,7 +29,7 @@ export interface McpConfig {
   entryLimitBytes?: number;
   /** 缓存目录总量上限（字节）。 */
   dirLimitBytes?: number;
-  /** 图形界面宿主的设置文件路径（相对路径按配置目录解析）。 */
+  /** 图形界面宿主的设置文件路径（相对路径按配置目录解析）；显式提供才启用文件代理复用。 */
   settingsPath?: string;
 }
 

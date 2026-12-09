@@ -93,8 +93,9 @@ export const listToolDescription =
   '"sourcePath" is the path the engine actually reads (it can differ from the requested ' +
   'path, e.g. a decoded artifact). These fields come from the engine descriptor unchanged; ' +
   'a descriptor that lacks one of them yields an empty string, an empty array or null ' +
-  'instead of failing the call. Opening honors the file-proxy configuration shared with ' +
-  'the desktop host: Off opens locally (failures report file errors), On always reads ' +
+  'instead of failing the call. Opening uses the file-proxy settings file only when one is ' +
+  'explicitly configured (LOGCAT_MCP_SETTINGS_FILE or config.json settingsPath); otherwise ' +
+  'the proxy stays off. Off opens locally (failures report file errors), On always reads ' +
   'through the proxy, and Auto falls back to the proxy only when a direct open fails; a ' +
   'readable file that is not text is still rejected as unsupported. Proxy failures return ' +
   'TOOL_PROXY_UNAVAILABLE with the requested path and a discernible reason (not connected, ' +

@@ -1,4 +1,5 @@
 using Next.App.Services;
+using Next.App.Storage;
 using Xunit;
 
 namespace Next.Tests;
@@ -27,6 +28,26 @@ public class FileProxyConfigTests
         Assert.Equal("Off", FileProxyMode.Off.ToWire());
         Assert.Equal("On", FileProxyMode.On.ToWire());
         Assert.Equal("Auto", FileProxyMode.Auto.ToWire());
+    }
+
+    [Fact]
+    public void InitialModeDefaultsToAutoWithoutSavedConfiguration()
+    {
+        Assert.Equal(FileProxyMode.Auto, FileProxyConfig.InitialMode(null));
+    }
+
+    [Theory]
+    [InlineData("on", FileProxyMode.On)]
+    [InlineData("auto", FileProxyMode.Auto)]
+    [InlineData("off", FileProxyMode.Off)]
+    [InlineData("On", FileProxyMode.Off)]
+    [InlineData("", FileProxyMode.Off)]
+    [InlineData(null, FileProxyMode.Off)]
+    public void InitialModeFollowsSavedMode(string? savedMode, FileProxyMode expected)
+    {
+        Assert.Equal(
+            expected,
+            FileProxyConfig.InitialMode(new FileProxySettings { Mode = savedMode }));
     }
 
     [Theory]

@@ -15,9 +15,12 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-09 **mcp-file-proxy-opt-in**：MCP 文件代理默认关闭、显式路径才启用（移除 `%LOCALAPPDATA%` 隐式回退；模块头注释、README 发现顺序与示例、`list` 工具描述及断言同步）；next 文件代理对话框无配置时默认选中自动、初始不展示校验错误（初始模式抽纯函数 `InitialMode`）。
+> MCP 实测 **327/327**（引擎 e2e 启用，0 跳过）；Next.Tests **830/830**（Debug 与 Release 各一遍，823 → 830，+7 全在 `FileProxyConfigTests`——无配置默认自动 1 条、按保存模式 6 条）；主仓 C# 未改动，基线 **932** 维持；覆盖率未重采。
+>
 > 2026-12-09 **dlt-version-align**：DLT 标准头版本位不再校验（对齐官方 dlt-viewer「未知版本默认按 v1 布局继续」口径；此前版本位 ≠1 的文件整份判损坏跳过、rows 0）。Rust 串行 **core 1051 → 1053**（+2：`version_bits_not_validated_produces_row` 真实样本形态 htyp=0x15、`version_bits_two_records_advance` 版本 0/1 相邻记录推进；既有 `diag_layer_reason_for_v0_header` 按新口径改造为 `diag_v0_header_decodes_without_layer`）、cabi **70** 不变；主仓代码零改动，932/932 维持；MCP 引擎 dll 已同步部署并冒烟（9 工具齐全 + 打开 64 万行文件成功）；覆盖率未重采。
 >
-> 2026-12-09 **next-storage-root-unify**：持久化根统一应用所在目录（用户应用数据目录退出候选，不可写降级仅会话内并在状态栏明示探测失败原因）。Next.Tests 817 → **823**（+6：`StorageRootTests` 改写为单一候选语义并新增候选列表 / 原因摘要 / 纯函数性 3 条，`StorageNoticeTests` 新增 5 条——降级明示置位、三类原因文案、无摘要省略、双语切换刷新；`CacheDirTests` 桩适配新探测签名）。实测 Next.Tests **818/818**（含受影响类 13/13 与引擎 e2e；`FileProxyIntegration` 5 条为既有用例、不引用本次改动面，wt 环境启动外部代理进程卡住未验证）；主仓代码零改动，基线 **932/932** 维持；覆盖率未重采。
+> 2026-12-09 **next-storage-root-unify**：持久化根统一应用所在目录（用户应用数据目录退出候选，不可写降级仅会话内并在状态栏明示探测失败原因）。Next.Tests 817 → **823**（+6：`StorageRootTests` 改写为单一候选语义并新增候选列表 / 原因摘要 / 纯函数性 3 条，`StorageNoticeTests` 新增 5 条——降级明示置位、三类原因文案、无摘要省略、双语切换刷新；`CacheDirTests` 桩适配新探测签名）。实测 Next.Tests **818/818**（含受影响类 13/13 与引擎 e2e；`FileProxyIntegration` 5 条为既有用例、不引用本次改动面，wt 环境启动外部代理进程卡住未验证；**2026-12-09 复核：主树与 wt 实测 5/5 通过，前提是 TMP/TEMP 指向仓库内可写目录并具备测试代理产物**）；主仓代码零改动，基线 **932/932** 维持；覆盖率未重采。
 >
 > 2026-12-09 **next-file-proxy**：next 文件代理（三态设置与设置对话框、经外部代理装载、拉取进度 0–50 / 50–100、
 > ≥1 GB 确认、五类错误本地化文案、渠道状态栏、代理文档监测豁免）+ MCP 复用同源设置（每次打开读取、
