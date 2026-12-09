@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-09 **dlt-version-align**：DLT 标准头版本位不再校验（对齐官方 dlt-viewer「未知版本默认按 v1 布局继续」口径；此前版本位 ≠1 的文件整份判损坏跳过、rows 0）。Rust 串行 **core 1051 → 1053**（+2：`version_bits_not_validated_produces_row` 真实样本形态 htyp=0x15、`version_bits_two_records_advance` 版本 0/1 相邻记录推进；既有 `diag_layer_reason_for_v0_header` 按新口径改造为 `diag_v0_header_decodes_without_layer`）、cabi **70** 不变；主仓代码零改动，932/932 维持；MCP 引擎 dll 已同步部署并冒烟（9 工具齐全 + 打开 64 万行文件成功）；覆盖率未重采。
+>
 > 2026-12-09 **next-storage-root-unify**：持久化根统一应用所在目录（用户应用数据目录退出候选，不可写降级仅会话内并在状态栏明示探测失败原因）。Next.Tests 817 → **823**（+6：`StorageRootTests` 改写为单一候选语义并新增候选列表 / 原因摘要 / 纯函数性 3 条，`StorageNoticeTests` 新增 5 条——降级明示置位、三类原因文案、无摘要省略、双语切换刷新；`CacheDirTests` 桩适配新探测签名）。实测 Next.Tests **818/818**（含受影响类 13/13 与引擎 e2e；`FileProxyIntegration` 5 条为既有用例、不引用本次改动面，wt 环境启动外部代理进程卡住未验证）；主仓代码零改动，基线 **932/932** 维持；覆盖率未重采。
 >
 > 2026-12-09 **next-file-proxy**：next 文件代理（三态设置与设置对话框、经外部代理装载、拉取进度 0–50 / 50–100、
@@ -899,7 +901,7 @@ Rust core 的测试分两层，**口径与上表的 C# 数字互不相加**：
 
 **必须串行**：代理实例注册表与 `shutdown` 是进程全局状态，默认并行跑会出现互踩的伪失败
 （实测默认并行 9 条代理/装载用例失败，`--test-threads=1` 后全过）。报告 Rust 结果时写明
-「串行口径 N 条」。本机实测：Rust UT **core 1051 + cabi 70**（串行，2026-12-09；另 2 条 `#[ignore]`
+「串行口径 N 条」。本机实测：Rust UT **core 1053 + cabi 70**（串行，2026-12-09；另 2 条 `#[ignore]`
 不计入，`--ignored` 单跑）；C# 侧绑定 UT + 经 FFI 的 IT 合计 **72/72**（2026-12-09
 随主仓 en-US 全量复跑通过）。
 
