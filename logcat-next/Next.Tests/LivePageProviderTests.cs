@@ -76,8 +76,9 @@ public class LivePageProviderTests
         await WaitUntilAsync(() => provider.TryGetCachedRow(0) is not null, "首页未就绪");
         Assert.Equal(10ul, provider.TotalRows);
 
-        provider.UpdateTotalRows(20);
+        // 先让数据源增长再通知供给：补后缀是异步取页，源未增长时会拿到空页且不再重试
         fetcher.TotalRows = 20;
+        provider.UpdateTotalRows(20);
         Assert.Equal(20ul, provider.TotalRows);
 
         await WaitUntilAsync(() => provider.TryGetCachedRow(15) is not null, "增长后的行未补齐");
