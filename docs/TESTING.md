@@ -22,7 +22,7 @@
 > 与 logcore-test-proxy 后全绿）；构建 0 错误，15 条警告均为 master 既有（本 change 零新增）；覆盖率未重采。
 >
 > 2026-12-09 **mcp-file-proxy-opt-in**：MCP 文件代理默认关闭、显式路径才启用（移除 `%LOCALAPPDATA%` 隐式回退；模块头注释、README 发现顺序与示例、`list` 工具描述及断言同步）；next 文件代理对话框无配置时默认选中自动、初始不展示校验错误（初始模式抽纯函数 `InitialMode`）。
-> MCP 实测 **327/327**（引擎 e2e 启用，0 跳过）；Next.Tests **835/835**（合入 selection-follow 后 Debug 与 Release 各一遍，828 → 835，+7 全在 `FileProxyConfigTests`——无配置默认自动 1 条、按保存模式 6 条）；主仓 C# 未改动，基线 **932** 维持；覆盖率未重采。
+> MCP 实测 **327/327**（引擎 e2e 启用，0 跳过）；Next.Tests **830/830**（排除 `FileProxyIntegrationTests`，Debug 与 Release 各一遍；828 → 835 总用例，+7 全在 `FileProxyConfigTests`——无配置默认自动 1 条、按保存模式 6 条），`FileProxyIntegration` **5/5** 单独验证（沙箱内 `dotnet test` 退出挂死按 §3.6 处理）；主仓 C# 未改动，基线 **932** 维持；覆盖率未重采。
 >
 > 2026-12-09 **dlt-version-align**：DLT 标准头版本位不再校验（对齐官方 dlt-viewer「未知版本默认按 v1 布局继续」口径；此前版本位 ≠1 的文件整份判损坏跳过、rows 0）。Rust 串行 **core 1051 → 1053**（+2：`version_bits_not_validated_produces_row` 真实样本形态 htyp=0x15、`version_bits_two_records_advance` 版本 0/1 相邻记录推进；既有 `diag_layer_reason_for_v0_header` 按新口径改造为 `diag_v0_header_decodes_without_layer`）、cabi **70** 不变；主仓代码零改动，932/932 维持；MCP 引擎 dll 已同步部署并冒烟（9 工具齐全 + 打开 64 万行文件成功）；覆盖率未重采。
 >
