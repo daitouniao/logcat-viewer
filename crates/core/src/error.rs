@@ -33,6 +33,10 @@ pub const ENTRY_NOT_FOUND: i32 = 23;
 /// 所选 entry 采用不支持的成员形态（加密 / 不支持压缩方法 / 嵌套压缩）；
 /// params 携带 entry 名与原因。
 pub const ENTRY_UNSUPPORTED: i32 = 24;
+/// 未连接代理：无自动拉起配置且管道上无监听（区别于拉起失败）；params 携带管道名。
+pub const PROXY_NOT_CONNECTED: i32 = 25;
+/// 协议不符：管道上有监听但握手不是预期代理（区别于运行中断线）；params 携带管道名与原因。
+pub const PROXY_PROTOCOL_MISMATCH: i32 = 26;
 
 #[derive(Debug, Clone)]
 pub struct CoreError {
@@ -90,6 +94,8 @@ pub fn code_name(code: i32) -> &'static str {
         ENTRY_NOT_SELECTED => "ENTRY_NOT_SELECTED",
         ENTRY_NOT_FOUND => "ENTRY_NOT_FOUND",
         ENTRY_UNSUPPORTED => "ENTRY_UNSUPPORTED",
+        PROXY_NOT_CONNECTED => "PROXY_NOT_CONNECTED",
+        PROXY_PROTOCOL_MISMATCH => "PROXY_PROTOCOL_MISMATCH",
         _ => "UNKNOWN",
     }
 }
@@ -113,6 +119,8 @@ pub fn param_keys(code: i32) -> &'static [&'static str] {
         ENTRY_NOT_SELECTED => &["kind"],
         ENTRY_NOT_FOUND => &["entry"],
         ENTRY_UNSUPPORTED => &["entry", "reason"],
+        PROXY_NOT_CONNECTED => &["pipeName"],
+        PROXY_PROTOCOL_MISMATCH => &["pipeName", "reason"],
         _ => &[],
     }
 }
@@ -163,6 +171,8 @@ mod tests {
             (ENTRY_NOT_SELECTED, 22),
             (ENTRY_NOT_FOUND, 23),
             (ENTRY_UNSUPPORTED, 24),
+            (PROXY_NOT_CONNECTED, 25),
+            (PROXY_PROTOCOL_MISMATCH, 26),
         ];
         for (code, expected) in table {
             assert_eq!(code, expected, "码值漂移：{}", code_name(code));
@@ -178,7 +188,9 @@ mod tests {
         assert_eq!(code_name(22), "ENTRY_NOT_SELECTED");
         assert_eq!(code_name(23), "ENTRY_NOT_FOUND");
         assert_eq!(code_name(24), "ENTRY_UNSUPPORTED");
-        assert_eq!(code_name(25), "UNKNOWN");
+        assert_eq!(code_name(25), "PROXY_NOT_CONNECTED");
+        assert_eq!(code_name(26), "PROXY_PROTOCOL_MISMATCH");
+        assert_eq!(code_name(27), "UNKNOWN");
     }
 
     #[test]
@@ -207,6 +219,8 @@ mod tests {
             (ENTRY_NOT_SELECTED, &["kind"]),
             (ENTRY_NOT_FOUND, &["entry"]),
             (ENTRY_UNSUPPORTED, &["entry", "reason"]),
+            (PROXY_NOT_CONNECTED, &["pipeName"]),
+            (PROXY_PROTOCOL_MISMATCH, &["pipeName", "reason"]),
         ];
         for (code, keys) in expected {
             assert_eq!(param_keys(*code), *keys, "params 键集漂移：{}", code_name(*code));

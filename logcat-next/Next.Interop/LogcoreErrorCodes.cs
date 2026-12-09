@@ -37,6 +37,12 @@ public static class LogcoreErrorCodes
     /// <summary>entry 加密或压缩方法不支持（压缩打开）。</summary>
     public const int EntryUnsupported = 24;
 
+    /// <summary>未连接代理：无自动拉起配置且管道无监听；params 携带 pipeName。</summary>
+    public const int ProxyNotConnected = 25;
+
+    /// <summary>协议不符：监听方握手不是预期代理；params 携带 pipeName 与 reason。</summary>
+    public const int ProxyProtocolMismatch = 26;
+
     /// <summary>单页行数上限（与 core 的 MAX_PAGE_ROWS 一致）。</summary>
     public const int MaxPageRows = 4096;
 
@@ -65,6 +71,8 @@ public static class LogcoreErrorCodes
         EntryNotSelected => "ENTRY_NOT_SELECTED",
         EntryNotFound => "ENTRY_NOT_FOUND",
         EntryUnsupported => "ENTRY_UNSUPPORTED",
+        ProxyNotConnected => "PROXY_NOT_CONNECTED",
+        ProxyProtocolMismatch => "PROXY_PROTOCOL_MISMATCH",
         _ => $"UNKNOWN_{code}",
     };
 }

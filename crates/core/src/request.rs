@@ -119,7 +119,12 @@ pub fn parse(json: &str) -> CoreResult<Request> {
             if is_derived_pipe_name_too_long(&pipe_name) {
                 return Err(CoreError::invalid_arg("proxy.pipeName"));
             }
-            let launch_file = required_string(proxy_obj.get("launchFile"), "proxy.launchFile")?;
+            // 空串表示不配置自动拉起（手动代理接入），区别于拉起失败；键本身仍必填。
+            let launch_file = proxy_obj
+                .get("launchFile")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| CoreError::invalid_arg("proxy.launchFile"))?;
             let launch_timeout_ms =
                 required_number(proxy_obj.get("launchTimeoutMs"), "proxy.launchTimeoutMs")? as u64;
             if launch_timeout_ms == 0 {
@@ -391,6 +396,10 @@ mod tests {
         assert_eq!(request_error(&v).as_deref(), Some("proxy.pipeName"));
 
         let mut v = base_file_request();
+        v["proxy"].as_object_mut().unwrap().remove("launchFile");
+        assert_eq!(request_error(&v).as_deref(), Some("proxy.launchFile"));
+
+        let mut v = base_file_request();
         v.as_object_mut().unwrap().remove("path");
         assert_eq!(request_error(&v).as_deref(), Some("path"));
 
@@ -401,6 +410,14 @@ mod tests {
         let mut v = base_file_request();
         v["options"].as_object_mut().unwrap().remove("sidecar");
         assert_eq!(request_error(&v).as_deref(), Some("options.sidecar.dir"));
+    }
+
+    #[test]
+    fn request_allows_empty_launch_file_for_manual_proxy() {
+        let mut v = base_file_request();
+        v["proxy"]["launchFile"] = Value::from("");
+        let req = parse(&v.to_string()).unwrap();
+        assert_eq!(req.proxy.unwrap().launch_file, "");
     }
 
     #[test]

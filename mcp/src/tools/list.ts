@@ -93,9 +93,16 @@ export const listToolDescription =
   '"sourcePath" is the path the engine actually reads (it can differ from the requested ' +
   'path, e.g. a decoded artifact). These fields come from the engine descriptor unchanged; ' +
   'a descriptor that lacks one of them yields an empty string, an empty array or null ' +
-  'instead of failing the call. Opening a ' +
-  'large file may take a while (progress is reported when supported); cancellation is ' +
-  'honored.';
+  'instead of failing the call. Opening honors the file-proxy configuration shared with ' +
+  'the desktop host: Off opens locally (failures report file errors), On always reads ' +
+  'through the proxy, and Auto falls back to the proxy only when a direct open fails; a ' +
+  'readable file that is not text is still rejected as unsupported. Proxy failures return ' +
+  'TOOL_PROXY_UNAVAILABLE with the requested path and a discernible reason (not connected, ' +
+  'launch failed, launch timed out, connection interrupted, protocol mismatch); a proxy ' +
+  'failure is never reported as an unreadable file. Proxy documents are re-pulled on every ' +
+  'open, so reopening picks up remote changes; queries within one open reuse the loaded ' +
+  'document. Opening a large file may take a while (progress is reported when supported); ' +
+  'cancellation is honored.';
 
 /** 列集条目整形：描述符条目原样取值，形状不符按空值兜底（不使 list 失败）。 */
 function toColumnEntry(entry: Record<string, unknown>): { id: string; labelKey: string; width: number } {

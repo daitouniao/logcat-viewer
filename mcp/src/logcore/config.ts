@@ -29,6 +29,8 @@ export interface McpConfig {
   entryLimitBytes?: number;
   /** 缓存目录总量上限（字节）。 */
   dirLimitBytes?: number;
+  /** 图形界面宿主的设置文件路径（相对路径按配置目录解析）。 */
+  settingsPath?: string;
 }
 
 /** 读取结果：取值与诊断信息（诊断写标准错误，不外露给调用方）。 */
@@ -96,6 +98,15 @@ export function readConfig(configDir: string): ConfigReadResult {
       config.entryLimitBytes = entryLimit;
     } else {
       diagnostics.push(`MCP config field "entryLimitBytes" must be a positive integer; ignored`);
+    }
+  }
+
+  const settingsPath = raw['settingsPath'];
+  if (settingsPath !== undefined) {
+    if (typeof settingsPath === 'string' && settingsPath !== '') {
+      config.settingsPath = settingsPath;
+    } else {
+      diagnostics.push(`MCP config field "settingsPath" must be a non-empty string; ignored`);
     }
   }
 

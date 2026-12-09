@@ -10,8 +10,10 @@
  *
  * 0.2.0：行记录的崩溃类别由裸数字改为命名枚举字符串，并新增数字兼容字段
  * （不向后兼容变更；见 change `mcp-crash-kinds`）。
+ * 0.3.0：打开行为接入文件代理分流，新增 `TOOL_PROXY_UNAVAILABLE` 错误码
+ * （向后兼容的增量；见 change `next-file-proxy`）。
  */
-export const CONTRACT_VERSION = '0.2.0';
+export const CONTRACT_VERSION = '0.3.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';
@@ -42,6 +44,8 @@ export const ToolErrorCode = {
   Cancelled: 'TOOL_CANCELLED',
   /** 引用的文档标识不存在（或会话内无驻留文档）。 */
   DocNotFound: 'TOOL_DOC_NOT_FOUND',
+  /** 文件代理不可用（未连接 / 拉起失败 / 超时 / 断线 / 协议不符）。 */
+  ProxyUnavailable: 'TOOL_PROXY_UNAVAILABLE',
 } as const;
 
 export type ToolErrorCodeValue = (typeof ToolErrorCode)[keyof typeof ToolErrorCode];

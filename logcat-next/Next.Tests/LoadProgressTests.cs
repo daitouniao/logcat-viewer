@@ -15,6 +15,7 @@ public class LoadProgressTests
         ["Status.Loading"] = "正在加载 {0}…",
         ["Status.LoadingProgress"] = "正在加载 {0}…（{1} {2}%）",
         ["Status.LoadingStage"] = "正在加载 {0}…（{1}）",
+        ["Status.LoadingProxyGrowing"] = "正在加载 {0}…（经文件代理读取，已接收 {1}，源文件持续增长）",
         ["Stage.Opening"] = "打开中",
         ["Stage.Spooling"] = "转存中",
         ["Stage.Indexing"] = "索引中",
@@ -28,6 +29,7 @@ public class LoadProgressTests
         ["Status.Loading"] = "Loading {0}…",
         ["Status.LoadingProgress"] = "Loading {0}… ({1} {2}%)",
         ["Status.LoadingStage"] = "Loading {0}… ({1})",
+        ["Status.LoadingProxyGrowing"] = "Loading {0}… (reading via file proxy, {1} received, source is growing)",
         ["Stage.Opening"] = "Opening",
         ["Stage.Spooling"] = "Transferring",
         ["Stage.Indexing"] = "Indexing",
@@ -83,6 +85,84 @@ public class LoadProgressTests
     [Fact]
     public void PercentFloorsToInteger() =>
         Assert.Equal(33, LoadProgressView.From(new LogcoreProgress("Indexing", 1, 3)).Percent);
+
+    // ── 代理拉取映射（spec next/load-progress / next/file-proxy 拉取进度呈现）──
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(50, 25)]
+    [InlineData(100, 50)]
+    public void ProxySpoolingMapsToFirstHalf(ulong value, int expected)
+    {
+        Assert.Equal(expected, LoadProgressView.From(new LogcoreProgress("Spooling", value, 100), proxy: true).Percent);
+    }
+
+    [Theory]
+    [InlineData("Indexing", 0, 50)]
+    [InlineData("Indexing", 100, 100)]
+    [InlineData("Decoding", 50, 75)]
+    [InlineData("Draining", 100, 100)]
+    public void ProxyPostSpoolStagesMapToSecondHalf(string stage, ulong value, int expected)
+    {
+        Assert.Equal(expected, LoadProgressView.From(new LogcoreProgress(stage, value, 100), proxy: true).Percent);
+    }
+
+    [Fact]
+    public void ProxyPostSpoolUnknownTotalStartsAtFifty() =>
+        Assert.Equal(50, LoadProgressView.From(new LogcoreProgress("Indexing", 0, null), proxy: true).Percent);
+
+    [Fact]
+    public void ProxyChaseHoldsUpperBoundAndCarriesBytes()
+    {
+        var view = LoadProgressView.From(new LogcoreProgress("Spooling", 150, 100), proxy: true);
+        Assert.Equal(50, view.Percent);
+        Assert.Equal(150, view.ReceivedBytes);
+        Assert.True(view.Growing);
+    }
+
+    [Fact]
+    public void ThrottleKeepsRefreshingChaseBytes()
+    {
+        var throttle = new LoadProgressThrottle(proxy: true);
+        Assert.True(throttle.TryNext(new LogcoreProgress("Spooling", 150, 100), out var first));
+        Assert.True(throttle.TryNext(new LogcoreProgress("Spooling", 160, 100), out var second));
+        Assert.Equal(150, first.ReceivedBytes);
+        Assert.Equal(160, second.ReceivedBytes);
+    }
+
+    [Fact]
+    public void VmProxyChaseShowsReceivedBytesInsteadOfPercent()
+    {
+        var vm = new MainViewModel(MakeLocalization());
+        var generation = vm.BeginLoad("grow.log", proxy: true);
+        vm.ApplyProgress(generation, "grow.log", new LogcoreProgress("Spooling", 1_572_864, 1_048_576));
+        Assert.Contains("持续增长", vm.StatusText);
+        Assert.Contains("1.5 MB", vm.StatusText);
+        Assert.DoesNotContain("100%", vm.StatusText);
+    }
+
+    [Fact]
+    public void VmProxyPostSpoolDoesNotFallBackToZero()
+    {
+        var vm = new MainViewModel(MakeLocalization());
+        var generation = vm.BeginLoad("proxy.log", proxy: true);
+        vm.ApplyProgress(generation, "proxy.log", new LogcoreProgress("Spooling", 100, 100));
+        Assert.Contains("50%", vm.StatusText);
+        vm.ApplyProgress(generation, "proxy.log", new LogcoreProgress("Indexing", 0, 100));
+        Assert.Contains("50%", vm.StatusText);
+        Assert.DoesNotContain(" 0%", vm.StatusText);
+    }
+
+    [Fact]
+    public void VmProxyDecodeStageDoesNotFallBackToZero()
+    {
+        var vm = new MainViewModel(MakeLocalization());
+        var generation = vm.BeginLoad("proxy.log", proxy: true);
+        vm.ApplyProgress(generation, "proxy.log", new LogcoreProgress("Indexing", 100, 100));
+        Assert.Contains("100%", vm.StatusText);
+        vm.ApplyProgress(generation, "proxy.log", new LogcoreProgress("Decoding", 0, 100));
+        Assert.Contains("50%", vm.StatusText);
+    }
 
     [Fact]
     public void ThrottleReportsFirstSnapshot()

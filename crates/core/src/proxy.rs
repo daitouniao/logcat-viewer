@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::error::{
     CoreError, CoreResult, DIRECT_OPEN_ERROR_KEY, PROXY_DISCONNECT, PROXY_LAUNCH_FAILED,
-    PROXY_LAUNCH_TIMEOUT,
+    PROXY_LAUNCH_TIMEOUT, PROXY_NOT_CONNECTED, PROXY_PROTOCOL_MISMATCH,
 };
 
 pub const PROTO_VERSION: i64 = 1;
@@ -122,14 +122,19 @@ impl ProxyClient {
             },
             next_id: 1,
         };
+        // 写读失败属传输中断（连接建立后对端消失），仍归断线；应答不是预期代理归协议不符。
         let resp = client
             .send("hello", Vec::new())
             .map_err(|e| ConnectError::Rejected(disconnect(&e)))?;
         if resp["ok"].as_bool() != Some(true) {
-            return Err(ConnectError::Rejected(disconnect_msg("代理拒绝了 hello")));
+            return Err(ConnectError::Rejected(
+                protocol_mismatch(pipe_name).with("reason", Value::from("代理拒绝了 hello")),
+            ));
         }
         if resp["proto"].as_i64() != Some(PROTO_VERSION) {
-            return Err(ConnectError::Rejected(disconnect_msg("代理协议版本不匹配")));
+            return Err(ConnectError::Rejected(
+                protocol_mismatch(pipe_name).with("reason", Value::from("代理协议版本不匹配")),
+            ));
         }
         Ok(client)
     }
@@ -238,6 +243,10 @@ fn disconnect(e: &std::io::Error) -> CoreError {
 
 fn disconnect_msg(msg: &str) -> CoreError {
     CoreError::new(PROXY_DISCONNECT).with("reason", Value::from(msg))
+}
+
+fn protocol_mismatch(pipe_name: &str) -> CoreError {
+    CoreError::new(PROXY_PROTOCOL_MISMATCH).with("pipeName", Value::from(pipe_name))
 }
 
 struct Instance {
@@ -355,10 +364,10 @@ pub fn acquire(
     }
 
     if launch_file.is_empty() {
+        // 手动接入且代理未监听：不是拉起失败，宿主据本码引导用户启动代理。
         return Err(with_direct(
-            CoreError::new(PROXY_LAUNCH_FAILED)
-                .with("proxyPath", Value::from(""))
-                .with("osError", Value::from(0)),
+            CoreError::new(PROXY_NOT_CONNECTED)
+                .with("pipeName", Value::from(pipe_name)),
             direct_error,
         ));
     }
@@ -556,6 +565,7 @@ mod tests {
     use serde_json::json;
     use crate::proxy_support::{test_proxy_exe, TestProxyServer};
     use crate::testutil::{rand_suffix, unique_pipe};
+    use crate::error::{PROXY_NOT_CONNECTED, PROXY_PROTOCOL_MISMATCH};
 
     fn record_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("logcore-spawn-{}-{tag}.txt", std::process::id()))
@@ -663,6 +673,19 @@ mod tests {
     }
 
     #[test]
+    fn proxy_not_connected_classified() {
+        shutdown();
+        let pipe = unique_pipe("notconnected");
+        let err = acquire(&pipe, "", &[], 300, None).err().unwrap();
+        assert_eq!(err.code, PROXY_NOT_CONNECTED);
+        assert_eq!(
+            err.params.get("pipeName").and_then(|v| v.as_str()),
+            Some(pipe.as_str())
+        );
+        shutdown();
+    }
+
+    #[test]
     fn proxy_launch_failure_classified() {
         shutdown();
         let pipe = unique_pipe("nofile");
@@ -700,7 +723,11 @@ mod tests {
         let server = TestProxyServer::start_with_proto(&pipe, 2);
         let exe = test_proxy_exe();
         let err = acquire(&pipe, &exe, &[], 1000, None).err().unwrap();
-        assert_eq!(err.code, PROXY_DISCONNECT);
+        assert_eq!(err.code, PROXY_PROTOCOL_MISMATCH);
+        assert_eq!(
+            err.params.get("pipeName").and_then(|v| v.as_str()),
+            Some(pipe.as_str())
+        );
         assert_eq!(
             err.params.get("reason").and_then(|v| v.as_str()),
             Some("代理协议版本不匹配")

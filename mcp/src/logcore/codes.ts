@@ -25,6 +25,8 @@ export const EngineCode = {
   SubstrInvalid: 18,
   Panic: 19,
   HandleInvalid: 20,
+  ProxyNotConnected: 25,
+  ProxyProtocolMismatch: 26,
 } as const;
 
 /** 引擎码名（排障与消息构造用）。 */
@@ -114,6 +116,41 @@ export function mapEngineError(info: EngineErrorInfo | null): {
       return {
         code: ToolErrorCode.FormatUnsupported,
         message: `Input is not a supported text log (format: ${format})`,
+      };
+    }
+    case EngineCode.ProxyNotConnected: {
+      const pipe = typeof params.pipeName === 'string' ? params.pipeName : 'unknown';
+      return {
+        code: ToolErrorCode.ProxyUnavailable,
+        message: `File proxy is not connected (pipe: ${pipe})`,
+      };
+    }
+    case EngineCode.ProxyLaunchFailed: {
+      const exe = typeof params.proxyPath === 'string' ? params.proxyPath : 'unknown';
+      const osError = typeof params.osError === 'number' ? params.osError : 'unknown';
+      return {
+        code: ToolErrorCode.ProxyUnavailable,
+        message: `File proxy launch failed (executable: ${exe}, os error ${osError})`,
+      };
+    }
+    case EngineCode.ProxyLaunchTimeout:
+      return {
+        code: ToolErrorCode.ProxyUnavailable,
+        message: 'File proxy launch timed out',
+      };
+    case EngineCode.ProxyDisconnect: {
+      const reason = typeof params.reason === 'string' ? `: ${params.reason}` : '';
+      return {
+        code: ToolErrorCode.ProxyUnavailable,
+        message: `File proxy connection interrupted${reason}`,
+      };
+    }
+    case EngineCode.ProxyProtocolMismatch: {
+      const pipe = typeof params.pipeName === 'string' ? params.pipeName : 'unknown';
+      const reason = typeof params.reason === 'string' ? `; ${params.reason}` : '';
+      return {
+        code: ToolErrorCode.ProxyUnavailable,
+        message: `File proxy protocol mismatch (pipe: ${pipe}${reason})`,
       };
     }
     case EngineCode.InvalidState:

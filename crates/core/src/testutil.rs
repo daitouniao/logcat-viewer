@@ -48,12 +48,7 @@ pub fn file_request(
     launch_timeout_ms: u64,
     mode: &str,
 ) -> String {
-    // `launchFile` 契约要求非空；本地直开路径不使用它，用占位符满足形状。
-    let launch_file = if launch_file.is_empty() {
-        "<proxy>"
-    } else {
-        launch_file
-    };
+    // 空串表示手动接入（不自动拉起），原样下发以覆盖「未连接」分支。
     serde_json::json!({
         "kind": "File",
         "path": path.to_string_lossy(),

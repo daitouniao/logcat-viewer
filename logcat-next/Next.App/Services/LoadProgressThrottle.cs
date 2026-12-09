@@ -8,10 +8,16 @@ namespace Next.App.Services;
 internal sealed class LoadProgressThrottle
 {
     LoadProgressView? _last;
+    readonly bool _proxy;
+
+    public LoadProgressThrottle(bool proxy = false)
+    {
+        _proxy = proxy;
+    }
 
     public bool TryNext(LogcoreProgress snapshot, out LoadProgressView view)
     {
-        view = LoadProgressView.From(snapshot);
+        view = LoadProgressView.From(snapshot, _proxy);
         if (_last == view)
         {
             return false;

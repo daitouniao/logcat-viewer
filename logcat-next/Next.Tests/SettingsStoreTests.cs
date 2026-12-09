@@ -338,6 +338,84 @@ public class SettingsStoreTests
             reloaded.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
     }
 
+    // ── 文件代理键（spec next/app-storage 本轮设置键面 / next/file-proxy）──
+
+    [Fact]
+    public void SavesAndLoadsFileProxySettings()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var store = new JsonNextSettingsStore(path);
+
+        store.Save(new NextSettings
+        {
+            Lang = "en",
+            FileProxy = new FileProxySettings
+            {
+                Mode = "on",
+                PipeName = "logcat-fileproxy",
+                LaunchFile = @"C:\tools\proxy.exe",
+                LaunchArgs = "--serve {pipe}",
+                LaunchTimeoutMs = 5000,
+            },
+        });
+        var loaded = store.Load();
+
+        Assert.Equal("on", loaded!.FileProxy!.Mode);
+        Assert.Equal("logcat-fileproxy", loaded.FileProxy.PipeName);
+        Assert.Equal(@"C:\tools\proxy.exe", loaded.FileProxy.LaunchFile);
+        Assert.Equal("--serve {pipe}", loaded.FileProxy.LaunchArgs);
+        Assert.Equal(5000, loaded.FileProxy.LaunchTimeoutMs);
+        Assert.Equal("en", loaded.Lang);
+    }
+
+    [Fact]
+    public void CorruptFileProxySectionFallsBackToNullAndKeepsOtherSettings()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(path,
+            """{ "SchemaVersion": 1, "Lang": "en", "Theme": "dark", "FileProxy": "broken" }""");
+        var loaded = new JsonNextSettingsStore(path).Load();
+        Assert.Null(loaded!.FileProxy);
+        Assert.Equal("en", loaded.Lang);
+        Assert.Equal("dark", loaded.Theme);
+
+        var typed = Path.Combine(TempDirectory(), "next-settings.json");
+        File.WriteAllText(typed,
+            """{ "SchemaVersion": 1, "Lang": "en", "Theme": "dark", "FileProxy": { "Mode": 1, "PipeName": [], "LaunchTimeoutMs": "x" } }""");
+        var loadedTyped = new JsonNextSettingsStore(typed).Load();
+        Assert.Null(loadedTyped!.FileProxy);
+        Assert.Equal("en", loadedTyped.Lang);
+        Assert.Equal("dark", loadedTyped.Theme);
+    }
+
+    [Fact]
+    public void SetFileProxyKeepsOtherSettings()
+    {
+        var path = Path.Combine(TempDirectory(), "next-settings.json");
+        var service = new NextSettingsService(new JsonNextSettingsStore(path));
+        service.SetLanguage("en");
+        service.SetTheme("dark");
+        service.AddRecentFile(@"C:\logs\a.log");
+        service.SetColumnWidths("Logcat", [70, 128, 68, 68, 30, 200]);
+
+        service.SetFileProxy(new FileProxySettings
+        {
+            Mode = "auto",
+            PipeName = "logcat-fileproxy",
+            LaunchFile = "",
+            LaunchTimeoutMs = 3000,
+        });
+
+        var reloaded = new NextSettingsService(new JsonNextSettingsStore(path));
+        Assert.Equal("auto", reloaded.FileProxy!.Mode);
+        Assert.Equal("", reloaded.FileProxy.LaunchFile);
+        Assert.Equal("en", reloaded.Lang);
+        Assert.Equal("dark", reloaded.Theme);
+        Assert.Equal<IEnumerable<string>>([@"C:\logs\a.log"], reloaded.RecentFiles);
+        Assert.Equal(new double[] { 70, 128, 68, 68, 30, 200 },
+            reloaded.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns).Widths);
+    }
+
     [Fact]
     public void FirstAdjustmentWritesByFormatRecord()
     {

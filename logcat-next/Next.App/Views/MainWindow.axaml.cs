@@ -108,6 +108,7 @@ public partial class MainWindow : Window
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
         _vm.ConfirmClearMarks = ConfirmClearMarksAsync;
         _vm.ConfirmFileChanged = ConfirmFileChangedAsync;
+        _vm.ConfirmHugeFile = ConfirmHugeFileAsync;
         _vm.SetEntrySelector(ShowEntrySelectAsync);
         BuildLogContextMenu();
         _vm.ColumnSetApplied += OnColumnSetApplied;
@@ -1653,6 +1654,13 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>设置 → 文件代理（design D4/D5）：独立模态对话框，保存走设置服务单一写入口。</summary>
+    async void OnFileProxySettingsClick(object? sender, RoutedEventArgs e)
+    {
+        var dialog = new FileProxySettingsWindow(AppStorage.Settings);
+        await dialog.ShowDialog<bool>(this);
+    }
+
     async void OnOpenClick(object? sender, RoutedEventArgs e) => await _vm.OpenFileAsync(this);
 
     /// <summary>「打开（指定编码）」子菜单（design D2）：Tag 携带线格式值；门控在 VM 内复检。</summary>
@@ -1869,6 +1877,48 @@ public partial class MainWindow : Window
                     new TextBlock
                     {
                         Text = string.Format(missing ? _vm.FileChangeMissingText : _vm.FileChangeConfirmText, path),
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { ok, cancel },
+                    },
+                },
+            },
+        };
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(this);
+    }
+
+    /// <summary>超大文件确认（design D7）：文案本地化，取消即不受理装载。</summary>
+    async Task<bool> ConfirmHugeFileAsync(long estimatedSize)
+    {
+        var ok = new Button
+        {
+            Content = _vm.HugeFileConfirmOk,
+            IsDefault = true,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var cancel = new Button { Content = _vm.HugeFileConfirmCancel, IsCancel = true };
+        var dialog = new Window
+        {
+            Title = _vm.HugeFileConfirmTitle,
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(20),
+                Spacing = 16,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = _vm.HugeFileConfirmText(estimatedSize),
                         TextWrapping = TextWrapping.Wrap,
                     },
                     new StackPanel

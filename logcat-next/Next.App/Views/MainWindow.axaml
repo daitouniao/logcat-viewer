@@ -99,6 +99,9 @@
         <MenuItem Header="{loc:Loc Key=Theme.Dark}" Tag="dark" Click="OnThemeClick" />
         <MenuItem Header="{loc:Loc Key=Theme.System}" Tag="system" Click="OnThemeClick" />
       </MenuItem>
+      <MenuItem Header="{loc:Loc Key=Menu.Settings}">
+        <MenuItem Header="{loc:Loc Key=Menu.FileProxy}" Click="OnFileProxySettingsClick" />
+      </MenuItem>
     </Menu>
 
     <!-- 采集工具栏（design D9/D10）：设备下拉只含在线设备；采集期间设备选择与刷新禁用 -->
@@ -332,15 +335,22 @@
           <ColumnDefinition Width="*" />
           <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
         <TextBlock Grid.Column="0" Text="{Binding StatusText}"
                    TextTrimming="CharacterEllipsis"
                    Foreground="{DynamicResource Text.Primary}"
                    VerticalAlignment="Center" />
-        <Button Grid.Column="1" Content="{loc:Loc Key=Status.ExportCancel}"
+        <!-- 渠道状态区（spec next/file-proxy）：空态保留占位宽度，不隐藏、不引起分区位移 -->
+        <TextBlock Grid.Column="1" Text="{Binding ChannelText}"
+                   MinWidth="96" TextAlignment="Right"
+                   Margin="12,0,0,0" IsHitTestVisible="False"
+                   Foreground="{DynamicResource Text.Muted}"
+                   VerticalAlignment="Center" />
+        <Button Grid.Column="2" Content="{loc:Loc Key=Status.ExportCancel}"
                 Click="OnExportCancelClick" IsVisible="{Binding ExportActive}"
                 Margin="12,0,0,0" VerticalAlignment="Center" />
-        <TextBlock Grid.Column="2" Text="{Binding CounterText}"
+        <TextBlock Grid.Column="3" Text="{Binding CounterText}"
                    Margin="12,0,0,0" IsHitTestVisible="False"
                    Foreground="{DynamicResource Text.Muted}"
                    VerticalAlignment="Center" />

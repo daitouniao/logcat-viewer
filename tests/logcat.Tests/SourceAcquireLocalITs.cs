@@ -297,15 +297,16 @@ public sealed class SourceAcquireConfigSnapshotIT : LogcoreIntegrationTest
         var relative = Assert.Throws<LogcoreException>(() => LogcoreSource.Plan(relativeJson));
         Assert.Equal("path", relative.Field);
 
-        var emptyLaunchJson = System.Text.Json.JsonSerializer.Serialize(new
+        // launchFile 键必填但允许空串（手动接入）；缺键仍报字段错误。
+        var missingLaunchJson = System.Text.Json.JsonSerializer.Serialize(new
         {
             kind = "File",
             path = Path.Combine(Root, "a.log"),
-            proxy = new { pipeName = "p", launchFile = "", launchTimeoutMs = 100 },
-            options = new { tempDir = Root },
+            proxy = new { pipeName = "p", launchTimeoutMs = 100 },
+            options = new { tempDir = Root, sidecar = new { dir = Root } },
         });
-        var emptyLaunch = Assert.Throws<LogcoreException>(() => LogcoreSource.Plan(emptyLaunchJson));
-        Assert.Equal("proxy.launchFile", emptyLaunch.Field);
+        var missingLaunch = Assert.Throws<LogcoreException>(() => LogcoreSource.Plan(missingLaunchJson));
+        Assert.Equal("proxy.launchFile", missingLaunch.Field);
     }
 
     [Fact]

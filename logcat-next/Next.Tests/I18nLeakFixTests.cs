@@ -55,7 +55,9 @@ public class I18nLeakFixTests
         [
             "Status.CaptureSessionUnavailable", "Status.CaptureFailedGeneric", "Status.CaptureStopFailed",
             "Export.NoSourceLoaded", "Export.Reason.IncompleteFetch", "Stats.QueryHandleUnsupported",
-            "Error.Load.NotFound", "Error.Load.UnsupportedFormat", "Error.Load.IoError", "Error.Load.ProxyUnavailable",
+            "Error.Load.NotFound", "Error.Load.UnsupportedFormat", "Error.Load.IoError",
+            "Error.Load.ProxyNotConnected", "Error.Load.ProxyLaunchFailed", "Error.Load.ProxyLaunchTimeout",
+            "Error.Load.ProxyDisconnect", "Error.Load.ProxyProtocolMismatch",
         ];
         foreach (var key in keys)
         {
@@ -83,13 +85,26 @@ public class I18nLeakFixTests
     [InlineData(LogcoreErrorCodes.NotFound, "Error.Load.NotFound")]
     [InlineData(LogcoreErrorCodes.UnsupportedFormat, "Error.Load.UnsupportedFormat")]
     [InlineData(LogcoreErrorCodes.IoError, "Error.Load.IoError")]
-    [InlineData(LogcoreErrorCodes.ProxyLaunchFailed, "Error.Load.ProxyUnavailable")]
-    [InlineData(LogcoreErrorCodes.ProxyDisconnect, "Error.Load.ProxyUnavailable")]
-    [InlineData(LogcoreErrorCodes.ProxyLaunchTimeout, "Error.Load.ProxyUnavailable")]
+    [InlineData(LogcoreErrorCodes.ProxyNotConnected, "Error.Load.ProxyNotConnected")]
+    [InlineData(LogcoreErrorCodes.ProxyLaunchFailed, "Error.Load.ProxyLaunchFailed")]
+    [InlineData(LogcoreErrorCodes.ProxyLaunchTimeout, "Error.Load.ProxyLaunchTimeout")]
+    [InlineData(LogcoreErrorCodes.ProxyDisconnect, "Error.Load.ProxyDisconnect")]
+    [InlineData(LogcoreErrorCodes.ProxyProtocolMismatch, "Error.Load.ProxyProtocolMismatch")]
     [InlineData(LogcoreErrorCodes.InvalidArg, "Error.LoadFailed")]
     [InlineData(LogcoreErrorCodes.Panic, "Error.LoadFailed")]
     public void LoadFailureMapsKnownCodes(int code, string expected) =>
         Assert.Equal(expected, MainViewModel.LoadFailureStatusKey(code));
+
+    [Theory]
+    [InlineData(LogcoreErrorCodes.ProxyNotConnected, true)]
+    [InlineData(LogcoreErrorCodes.ProxyLaunchFailed, true)]
+    [InlineData(LogcoreErrorCodes.ProxyLaunchTimeout, true)]
+    [InlineData(LogcoreErrorCodes.ProxyDisconnect, true)]
+    [InlineData(LogcoreErrorCodes.ProxyProtocolMismatch, true)]
+    [InlineData(LogcoreErrorCodes.NotFound, false)]
+    [InlineData(LogcoreErrorCodes.IoError, false)]
+    public void ProxyFailureCodesClassified(int code, bool expected) =>
+        Assert.Equal(expected, MainViewModel.IsProxyFailureCode(code));
 
     // ── 组件缺失：呈现面只带探测路径 ──
 
