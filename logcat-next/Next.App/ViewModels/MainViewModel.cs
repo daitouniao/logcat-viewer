@@ -389,6 +389,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>窗口在选择变化时回填选中状态。</summary>
     internal void SetSelectionState(bool hasSelection) => HasSelection = hasSelection;
 
+    /// <summary>
+    /// 选择集合变为非空（窗口在选择变化后调用）：采集启动中与运行中暂停跟随，
+    /// 新行到达不再贴底，选中记录得以停留查看（spec 选中记录暂停跟随）。
+    /// 停止收尾与非采集态不动作；选择清空不触发本入口，也不自动恢复跟随。
+    /// </summary>
+    internal void NotifySelectionNonEmpty()
+    {
+        if (_captureState is CaptureState.Starting or CaptureState.Capturing)
+        {
+            FollowEnabled = false;
+        }
+    }
+
     /// <summary>导出进度快照（状态栏文案用；null = 非导出中）。</summary>
     internal (long Written, long Total)? ExportProgressSnapshot => _exportProgress;
 
@@ -2794,7 +2807,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _statsLastFilterActive = filterActiveNow;
             RaiseStatsScopeVersion();
         }
-        Provider = _filter.View ?? _fullView;
+        // 结果集未替换（同一供给对象）时不重复通知：采集期实时计数刷新不再触发
+        // 窗口按 Provider 变化清空选择（spec 采集期实时刷新不清空行选择）
+        var nextProvider = _filter.View ?? _fullView;
+        if (!ReferenceEquals(Provider, nextProvider))
+        {
+            Provider = nextProvider;
+        }
         ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
         Raise(nameof(FilterText));
         Raise(nameof(PidText));

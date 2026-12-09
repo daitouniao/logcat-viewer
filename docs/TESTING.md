@@ -15,6 +15,12 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-09 **next-capture-selection-follow**：采集期选择保持与暂停跟随（实时计数刷新不再清空行选择；
+> 选中记录暂停跟随并联动「跟随」开关，清空选择不自动恢复）。Next.Tests 823 → **828**（+5：`CaptureSelectionFollowTests`——
+> 实时计数刷新不重复发供给通知、条件切换与清除过滤仍替换供给、启动中与运行中选中暂停跟随、非采集态与停止收尾不动作）。
+> 实测 Next.Tests **828/828**、主仓 `logcat.Tests` **932/932**（均 zh 区域 Debug；wt 内按开发树路径补 debug dll
+> 与 logcore-test-proxy 后全绿）；构建 0 错误，15 条警告均为 master 既有（本 change 零新增）；覆盖率未重采。
+>
 > 2026-12-09 **dlt-version-align**：DLT 标准头版本位不再校验（对齐官方 dlt-viewer「未知版本默认按 v1 布局继续」口径；此前版本位 ≠1 的文件整份判损坏跳过、rows 0）。Rust 串行 **core 1051 → 1053**（+2：`version_bits_not_validated_produces_row` 真实样本形态 htyp=0x15、`version_bits_two_records_advance` 版本 0/1 相邻记录推进；既有 `diag_layer_reason_for_v0_header` 按新口径改造为 `diag_v0_header_decodes_without_layer`）、cabi **70** 不变；主仓代码零改动，932/932 维持；MCP 引擎 dll 已同步部署并冒烟（9 工具齐全 + 打开 64 万行文件成功）；覆盖率未重采。
 >
 > 2026-12-09 **next-storage-root-unify**：持久化根统一应用所在目录（用户应用数据目录退出候选，不可写降级仅会话内并在状态栏明示探测失败原因）。Next.Tests 817 → **823**（+6：`StorageRootTests` 改写为单一候选语义并新增候选列表 / 原因摘要 / 纯函数性 3 条，`StorageNoticeTests` 新增 5 条——降级明示置位、三类原因文案、无摘要省略、双语切换刷新；`CacheDirTests` 桩适配新探测签名）。实测 Next.Tests **818/818**（含受影响类 13/13 与引擎 e2e；`FileProxyIntegration` 5 条为既有用例、不引用本次改动面，wt 环境启动外部代理进程卡住未验证）；主仓代码零改动，基线 **932/932** 维持；覆盖率未重采。

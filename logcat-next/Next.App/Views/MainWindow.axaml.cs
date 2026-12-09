@@ -103,7 +103,15 @@ public partial class MainWindow : Window
         ActualThemeVariantChanged += (_, _) => RefreshSeparatorBrushes();
         _gesture = new SelectionGesture(_selection);
         Canvas.Selection = _selection;
-        _selection.Changed += () => _vm.SetSelectionState(!_selection.IsEmpty);
+        _selection.Changed += () =>
+        {
+            var hasSelection = !_selection.IsEmpty;
+            _vm.SetSelectionState(hasSelection);
+            if (hasSelection)
+            {
+                _vm.NotifySelectionNonEmpty();   // 采集期选中即暂停跟随（spec 选中记录暂停跟随）
+            }
+        };
         Canvas.MarkView = _vm.MarkView;
         _vm.ConfirmCaptureClear = ConfirmClearCaptureLogAsync;
         _vm.ConfirmClearMarks = ConfirmClearMarksAsync;
