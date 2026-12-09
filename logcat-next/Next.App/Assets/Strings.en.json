@@ -1,4 +1,8 @@
 {
+  "Storage.SessionOnlyNotice": "App directory is not writable; running in session-only mode ({0})",
+  "Storage.FallbackReason.Unauthorized": "access denied",
+  "Storage.FallbackReason.IoError": "write failed",
+  "Storage.FallbackReason.Other": "probe failed",
   "Status.CaptureFailedGeneric": "Failed to start capture",
   "Status.CaptureStopFailed": "Failed to stop capture",
   "Status.CaptureSessionUnavailable": "Capture session unavailable",

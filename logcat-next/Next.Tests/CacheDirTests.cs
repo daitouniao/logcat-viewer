@@ -10,12 +10,13 @@ public class CacheDirTests
 {
     sealed class AlwaysProbe : IDirectoryProbe
     {
-        public bool CanWrite(string directory) => true;
+        public DirectoryProbeResult Probe(string directory) => DirectoryProbeResult.Ok();
     }
 
     sealed class NeverProbe : IDirectoryProbe
     {
-        public bool CanWrite(string directory) => false;
+        public DirectoryProbeResult Probe(string directory) =>
+            DirectoryProbeResult.Fail(DirectoryProbeFailure.Unauthorized, "denied");
     }
 
     static string TempRoot() =>
@@ -29,7 +30,7 @@ public class CacheDirTests
     {
         var root = TempRoot();
         var temp = Path.Combine(Path.GetTempPath(), "logcat-next");
-        var roots = StorageRootResolver.Resolve([root], new AlwaysProbe(), temp);
+        var roots = StorageRootResolver.Resolve([root], new AlwaysProbe(), temp).Roots;
         try
         {
             var json = Request(roots);
@@ -47,7 +48,7 @@ public class CacheDirTests
     public void FallsBackToTempWhenSessionOnly()
     {
         var temp = Path.Combine(Path.GetTempPath(), "logcat-next");
-        var roots = StorageRootResolver.Resolve([TempRoot()], new NeverProbe(), temp);
+        var roots = StorageRootResolver.Resolve([TempRoot()], new NeverProbe(), temp).Roots;
 
         var json = Request(roots);
 
@@ -61,7 +62,7 @@ public class CacheDirTests
     {
         var root = TempRoot();
         var systemTemp = Path.GetTempPath();
-        var roots = StorageRootResolver.Resolve([root], new AlwaysProbe(), Path.Combine(systemTemp, "logcat-next"));
+        var roots = StorageRootResolver.Resolve([root], new AlwaysProbe(), Path.Combine(systemTemp, "logcat-next")).Roots;
         try
         {
             Assert.Equal(Path.Combine(root, "temp"), roots.TempDir);

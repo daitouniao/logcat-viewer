@@ -336,21 +336,31 @@
           <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
         </Grid.ColumnDefinitions>
         <TextBlock Grid.Column="0" Text="{Binding StatusText}"
                    TextTrimming="CharacterEllipsis"
                    Foreground="{DynamicResource Text.Primary}"
                    VerticalAlignment="Center" />
+        <!-- 存储降级明示（spec next/app-storage 根路径与降级的明示）：仅会话内时出现，
+             独立槽位不覆盖消息区；空态隐藏不占位，完整原因摘要走工具提示 -->
+        <TextBlock Grid.Column="1" Text="{Binding StorageNoticeText}"
+                   IsVisible="{Binding HasStorageNotice}"
+                   TextTrimming="CharacterEllipsis" MaxWidth="320"
+                   ToolTip.Tip="{Binding StorageNoticeText}"
+                   Margin="12,0,0,0"
+                   Foreground="{DynamicResource Text.Warning}"
+                   VerticalAlignment="Center" />
         <!-- 渠道状态区（spec next/file-proxy）：空态保留占位宽度，不隐藏、不引起分区位移 -->
-        <TextBlock Grid.Column="1" Text="{Binding ChannelText}"
+        <TextBlock Grid.Column="2" Text="{Binding ChannelText}"
                    MinWidth="96" TextAlignment="Right"
                    Margin="12,0,0,0" IsHitTestVisible="False"
                    Foreground="{DynamicResource Text.Muted}"
                    VerticalAlignment="Center" />
-        <Button Grid.Column="2" Content="{loc:Loc Key=Status.ExportCancel}"
+        <Button Grid.Column="3" Content="{loc:Loc Key=Status.ExportCancel}"
                 Click="OnExportCancelClick" IsVisible="{Binding ExportActive}"
                 Margin="12,0,0,0" VerticalAlignment="Center" />
-        <TextBlock Grid.Column="3" Text="{Binding CounterText}"
+        <TextBlock Grid.Column="4" Text="{Binding CounterText}"
                    Margin="12,0,0,0" IsHitTestVisible="False"
                    Foreground="{DynamicResource Text.Muted}"
                    VerticalAlignment="Center" />

@@ -244,6 +244,41 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _ => "",
     };
 
+    /// <summary>
+    /// 存储降级明示（spec next/app-storage 根路径与降级的明示）：应用所在目录不可写进入仅会话内时
+    /// 非空，含本地化类别文案与探测失败的消息摘要；正常持久化时为 null（状态栏槽位隐藏）。
+    /// 存探测结果不存译文，语言切换时随本属性重建。仅会话内诊断日志不落盘，明示只走本通道。
+    /// </summary>
+    public string? StorageNoticeText
+    {
+        get
+        {
+            if (AppStorage.StorageFallback is not { } fallback)
+            {
+                return null;
+            }
+            var category = fallback.Failure switch
+            {
+                DirectoryProbeFailure.Unauthorized => _loc["Storage.FallbackReason.Unauthorized"],
+                DirectoryProbeFailure.IoError => _loc["Storage.FallbackReason.IoError"],
+                _ => _loc["Storage.FallbackReason.Other"],
+            };
+            var detail = string.IsNullOrWhiteSpace(fallback.Detail) ? "" : $"（{fallback.Detail}）";
+            var template = _loc["Storage.SessionOnlyNotice"];
+            try
+            {
+                return string.Format(template, category + detail);
+            }
+            catch (FormatException)
+            {
+                return template;
+            }
+        }
+    }
+
+    /// <summary>状态栏降级槽位可见性（与 StorageNoticeText 同源；null 隐藏、不占位）。</summary>
+    public bool HasStorageNotice => AppStorage.StorageFallback is not null;
+
     void SetChannel(string? channel)
     {
         if (_descriptorChannel == channel)
@@ -2841,6 +2876,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         Raise(nameof(StatusText));
         Raise(nameof(ChannelText));
+        Raise(nameof(StorageNoticeText));
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
         Raise(nameof(FilterErrorField));

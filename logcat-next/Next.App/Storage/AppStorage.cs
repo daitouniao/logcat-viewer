@@ -12,9 +12,19 @@ public static class AppStorage
     public static NextSettingsService Settings =>
         _settings ?? throw new InvalidOperationException("设置服务尚未初始化");
 
-    public static void Initialize(StorageRoots roots, NextSettingsService settings)
+    /// <summary>
+    /// 存储降级信息（design D3）：null = 应用所在目录可写、正常持久化；
+    /// 非 null = 仅会话内降级且携带探测失败原因（含类别与消息摘要），供界面明示。
+    /// </summary>
+    public static DirectoryProbeResult? StorageFallback { get; private set; }
+
+    public static void Initialize(
+        StorageRoots roots,
+        NextSettingsService settings,
+        DirectoryProbeResult? storageFallback = null)
     {
         _roots = roots;
         _settings = settings;
+        StorageFallback = storageFallback;
     }
 }

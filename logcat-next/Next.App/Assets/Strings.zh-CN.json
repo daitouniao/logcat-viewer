@@ -1,4 +1,8 @@
 {
+  "Storage.SessionOnlyNotice": "应用所在目录不可写，本次运行为会话内模式（{0}）",
+  "Storage.FallbackReason.Unauthorized": "权限拒绝",
+  "Storage.FallbackReason.IoError": "写入失败",
+  "Storage.FallbackReason.Other": "探测失败",
   "Status.CaptureFailedGeneric": "采集启动失败",
   "Status.CaptureStopFailed": "采集停止失败",
   "Status.CaptureSessionUnavailable": "采集会话不可用",
