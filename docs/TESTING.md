@@ -15,6 +15,9 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-09 **V0.2.0-pre4 发版验证**（master，Release）：主仓 `logcat.Tests` **932/932**（en-US）；Next.Tests **830/830**（排除 `FileProxyIntegrationTests`）+ `FileProxyIntegration` **5/5** 单独验证；MCP **328/328**（引擎 e2e 启用，0 跳过）；Rust 串行 **core 1053 + cabi 70**（2 ignored）。包 `logcat-V0.2.0-pre4-win-x64-fd.zip`（19 MB / 1286 文件）解压冒烟 4/4：9 工具齐全、打开 274 万行真实日志取行、engineVersion=0.2.0。覆盖率未重采。
+> 发版前修正 `LivePageProvider_GrowsTotal` 用例竞态：先让数据源增长再通知供给（补后缀是异步取页，源未增长时会取到空页且不再重试）。
+>
 > 2026-12-09 **next-capture-selection-follow**：采集期选择保持与暂停跟随（实时计数刷新不再清空行选择；
 > 选中记录暂停跟随并联动「跟随」开关，清空选择不自动恢复）。Next.Tests 823 → **828**（+5：`CaptureSelectionFollowTests`——
 > 实时计数刷新不重复发供给通知、条件切换与清除过滤仍替换供给、启动中与运行中选中暂停跟随、非采集态与停止收尾不动作）。
