@@ -11,11 +11,11 @@
     <TextBlock Text="{loc:Loc Key=FileProxy.Mode}" FontWeight="SemiBold" />
     <StackPanel Orientation="Horizontal" Spacing="16" Margin="8,0,0,4">
       <RadioButton x:Name="ModeOff" GroupName="FileProxyMode"
-                   Content="{loc:Loc Key=FileProxy.ModeOff}" IsChecked="True" />
+                   Content="{loc:Loc Key=FileProxy.ModeOff}" />
       <RadioButton x:Name="ModeOn" GroupName="FileProxyMode"
                    Content="{loc:Loc Key=FileProxy.ModeOn}" />
       <RadioButton x:Name="ModeAuto" GroupName="FileProxyMode"
-                   Content="{loc:Loc Key=FileProxy.ModeAuto}" />
+                   Content="{loc:Loc Key=FileProxy.ModeAuto}" IsChecked="True" />
     </StackPanel>
 
     <TextBlock Text="{loc:Loc Key=FileProxy.Manual}" FontWeight="SemiBold" Margin="0,6,0,0" />
