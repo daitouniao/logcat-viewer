@@ -35,7 +35,7 @@
 
 ## 6. 合入
 
-- [ ] 6.1 将 `wt/mcp-file-proxy-opt-in` 合入目标分支 `master`；验证：合并完成、本 tasks 全部关闭
+- [x] 6.1 将 `wt/mcp-file-proxy-opt-in` 合入目标分支 `master`；验证：合并完成、本 tasks 全部关闭（merge commit `1b0b773`）
 
 ## Workflow follow-up
 
