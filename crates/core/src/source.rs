@@ -3803,3 +3803,7 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 #[path = "source_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "proxy_probe_tests.rs"]
+mod proxy_probe_tests;

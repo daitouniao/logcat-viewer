@@ -21,9 +21,10 @@ public static class LogFileLoader
         CancellationToken token,
         IProgress<LogcoreProgress>? progress = null,
         OpenEncoding encoding = OpenEncoding.Auto,
-        string? entry = null)
+        string? entry = null,
+        FileProxySettings? fileProxy = null)
     {
-        var source = Plan(path, roots, encoding);
+        var source = Plan(path, roots, encoding, fileProxy);
         return await FinishAsync(source, path, entry, onLoaded, token, progress);
     }
 
@@ -31,9 +32,13 @@ public static class LogFileLoader
     /// 第一段拆分（压缩 change D3）：plan 完成返回句柄供调用方读取压缩信息
     /// （entry 选择对话框在 plan 与 commit 之间进行）。失败抛异常且不产生句柄。
     /// </summary>
-    public static LogcoreSource Plan(string path, StorageRoots roots, OpenEncoding encoding = OpenEncoding.Auto)
+    public static LogcoreSource Plan(
+        string path,
+        StorageRoots roots,
+        OpenEncoding encoding = OpenEncoding.Auto,
+        FileProxySettings? fileProxy = null)
     {
-        return LogcoreSource.Plan(BuildRequest(path, roots, encoding));
+        return LogcoreSource.Plan(BuildRequest(path, roots, encoding, fileProxy));
     }
 
     /// <summary>
@@ -57,7 +62,7 @@ public static class LogFileLoader
             {
                 source.CommitEntry(entry);
             }
-            var throttle = new LoadProgressThrottle();
+            var throttle = new LoadProgressThrottle(source.PlanInfo.Route == "ProxySpool");
             ReportProgress(source, progress, throttle);   // 受理后立即上报首个快照（design D2）
 
             while (true)
@@ -138,7 +143,11 @@ public static class LogFileLoader
     /// <paramref name="encoding"/> 非 Auto 时写入 <c>options.encoding</c>；Auto 省略字段
     /// 沿用引擎自动判定（spec encoding-override）。仅作用于本地文件源。
     /// </summary>
-    public static string BuildRequest(string path, StorageRoots roots, OpenEncoding encoding = OpenEncoding.Auto)
+    public static string BuildRequest(
+        string path,
+        StorageRoots roots,
+        OpenEncoding encoding = OpenEncoding.Auto,
+        FileProxySettings? fileProxy = null)
     {
         EnsureDirectory(roots.TempDir);
         EnsureDirectory(roots.CacheDir);
@@ -151,22 +160,59 @@ public static class LogFileLoader
         {
             options["encoding"] = wire;
         }
+        var (mode, proxy) = ResolveProxy(fileProxy);
         var root = new JsonObject
         {
             ["kind"] = "File",
-            ["mode"] = "Auto",
+            ["mode"] = mode.ToWire(),
             ["path"] = path,
-            // proxy 节对 File 源必填（core request.rs），本地直开不启动代理；
-            // proxy 存在又要求 options.sidecar，故一并给足形状
-            ["proxy"] = new JsonObject
-            {
-                ["pipeName"] = $"logcat-next-{Guid.NewGuid():N}",
-                ["launchFile"] = "logcat-next-sidecar.exe",
-                ["launchTimeoutMs"] = 3000,
-            },
+            // proxy 节对 File 源必填（core request.rs）；关闭模式用固定占位形状，不随设置变化。
+            ["proxy"] = proxy,
             ["options"] = options,
         };
         return root.ToJsonString();
+    }
+
+    /// <summary>
+    /// 设置 → 打开请求分流参数（design D3）：默认关闭；三态解析失败、管道名非法或缺失
+    /// 一律按关闭处理，普通打开不因配置残缺失败。关闭时下发固定占位 proxy 形状。
+    /// </summary>
+    static (FileProxyMode Mode, JsonObject Proxy) ResolveProxy(FileProxySettings? settings)
+    {
+        var mode = FileProxyConfig.ParseMode(settings?.Mode);
+        if (mode != FileProxyMode.Off && !FileProxyConfig.IsValidPipeName(settings!.PipeName))
+        {
+            mode = FileProxyMode.Off;
+        }
+        if (mode == FileProxyMode.Off)
+        {
+            return (mode, new JsonObject
+            {
+                ["pipeName"] = "logcat-next-fileproxy",
+                ["launchFile"] = "logcat-next-fileproxy.exe",
+                ["launchTimeoutMs"] = 3000,
+            });
+        }
+
+        var launchArgs = new JsonArray();
+        foreach (var token in FileProxyConfig.TokenizeArgs(settings!.LaunchArgs))
+        {
+            launchArgs.Add(token);
+        }
+        var proxy = new JsonObject
+        {
+            ["pipeName"] = settings.PipeName,
+            ["launchFile"] = settings.LaunchFile ?? "",
+            ["launchTimeoutMs"] = settings.LaunchTimeoutMs is > 0
+                ? settings.LaunchTimeoutMs.Value
+                : FileProxyConfig.DefaultLaunchTimeoutMs,
+        };
+        if (launchArgs.Count > 0)
+        {
+            // 原始模板 tokens：{pipe} 替换与无占位符时的 --pipe 追加由引擎完成。
+            proxy["launchArgs"] = launchArgs;
+        }
+        return (mode, proxy);
     }
 
     static void EnsureDirectory(string directory)

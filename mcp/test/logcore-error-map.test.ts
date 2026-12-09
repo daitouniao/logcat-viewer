@@ -107,11 +107,29 @@ describe('binding error map', () => {
     assert.equal(mapped.code, ToolErrorCode.Failed);
   });
 
-  it('代理类失败不可达于本地文件路径，仍归 TOOL_FAILED', () => {
-    for (const code of [EngineCode.ProxyLaunchTimeout, EngineCode.ProxyDisconnect, EngineCode.ProxyLaunchFailed]) {
-      const mapped = mapEngineError({ code, params: {} });
-      assert.equal(mapped.code, ToolErrorCode.Failed, `engine code ${code}`);
-    }
+  it('代理五类失败归 TOOL_PROXY_UNAVAILABLE 且原因可辨', () => {
+    const notConnected = mapEngineError({ code: 25, params: { pipeName: 'pipe-a' } });
+    assert.equal(notConnected.code, ToolErrorCode.ProxyUnavailable);
+    assert.match(notConnected.message, /not connected/);
+    assert.match(notConnected.message, /pipe-a/);
+
+    const launchFailed = mapEngineError({ code: 16, params: { proxyPath: 'C:\\proxy.exe', osError: 2 } });
+    assert.equal(launchFailed.code, ToolErrorCode.ProxyUnavailable);
+    assert.match(launchFailed.message, /launch failed/);
+    assert.match(launchFailed.message, /C:\\proxy\.exe/);
+
+    const timeout = mapEngineError({ code: 10, params: {} });
+    assert.equal(timeout.code, ToolErrorCode.ProxyUnavailable);
+    assert.match(timeout.message, /timed out/);
+
+    const disconnected = mapEngineError({ code: 11, params: { reason: '代理连接中断' } });
+    assert.equal(disconnected.code, ToolErrorCode.ProxyUnavailable);
+    assert.match(disconnected.message, /connection interrupted/);
+
+    const mismatch = mapEngineError({ code: 26, params: { pipeName: 'pipe-b', reason: '代理协议版本不匹配' } });
+    assert.equal(mismatch.code, ToolErrorCode.ProxyUnavailable);
+    assert.match(mismatch.message, /protocol mismatch/);
+    assert.match(mismatch.message, /pipe-b/);
   });
 
   it('参数类拒绝带字段归属时，描述指明该字段且不外露引擎原始错误码', () => {

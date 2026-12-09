@@ -39,6 +39,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     readonly Func<EngineCapabilities> _capabilitiesProvider;
     EngineCapabilities? _capabilities;
     string? _descriptorEncoding;
+    string? _descriptorChannel;
+    bool _proxyLoad;
     CaptureController? _capture;
     LivePageProvider? _liveProvider;
     CaptureState _captureState = CaptureState.Idle;
@@ -157,6 +159,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
             // 装载中优先呈现进度（design D5）：阶段存键不存译文，语言切换时随本属性重建
             if (_progress is { } progress && _progressPath is { } path)
             {
+                // 追逐态（实收超过预计大小）：百分比分母失效，驻留拉取上界并改显已接收字节数。
+                if (progress.ReceivedBytes is { } received)
+                {
+                    var chase = _loc["Status.LoadingProxyGrowing"];
+                    try
+                    {
+                        return string.Format(chase, path, FormatBytes(received));
+                    }
+                    catch (FormatException)
+                    {
+                        return chase;
+                    }
+                }
                 var stage = _loc[progress.StageKey];
                 var template = _loc[progress.Percent is null ? "Status.LoadingStage" : "Status.LoadingProgress"];
                 try
@@ -215,6 +230,28 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             return text;
         }
+    }
+
+    /// <summary>
+    /// 渠道状态区文案（spec next/file-proxy 渠道状态区）：直接读 / 文件代理读 / 设备采集三态互斥；
+    /// 无文档或拉取失败复位为空文本占位（区域不隐藏）。存线值不存译文，随语言切换重建。
+    /// </summary>
+    public string ChannelText => _descriptorChannel switch
+    {
+        "Local" => _loc["Channel.Local"],
+        "FileProxy" => _loc["Channel.FileProxy"],
+        "AdbCapture" => _loc["Channel.Capture"],
+        _ => "",
+    };
+
+    void SetChannel(string? channel)
+    {
+        if (_descriptorChannel == channel)
+        {
+            return;
+        }
+        _descriptorChannel = channel;
+        Raise(nameof(ChannelText));
     }
 
     /// <summary>解码警告段：已知码逐个本地化计数（spec 解码警告呈现）。
@@ -880,10 +917,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var cts = new CancellationTokenSource();
         long generation = 0;
         var progress = new Progress<LogcoreProgress>(p => ApplyProgress(generation, path, p));
+        var proxyRoute = false;
         try
         {
             var token = cts.Token;
-            var source = LogFileLoader.Plan(path, AppStorage.Roots, encoding);
+            var source = LogFileLoader.Plan(path, AppStorage.Roots, encoding, AppStorage.Settings.FileProxy);
+            proxyRoute = source.PlanInfo.Route == "ProxySpool";
             string? selected;
             try
             {
@@ -906,16 +945,40 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 source.Dispose();
                 throw;
             }
+            // 超大文件确认（design D7）：plan 后、commit 前拦截；取消释放句柄，不产生暂存目录。
+            if (!await ShouldProceedWithHugeFileAsync(source.PlanInfo.Route, source.PlanInfo.EstimatedSize))
+            {
+                if (proxyRoute)
+                {
+                    StartupLog.Write("INFO", $"文件代理拉取取消（超大文件确认）：{path}");
+                }
+                source.Dispose();
+                return;
+            }
+            if (proxyRoute)
+            {
+                // 分流决策留痕（spec next/file-proxy 诊断留痕）：自动=直读失败转代理，开启=强制。
+                var mode = FileProxyConfig.ParseMode(AppStorage.Settings.FileProxy?.Mode);
+                StartupLog.Write("INFO", mode == FileProxyMode.Auto
+                    ? $"文件代理分流：自动模式直读失败转代理：{path}"
+                    : $"文件代理分流：开启模式强制经代理：{path}");
+            }
             // commit 点（压缩 D3）：此后按既有装载流程呈现
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 _loadCts = cts;
                 ResetForLoad();
-                generation = BeginLoad(path);
+                // 拉取进行中即显示文件代理渠道；装载完成后以描述符渠道为准。
+                SetChannel(proxyRoute ? "FileProxy" : "Local");
+                generation = BeginLoad(path, proxyRoute);
             });
             // 装载成功才回调记录最近文件（含 0 行文件）；失败 / 取消不记录（design D4）
             var outcome = await LogFileLoader.FinishAsync(
                 source, path, selected, AppStorage.Settings.AddRecentFile, token, progress);
+            if (proxyRoute)
+            {
+                StartupLog.Write("INFO", $"文件代理拉取完成：{path}，行数 {outcome.Rows}");
+            }
             var old = _source;
             _source = outcome.Source;
             _ = Task.Run(() => old?.Dispose());
@@ -928,6 +991,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 _captureFilePath = null;
                 // 状态栏编码段随装载回执（design D7）；失败 / 取消不写入（ResetForLoad 已清）
                 _descriptorEncoding = outcome.Descriptor.Encoding;
+                SetChannel(outcome.Descriptor.Channel);
                 ApplyColumnSet(outcome.Descriptor);
                 _decodeWarnings = outcome.Descriptor.Warnings;
                 TotalRows = rows;
@@ -944,8 +1008,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     SetStatus("Status.Empty");
                 }
             _loadedStatusRows = rows;
-            // 装载完成启动监测（design D5/D7）：仅打开文件文档；启动前停止旧监测
-            StartFileMonitor(path);
+            // 装载完成启动监测（design D5/D7/D12）：仅打开文件文档；代理文档显式豁免
+            StartFileMonitorForLocalDocument(path);
             // 新文档口径就绪（换文件 / 首次装载）：弹窗打开时按新文件全量刷新（design D9）
             _statsLastFilterActive = _filter.IsActive;
             RaiseStatsScopeVersion();
@@ -953,7 +1017,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         catch (OperationCanceledException)
         {
-            // 被下一次装载顶替，静默（监测由新装载接管）
+            // 被下一次装载顶替，静默（监测由新装载接管）；代理拉取取消留痕。
+            if (proxyRoute)
+            {
+                StartupLog.Write("INFO", $"文件代理拉取取消：{path}");
+            }
         }
         catch (LogcoreUnavailableException e)
         {
@@ -966,6 +1034,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             // 文件原因的装载失败：移除该最近条目（design D9）；取消与组件不可用不移除
             await Dispatcher.UIThread.InvokeAsync(StopFileMonitor);   // 装载失败停监测（design D7）
+            if (IsProxyFailureCode(e.Code))
+            {
+                StartupLog.Write("WARN", $"文件代理拉取失败：{e.CodeName} {path}");
+            }
             AppStorage.Settings.RemoveRecentFiles([path]);
             if (e.Code == LogcoreErrorCodes.DltDecodeFailed)
             {
@@ -1207,6 +1279,29 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>外部变更确认对话框委托（窗口注入，测试可替换）；参数为路径与「文件已缺失」标记；缺省视为确认。</summary>
     public Func<string, bool, Task<bool>>? ConfirmFileChanged { get; set; }
+
+    /// <summary>超大文件确认委托（design D7）：参数为预计大小；缺省视为确认（无界面测试口径）。</summary>
+    public Func<long, Task<bool>>? ConfirmHugeFile { get; set; }
+
+    public string HugeFileConfirmTitle => _loc["FileProxy.HugeConfirmTitle"];
+    public string HugeFileConfirmOk => _loc["FileProxy.HugeConfirmOk"];
+    public string HugeFileConfirmCancel => _loc["FileProxy.Cancel"];
+
+    /// <summary>超大文件确认正文（含可读大小），随语言切换重建。</summary>
+    public string HugeFileConfirmText(long bytes) =>
+        string.Format(_loc["FileProxy.HugeConfirmText"], FormatBytes(bytes));
+
+    /// <summary>plan 后、commit 前的大文件门控：仅经代理装载且预计大小达阈值时询问。</summary>
+    internal async Task<bool> ShouldProceedWithHugeFileAsync(string route, long? estimatedSize)
+    {
+        if (route != "ProxySpool" || !FileProxyConfig.NeedsHugeFileConfirm(estimatedSize))
+        {
+            return true;
+        }
+        return ConfirmHugeFile is { } confirm
+            ? await confirm(estimatedSize!.Value)
+            : true;
+    }
 
     /// <summary>外部变更确认文案（窗口据此构造对话框，随语言切换即时刷新，design D3）。</summary>
     public string FileChangeConfirmTitle => _loc["FileChange.ConfirmTitle"];
@@ -1794,6 +1889,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>装载成功后启动监测（design D5/D7）：启动前停止旧监测，以新装载为基线。</summary>
+    /// <summary>
+    /// 代理文档不启动本地文件戳监测（design D12 / spec next/file-change-reload）：
+    /// 本地路径可能不可读，本地变化也不代表远端内容；F5 手动重载仍可整份重新拉取。
+    /// </summary>
+    void StartFileMonitorForLocalDocument(string path)
+    {
+        if (_descriptorChannel == "FileProxy")
+        {
+            StopFileMonitor();
+            return;
+        }
+        StartFileMonitor(path);
+    }
+
     void StartFileMonitor(string path)
     {
         StopFileMonitor();
@@ -1852,6 +1961,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>测试 seam：当前文件监测器（监测生命周期断言）。</summary>
     internal FileChangeMonitor? FileMonitorForTest => _fileMonitor;
 
+    internal void StartFileMonitorIfLocalForTest(string path) =>
+        StartFileMonitorForLocalDocument(path);
+
     /// <summary>测试 seam：当前被监测路径（监测生命周期断言）。</summary>
     internal string? MonitoredPathForTest => _monitoredPath;
 
@@ -1895,6 +2007,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         FollowEnabled = true;
         _filter.LiveMode = false;   // 采集开始已清空过滤；后续套用时再置位
         SetCaptureState(CaptureState.Capturing);
+        SetChannel("AdbCapture");
         SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", controller.Rows);
     }
 
@@ -2058,6 +2171,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 controller.Dispose();
                 _capture = null;
                 SetCaptureState(CaptureState.Failed);
+                SetChannel("AdbCapture");
                 SetStatus("Status.CaptureRecovered");
             });
         }
@@ -2353,6 +2467,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>状态栏编码段测试接缝：直设回执线格式值与装载完成态（design D7）。</summary>
     internal void SetDescriptorEncodingForTest(string? wire) => _descriptorEncoding = wire;
 
+    internal void SetDescriptorChannelForTest(string? channel) => SetChannel(channel);
+
     /// <summary>测试 seam：设置状态栏消息键（模拟采集启动 / 刷新设定的消息，静默回落恢复断言）。</summary>
     internal void SetStatusForTest(string key, params object[] args) => SetStatus(key, args);
 
@@ -2410,6 +2526,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _openedFilePath = null;
         _openedEntry = null;
         _descriptorEncoding = null;
+        SetChannel(null);
+        _proxyLoad = false;
         _liveProvider = null;
         SetCaptureState(CaptureState.Idle);
         var retired = _fullView as IDisposable;
@@ -2475,8 +2593,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// 装载失败已知码 → 本地化键（design D3）；未登记码回退通用键（状态栏不呈现码名）。
-    /// 代理三码同组（文件代理不可用）；DLT 解码失败在调用点单独处理，不进此表。
+    /// 装载失败已知码 → 本地化键（design D3/D8）；未登记码回退通用键（状态栏不呈现码名）。
+    /// 代理五类失败各自单列（未连接 / 拉起失败 / 拉起超时 / 连接中断 / 协议不符，design D8）；
+    /// DLT 解码失败在调用点单独处理，不进此表。
     /// </summary>
     internal static string LoadFailureStatusKey(int code) => code switch
     {
@@ -2486,11 +2605,21 @@ public sealed class MainViewModel : INotifyPropertyChanged
         LogcoreErrorCodes.EntryNotSelected => "Error.Load.EntryNotSelected",
         LogcoreErrorCodes.EntryNotFound => "Error.Load.EntryNotFound",
         LogcoreErrorCodes.EntryUnsupported => "Error.Load.EntryUnsupported",
-        LogcoreErrorCodes.ProxyLaunchFailed
-            or LogcoreErrorCodes.ProxyDisconnect
-            or LogcoreErrorCodes.ProxyLaunchTimeout => "Error.Load.ProxyUnavailable",
+        LogcoreErrorCodes.ProxyNotConnected => "Error.Load.ProxyNotConnected",
+        LogcoreErrorCodes.ProxyLaunchFailed => "Error.Load.ProxyLaunchFailed",
+        LogcoreErrorCodes.ProxyLaunchTimeout => "Error.Load.ProxyLaunchTimeout",
+        LogcoreErrorCodes.ProxyDisconnect => "Error.Load.ProxyDisconnect",
+        LogcoreErrorCodes.ProxyProtocolMismatch => "Error.Load.ProxyProtocolMismatch",
         _ => "Error.LoadFailed",
     };
+
+    /// <summary>代理类失败码（用于诊断留痕，不改变呈现）。</summary>
+    internal static bool IsProxyFailureCode(int code) => code is
+        LogcoreErrorCodes.ProxyNotConnected
+        or LogcoreErrorCodes.ProxyLaunchFailed
+        or LogcoreErrorCodes.ProxyLaunchTimeout
+        or LogcoreErrorCodes.ProxyDisconnect
+        or LogcoreErrorCodes.ProxyProtocolMismatch;
 
     /// <summary>
     /// 容器 entry 选择解析（压缩 change D3）：单 entry 容器免选择；多 entry 弹选择框；
@@ -2533,9 +2662,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
             : ["*.log", "*.txt", "*.dlt"];
 
     /// <summary>装载开始：递增代次、清空进度并回到通用加载文案（design D8/D9）。</summary>
-    internal long BeginLoad(string path)
+    internal long BeginLoad(string path, bool proxy = false)
     {
         _generation++;
+        _proxyLoad = proxy;
         SetStatus("Status.Loading", path);
         return _generation;
     }
@@ -2547,7 +2677,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             return;
         }
-        var view = LoadProgressView.From(snapshot);
+        var view = LoadProgressView.From(snapshot, _proxyLoad);
         if (_progress == view && _progressPath == path)
         {
             return;
@@ -2694,10 +2824,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
     void Raise([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
+    /// <summary>字节数展示（追逐态文案用）：按量级取 GB / MB / KB / B。</summary>
+    static string FormatBytes(long bytes)
+    {
+        const double Kb = 1024d;
+        const double Mb = Kb * 1024d;
+        const double Gb = Mb * 1024d;
+        if (bytes >= Gb) return (bytes / Gb).ToString("0.#") + " GB";
+        if (bytes >= Mb) return (bytes / Mb).ToString("0.#") + " MB";
+        if (bytes >= Kb) return (bytes / Kb).ToString("0.#") + " KB";
+        return bytes + " B";
+    }
+
     /// <summary>语言切换后重建状态栏与计数区文案（界面其余部分由绑定自动刷新）。</summary>
     public void RefreshStatusOnLanguageChanged()
     {
         Raise(nameof(StatusText));
+        Raise(nameof(ChannelText));
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
         Raise(nameof(FilterErrorField));

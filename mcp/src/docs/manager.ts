@@ -23,6 +23,11 @@ import { maintainDiagnostic, runStartupMaintain } from '../logcore/maintain.js';
 import type { MaintainLimits } from '../logcore/maintain-request.js';
 import { reportDiagnostic } from '../diagnostics.js';
 import type { LogcoreEngine } from '../logcore/engine.js';
+import {
+  OFF_FILE_PROXY,
+  toOpenRequestProxy,
+  type FileProxySettings,
+} from '../logcore/file-proxy.js';
 
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
 export interface DocIdentity {
@@ -79,6 +84,8 @@ interface ResidentDoc {
   sourcePath: string | null;
   markedCount: number;
   identity: DocIdentity | null;
+  /** 描述符渠道轴：Local / FileProxy / DeviceStream（代理文档不按本地戳判新鲜度）。 */
+  channel: string;
 }
 
 export interface OpenContext {
@@ -122,19 +129,15 @@ function buildRequestJson(
   path: string,
   tempDir: string,
   cacheDir: string,
+  fileProxy: FileProxySettings,
   encoding?: ExplicitEncoding,
 ): string {
+  const { mode, proxy } = toOpenRequestProxy(fileProxy);
   return JSON.stringify({
     kind: 'File',
     path,
-    mode: 'Auto',
-    proxy: {
-      pipeName: `logcat-mcp-${process.pid}-${Date.now()}`,
-      // 契约要求非空；本地直开不启动代理，占位满足形状（同 C# 先例）。
-      launchFile: 'logcat-mcp-unused.exe',
-      launchArgs: [],
-      launchTimeoutMs: 3000,
-    },
+    mode,
+    proxy,
     options: {
       tempDir,
       sidecar: { dir: cacheDir },
@@ -148,6 +151,15 @@ function normalizeEngineError(error: unknown): ToolError {
   if (error instanceof ToolError) return error;
   const message = error instanceof Error ? error.message : String(error);
   return new ToolError(ToolErrorCode.EngineUnavailable, `Logcore engine failure: ${message}`);
+}
+
+/** 代理失败回显调用方传入的路径（不伪装文件不可读）。 */
+function withOpenPath(error: unknown, path: string): ToolError {
+  const toolError = normalizeEngineError(error);
+  if (toolError.code !== ToolErrorCode.ProxyUnavailable || toolError.message.includes(`: ${path}`)) {
+    return toolError;
+  }
+  return new ToolError(toolError.code, `${toolError.message}: ${path}`);
 }
 
 /**
@@ -185,6 +197,8 @@ export class DocumentManager {
     private readonly cacheDir: string,
     /** 缓存容量上限（配置文件覆盖；缺省用 core 默认）。 */
     private readonly maintainLimits: MaintainLimits = {},
+    /** 文件代理配置提供者：每次打开读取（不缓存）；测试缺省关闭。 */
+    private readonly fileProxyProvider: () => FileProxySettings = () => OFF_FILE_PROXY,
   ) {}
 
   /** 当前驻留文档元信息；无驻留返回 null。 */
@@ -203,12 +217,22 @@ export class DocumentManager {
 
   private async openInner(path: string, ctx: OpenContext): Promise<DocMeta> {
     const started = Date.now();
-    const stat = await this.statFile(path, ctx);
+    // 文件代理配置每次打开读取（不缓存）：关闭保留既有快速失败；
+    // 开启跳过预 stat；自动在 stat 失败时仍下发引擎（design D11）。
+    const fileProxy = this.fileProxyProvider();
+    let stat: Stats | null = null;
+    if (fileProxy.mode === 'off') {
+      stat = await this.statFile(path, ctx);
+    } else if (fileProxy.mode === 'auto') {
+      stat = await this.statFile(path, ctx).catch(() => null);
+    }
     const doc = this.resident;
 
     if (
       doc !== null &&
       doc.path === path &&
+      stat !== null &&
+      doc.channel !== 'FileProxy' &&
       this.sameIdentity(doc.identity, stat) &&
       doc.encodingOverride === ctx.encoding
     ) {
@@ -218,7 +242,13 @@ export class DocumentManager {
     // 先建后切：新文档完整建立才释放旧文档（spec 原子切换语义）。
     // 同路径重建（新鲜度触发）保留原文档标识（design D8）。
     const isRebuild = doc !== null && doc.path === path;
-    const newDoc = await this.buildDoc(path, stat, ctx, isRebuild ? doc.docId : undefined);
+    const newDoc = await this.buildDoc(
+      path,
+      stat,
+      fileProxy,
+      ctx,
+      isRebuild ? doc.docId : undefined,
+    );
     const oldDoc = this.resident;
     this.resident = newDoc;
     if (oldDoc !== null && oldDoc.slot !== newDoc.slot) {
@@ -235,6 +265,11 @@ export class DocumentManager {
     const doc = this.resident;
     if (doc === null) {
       throw new ToolError(ToolErrorCode.DocNotFound, 'No document is open in this session');
+    }
+    // 代理文档 identity 为空（本地不可读 / 本地戳不代表远端），查询直接复用已建立文档；
+    // 内容新鲜度由「每次打开重新拉取」保证（spec mcp/log-access 代理文档的打开与新鲜度）。
+    if (doc.channel === 'FileProxy') {
+      return doc;
     }
     const stat = await this.statFile(doc.path, ctx);
     if (!this.sameIdentity(doc.identity, stat)) {
@@ -303,7 +338,8 @@ export class DocumentManager {
   /** 完整打开流程：plan → commit → 装载观察循环 → descriptor。重建时传入原文档标识。 */
   private async buildDoc(
     path: string,
-    stat: Stats,
+    stat: Stats | null,
+    fileProxy: FileProxySettings,
     ctx: OpenContext,
     reuseDocId?: string,
   ): Promise<ResidentDoc> {
@@ -328,11 +364,17 @@ export class DocumentManager {
       }
     }
 
-    const requestJson = buildRequestJson(path, this.tempDir, this.cacheDir, requestedEncoding);
+    const requestJson = buildRequestJson(
+      path,
+      this.tempDir,
+      this.cacheDir,
+      fileProxy,
+      requestedEncoding,
+    );
     const plan = await this.engine
       .call<{ slot: number; planJson: unknown }>('plan', { requestJson })
       .catch((error: unknown) => {
-        throw normalizeEngineError(error);
+        throw withOpenPath(normalizeEngineError(error), path);
       });
     const slot = plan.slot;
 
@@ -349,6 +391,7 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
+      const channel = typeof descriptor['channel'] === 'string' ? descriptor['channel'] : '';
       return {
         docId: reuseDocId ?? `doc-${this.nextDocNumber++}`,
         path,
@@ -361,21 +404,26 @@ export class DocumentManager {
         loadMode: typeof descriptor['loadMode'] === 'string' ? descriptor['loadMode'] : '',
         sourcePath: typeof descriptor['sourcePath'] === 'string' ? descriptor['sourcePath'] : null,
         markedCount,
-        identity: {
-          size: stat.size,
-          mtimeMs: stat.mtimeMs,
-          ...(typeof (descriptor['identity'] as DocIdentity | undefined)?.headHash === 'string'
-            ? { headHash: (descriptor['identity'] as DocIdentity).headHash }
-            : {}),
-          ...(typeof (descriptor['identity'] as DocIdentity | undefined)?.tailHash === 'string'
-            ? { tailHash: (descriptor['identity'] as DocIdentity).tailHash }
-            : {}),
-        },
+        channel,
+        // 代理文档不提供本地身份（引擎 identity 为空），不得用本地戳判新鲜度。
+        identity:
+          stat === null || channel === 'FileProxy'
+            ? null
+            : {
+                size: stat.size,
+                mtimeMs: stat.mtimeMs,
+                ...(typeof (descriptor['identity'] as DocIdentity | undefined)?.headHash === 'string'
+                  ? { headHash: (descriptor['identity'] as DocIdentity).headHash }
+                  : {}),
+                ...(typeof (descriptor['identity'] as DocIdentity | undefined)?.tailHash === 'string'
+                  ? { tailHash: (descriptor['identity'] as DocIdentity).tailHash }
+                  : {}),
+              },
       };
     } catch (error) {
       // 打开失败/被取消：收回本次句柄，不驻留任何文档。
       await this.engine.call('closeAndFree', { slot }).catch(() => undefined);
-      throw error;
+      throw withOpenPath(error, path);
     }
   }
 
@@ -449,6 +497,28 @@ export class DocumentManager {
         return new ToolError(
           ToolErrorCode.FileUnreadable,
           `Log file is not readable: ${typeof p['path'] === 'string' ? p['path'] : '(unknown path)'}`,
+        );
+      case 25: // PROXY_NOT_CONNECTED
+        return new ToolError(
+          ToolErrorCode.ProxyUnavailable,
+          `File proxy is not connected (pipe: ${typeof p['pipeName'] === 'string' ? p['pipeName'] : 'unknown'})`,
+        );
+      case 16: // PROXY_LAUNCH_FAILED
+        return new ToolError(
+          ToolErrorCode.ProxyUnavailable,
+          `File proxy launch failed (executable: ${typeof p['proxyPath'] === 'string' ? p['proxyPath'] : 'unknown'}, os error ${typeof p['osError'] === 'number' ? p['osError'] : 'unknown'})`,
+        );
+      case 10: // PROXY_LAUNCH_TIMEOUT
+        return new ToolError(ToolErrorCode.ProxyUnavailable, 'File proxy launch timed out');
+      case 11: // PROXY_DISCONNECT
+        return new ToolError(
+          ToolErrorCode.ProxyUnavailable,
+          `File proxy connection interrupted${typeof p['reason'] === 'string' ? `: ${p['reason']}` : ''}`,
+        );
+      case 26: // PROXY_PROTOCOL_MISMATCH
+        return new ToolError(
+          ToolErrorCode.ProxyUnavailable,
+          `File proxy protocol mismatch (pipe: ${typeof p['pipeName'] === 'string' ? p['pipeName'] : 'unknown'}${typeof p['reason'] === 'string' ? `; ${p['reason']}` : ''})`,
         );
       default:
         return new ToolError(

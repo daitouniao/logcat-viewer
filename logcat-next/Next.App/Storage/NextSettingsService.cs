@@ -43,6 +43,9 @@ public sealed class NextSettingsService : ISettingsService
 
     public string? Theme => Value.Theme;
 
+    /// <summary>文件代理配置；缺失按空配置处理（消费者按关闭模式工作）。</summary>
+    public FileProxySettings? FileProxy => Value.FileProxy;
+
     /// <summary>最近打开的文件路径（最近在前）；列表变化时触发 <see cref="RecentFilesChanged"/>。</summary>
     public IReadOnlyList<string> RecentFiles => Value.RecentFiles!;
 
@@ -114,6 +117,13 @@ public sealed class NextSettingsService : ISettingsService
         Persist();
     }
 
+    /// <summary>整体替换文件代理配置并落盘；其他设置项保持不变。</summary>
+    public void SetFileProxy(FileProxySettings? settings)
+    {
+        Value.FileProxy = settings;
+        Persist();
+    }
+
     /// <summary>
     /// 记录一次成功打开：大小写不敏感去重、移到最前并保留本次文本、超过上限从尾部淘汰，
     /// 随后整体落盘并通知界面（design D2/D3/D10）。
@@ -165,5 +175,6 @@ public sealed class NextSettingsService : ISettingsService
         Theme = Value.Theme,
         RecentFiles = Value.RecentFiles,
         ColumnWidthsByFormat = Value.ColumnWidthsByFormat,
+        FileProxy = Value.FileProxy,
     });
 }

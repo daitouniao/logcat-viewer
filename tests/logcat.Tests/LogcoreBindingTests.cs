@@ -98,6 +98,10 @@ public sealed class BindingErrorCodeMappingTests
         Assert.Equal(LogcoreErrorCodes.Panic, 19);
         Assert.Equal("HANDLE_INVALID", LogcoreErrorCodes.Name(20));
         Assert.Equal(LogcoreErrorCodes.HandleInvalid, 20);
+        Assert.Equal("PROXY_NOT_CONNECTED", LogcoreErrorCodes.Name(25));
+        Assert.Equal(LogcoreErrorCodes.ProxyNotConnected, 25);
+        Assert.Equal("PROXY_PROTOCOL_MISMATCH", LogcoreErrorCodes.Name(26));
+        Assert.Equal(LogcoreErrorCodes.ProxyProtocolMismatch, 26);
         Assert.Equal(LogcoreErrorCodes.MaxFeedLines, 65536);
     }
 

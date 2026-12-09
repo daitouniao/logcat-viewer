@@ -23,6 +23,28 @@ public sealed class NextSettings
     /// 按源格式各成一套的列宽记录（键 = 描述符格式轴取值）；缺失键按该格式默认宽度处理。
     /// </summary>
     public Dictionary<string, double[]>? ColumnWidthsByFormat { get; set; }
+
+    /// <summary>文件代理配置（本 change）；缺失或损坏按关闭处理。</summary>
+    public FileProxySettings? FileProxy { get; set; }
+}
+
+/// <summary>文件代理设置节：模式原样持久化，取值语义由文件代理契约解析。</summary>
+public sealed class FileProxySettings
+{
+    /// <summary>关闭 / 开启 / 自动三态；原样保存，无法识别时由消费者回退关闭。</summary>
+    public string? Mode { get; set; }
+
+    /// <summary>手动接入的管道名（自动拉起时作为基础名）。</summary>
+    public string? PipeName { get; set; }
+
+    /// <summary>自动拉起的可执行文件；空表示手动接入。</summary>
+    public string? LaunchFile { get; set; }
+
+    /// <summary>自动拉起的参数模板（保留 <c>{pipe}</c> 占位符原样）。</summary>
+    public string? LaunchArgs { get; set; }
+
+    /// <summary>拉起超时（毫秒）。</summary>
+    public int? LaunchTimeoutMs { get; set; }
 }
 
 /// <summary>设置文件读取用 DTO：列宽保留原始 JSON，字段级校验交给服务层（design D4）。</summary>
@@ -34,6 +56,7 @@ sealed class SettingsFile
     public List<string>? RecentFiles { get; set; }
     public JsonElement? ColumnWidths { get; set; }
     public JsonElement? ColumnWidthsByFormat { get; set; }
+    public JsonElement? FileProxy { get; set; }
 }
 
 public interface INextSettingsStore
@@ -82,6 +105,7 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 RecentFiles = RecentFilesList.Normalize(file.RecentFiles),
                 ColumnWidths = ReadColumnWidths(file.ColumnWidths),
                 ColumnWidthsByFormat = ReadColumnWidthsByFormat(file.ColumnWidthsByFormat),
+                FileProxy = ReadFileProxy(file.FileProxy),
             };
         }
         catch (Exception)
@@ -99,6 +123,10 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             ["Theme"] = settings.Theme,
             ["RecentFiles"] = RecentFilesList.Normalize(settings.RecentFiles),
         };
+        if (WriteFileProxy(settings.FileProxy) is { Count: > 0 } proxy)
+        {
+            toWrite["FileProxy"] = proxy;
+        }
         // 旧版全局列宽键不再回写（只读迁移源，本 change D2）；按源格式分套写入
         if (settings.ColumnWidthsByFormat is { Count: > 0 } byFormat)
         {
@@ -169,6 +197,58 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             }
         }
         return result;
+    }
+
+    /// <summary>文件代理节按字段容错读取：节形状不符整节作废，单字段类型不符只丢该字段。</summary>
+    static FileProxySettings? ReadFileProxy(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        string? ReadString(string name) =>
+            obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        int? ReadInt(string name) =>
+            obj.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out var number)
+                ? number
+                : null;
+
+        var proxy = new FileProxySettings
+        {
+            Mode = ReadString("Mode"),
+            PipeName = ReadString("PipeName"),
+            LaunchFile = ReadString("LaunchFile"),
+            LaunchArgs = ReadString("LaunchArgs"),
+            LaunchTimeoutMs = ReadInt("LaunchTimeoutMs"),
+        };
+        return proxy.Mode is null
+            && proxy.PipeName is null
+            && proxy.LaunchFile is null
+            && proxy.LaunchArgs is null
+            && proxy.LaunchTimeoutMs is null
+                ? null
+                : proxy;
+    }
+
+    /// <summary>只写已识别的非空字段；节为空时不落键。</summary>
+    static Dictionary<string, object?> WriteFileProxy(FileProxySettings? proxy)
+    {
+        var section = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (proxy is null)
+        {
+            return section;
+        }
+        if (proxy.Mode is not null) section["Mode"] = proxy.Mode;
+        if (proxy.PipeName is not null) section["PipeName"] = proxy.PipeName;
+        if (proxy.LaunchFile is not null) section["LaunchFile"] = proxy.LaunchFile;
+        if (proxy.LaunchArgs is not null) section["LaunchArgs"] = proxy.LaunchArgs;
+        if (proxy.LaunchTimeoutMs is not null) section["LaunchTimeoutMs"] = proxy.LaunchTimeoutMs;
+        return section;
     }
 
     static void TryDelete(string path)

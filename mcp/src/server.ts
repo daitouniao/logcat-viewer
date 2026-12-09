@@ -5,6 +5,7 @@ import { failureResult, successResult, ToolErrorCode } from './contract.js';
 import { reportDiagnostic } from './diagnostics.js';
 import { DocumentManager } from './docs/manager.js';
 import { LogcoreEngine } from './logcore/engine.js';
+import { readFileProxySettings } from './logcore/file-proxy.js';
 import {
   resolveStorageRoots as resolveStorageRootsDetailed,
 } from './logcore/storage-roots.js';
@@ -268,10 +269,17 @@ export function createAppServer(options: ServerOptions): AppServer {
         `cache dir ${roots.cacheDir} (source: ${roots.cacheDirSource}), config dir ${roots.configDir}`,
       );
       const engine = new LogcoreEngine();
-      const manager = new DocumentManager(engine, roots.tempDir, roots.cacheDir, {
-        entryLimitBytes: roots.config.entryLimitBytes,
-        dirLimitBytes: roots.config.dirLimitBytes,
-      });
+      const manager = new DocumentManager(
+        engine,
+        roots.tempDir,
+        roots.cacheDir,
+        {
+          entryLimitBytes: roots.config.entryLimitBytes,
+          dirLimitBytes: roots.config.dirLimitBytes,
+        },
+        // 每次打开读取设置（不缓存），与界面宿主同源（design D9）。
+        () => readFileProxySettings(roots.configDir, roots.config),
+      );
       dispose = () => manager.dispose();
       tools.push(
         createListTool(manager),

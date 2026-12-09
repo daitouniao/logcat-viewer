@@ -275,6 +275,10 @@ describe('marks tool contract', () => {
       assert.match(list.description, /pass "encoding"/i);
       assert.match(list.description, /when omitted the engine detects the encoding automatically/i);
       assert.match(list.description, /explicit encoding requires an engine that supports it/i);
+      assert.match(list.description, /file-proxy configuration shared with the desktop host/i);
+      assert.match(list.description, /TOOL_PROXY_UNAVAILABLE/);
+      assert.match(list.description, /Auto falls back to the proxy only when a direct open fails/i);
+      assert.match(list.description, /never reported as an unreadable file/i);
       const rows = tools.find((tool) => tool.name === 'rows');
       assert.ok(rows, 'rows 工具必须已注册');
       assert.match(rows.description, /marks written via the "marks" tool/i);

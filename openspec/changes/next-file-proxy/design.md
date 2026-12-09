@@ -19,7 +19,7 @@
 键：模式、管道名、启动可执行文件、参数模板、拉起超时。沿 `next/app-storage` 既有模式（schema 版本、原子写、未知键不回写、单项损坏不影响其他键），不发明新存储。校验与命令构造判据照 `viewer/fileproxy` 规范语义在 next 侧重写，不引用旧壳工程代码——旧壳代码在 viewer 工程，next 不依赖该工程，判据量小（名称校验 + 命令拼装），跨工程抽共享库的收益不抵耦合成本。测试用例与 `viewer/fileproxy` 规范场景逐条对齐（如占位符替换加引号、乱码回退关闭），防两宿主行为漂移。
 
 **D3 打开请求注入点：`LogFileLoader.BuildRequest` 读设置。**
-Off 时仍传 `proxy` 必填形状（引擎关闭模式不使用其值）：固定占位常量（非空管道名、非空启动文件、正超时），不随设置变化，保持现状请求字节稳定。`mode` 由硬编码 `Auto` 改为读设置，默认 `Off`——顺带消除现状缺陷（不可直读文件白等试连 + 误导文案）。配置不完整（开启/自动但缺管道名或手动/自动方式均未配置）按 Off 处理，MUST NOT 让普通打开因设置残缺失败。下发 `launchArgs` 为参数模板的原始 tokens：`{pipe}` 替换与无占位符时的 `--pipe <派生名>` 追加由引擎完成（`proxy::spawn_args`），宿主只负责对话框预览的等价拼装，避免双重处理与派生名不一致。替代方案（Off 时省略 proxy 节）需改引擎必填校验，违背 D1 主轴；替代方案（宿主先构造命令再下发）会与引擎重复替换，均不取。
+Off 时仍传 `proxy` 必填形状（引擎关闭模式不使用其值）：固定占位常量（非空管道名、非空启动文件、正超时），不随设置变化，保持现状请求字节稳定。`mode` 由硬编码 `Auto` 改为读设置，默认 `Off`——顺带消除现状缺陷（不可直读文件白等试连 + 误导文案）。配置不完整（开启/自动但缺管道名或手动/自动方式均未配置）按 Off 处理，MUST NOT 让普通打开因设置残缺失败。下发 `launchArgs` 为参数模板的原始 tokens：`{pipe}` 替换与无占位符时的 `--pipe <派生名>` 追加由引擎完成（`proxy::spawn_args`），宿主只负责对话框预览的等价拼装，避免双重处理与派生名不一致。手动接入（未配置自动拉起）以空串 `launchFile` 下发表示「不自动拉起」：引擎请求 schema 保留该键必填但允许值为空，供「未连接」分支可辨识；关闭模式仍用固定占位非空值，保持既有请求字节稳定。替代方案（Off 时省略 proxy 节）需改引擎必填校验，违背 D1 主轴；替代方案（宿主先构造命令再下发）会与引擎重复替换，均不取。
 
 **D4 设置入口：主菜单新增「设置」菜单。**
 「文件代理…」子菜单项打开对话框（独立窗口，双语沿运行时本地化既有机制）。不做统一设置页：A10 尚未立项，文件代理有独立使用时机，被 A10 排期绑架不值；后续 A10 落地时可将本对话框并入设置页（入口保留）。
@@ -50,6 +50,19 @@ plan 应答含预计大小（既有封装已暴露），≥ 1 GB 时弹确认，
 
 **D13 测试口径。**
 next：单测覆盖请求注入（三态 × 配置）、校验与命令构造（预览口径）、进度映射与追逐态、确认门控、错误映射、渠道区状态机、代理文档监测豁免，双语各「生成 + 断言」；IT 以引擎测试代理程序（既有 `logcore-test-proxy`，Next.Tests 已有使用先例）跑真链路。mcp：npm test 单测 + 引擎 e2e 启用口径；设置读取夹具与 C# 设置 schema 同源（同一 JSON 样例）；补本地不可读文件经代理打开、重复打开重新拉取、查询不因本地 stat 失败三条用例。沙箱限制沿既有口径处理（删目录类用例委托用户终端复跑）。
+
+## 探针结论（1.1，2026-12-09）
+
+探针落在 `crates/core/src/proxy_probe_tests.rs`（测试名 `probe_*`），复跑命令：
+`cargo test -p logcore_core --lib proxy_probe_tests -- --nocapture --test-threads=1`。
+实测结果（4 条全绿）：
+
+1. **mode 三态**：`"Off"` / `"On"` / `"Auto"` 精确解析；缺省按 `Auto`；`"ON"` / `"On "` / `" Off"` / `""` / 未知串一律回退 `Off`。与 `request.rs` 实现一致。
+2. **错误分类缺口（实测确认）**：未连接（无拉起配置）与拉起失败同为码 16 `PROXY_LAUNCH_FAILED`，仅 `proxyPath` / `osError` 不同（前者为空串与 0）；协议不符与连接中断同为码 11 `PROXY_DISCONNECT`，仅 `reason` 文本不同（`"代理协议版本不匹配"` vs `"代理连接中断"`）。宿主按契约禁止字符串匹配，必须补码。
+3. **Spooling 进度**：`total` 等于 open 应答的预计大小；实测 17 MB 文件观测到 `0 → 8388608 → 16777216` 逐块推进（`CHUNK_BYTES` = 8 MB）。
+4. **追逐态**：预计 1 MB、首块后向源文件追加 512 KB，进度快照实测 `max value = 1572864 > total = 1048576`，引擎在 spool 收尾按 `PROXY_DISCONNECT` 拒绝（reason `"实收 1572864 字节，期望 1048576 字节"`）。宿主进度映射必须容忍 value > total，驻留拉取上界并改显字节数。
+
+**最终形态**：新增两个专用错误码（不改用结构化 reason 分支，避免宿主字符串匹配）——`PROXY_NOT_CONNECTED`（追加码 25，params `pipeName`）与 `PROXY_PROTOCOL_MISMATCH`（追加码 26，params `pipeName` + `reason`）。`PROXY_LAUNCH_FAILED` 只保留「拉起进程失败」，`PROXY_LAUNCH_TIMEOUT` 与 `PROXY_DISCONNECT` 语义不变；协议握手失败、hello 被拒归入新码，传输期 IO 中断仍归 `PROXY_DISCONNECT`。1.2 同步更新 core 错误表、Rust 测试与两处 C# 错误码镜像（`Next.Interop.LogcoreErrorCodes`、`viewer/Services/Logcore/LogcoreContracts.cs`）。
 
 ## Risks / Trade-offs
 

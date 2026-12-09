@@ -72,6 +72,7 @@ describe('源码的引擎与文件系统访问收敛', () => {
    * - logcore/discovery.ts：解析 logcore.dll 的落点（显式路径/环境变量/vendor/开发树）；
    * - logcore/package-root.ts：定位承载 package.json 的工程根（部署目录）；
    * - logcore/config.ts：读取部署目录下的可选配置文件；
+   * - logcore/file-proxy.ts：读取界面宿主的设置存储（与 C# schema 同源）；
    * - logcore/storage-roots.ts：解析缓存/配置/临时产物落点，并探测目录可写性；
    * - docs/manager.ts：源文件 stat（size/mtimeMs 身份比对，只读）。
    * 其余源码不得触碰文件系统——IO 一律经引擎或上述入口。
@@ -81,6 +82,7 @@ describe('源码的引擎与文件系统访问收敛', () => {
     'logcore/discovery.ts',
     'logcore/package-root.ts',
     'logcore/config.ts',
+    'logcore/file-proxy.ts',
     'logcore/storage-roots.ts',
     'docs/manager.ts',
   ]);

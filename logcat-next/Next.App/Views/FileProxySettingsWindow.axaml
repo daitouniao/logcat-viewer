@@ -1,0 +1,51 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:loc="clr-namespace:Next.App.Localization;assembly=Next.App"
+        x:Class="Next.App.Views.FileProxySettingsWindow"
+        Title="{loc:Loc Key=FileProxy.Title}"
+        Width="560" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        CanResize="False" ShowInTaskbar="False">
+
+  <StackPanel Margin="20" Spacing="8">
+    <TextBlock Text="{loc:Loc Key=FileProxy.Mode}" FontWeight="SemiBold" />
+    <StackPanel Orientation="Horizontal" Spacing="16" Margin="8,0,0,4">
+      <RadioButton x:Name="ModeOff" GroupName="FileProxyMode"
+                   Content="{loc:Loc Key=FileProxy.ModeOff}" IsChecked="True" />
+      <RadioButton x:Name="ModeOn" GroupName="FileProxyMode"
+                   Content="{loc:Loc Key=FileProxy.ModeOn}" />
+      <RadioButton x:Name="ModeAuto" GroupName="FileProxyMode"
+                   Content="{loc:Loc Key=FileProxy.ModeAuto}" />
+    </StackPanel>
+
+    <TextBlock Text="{loc:Loc Key=FileProxy.Manual}" FontWeight="SemiBold" Margin="0,6,0,0" />
+    <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="4" Margin="8,0,0,0">
+      <TextBlock Text="{loc:Loc Key=FileProxy.PipeName}" VerticalAlignment="Center" />
+      <TextBox x:Name="PipeNameBox" Grid.Column="1" />
+      <TextBlock Grid.Row="1" Grid.Column="1" Text="{loc:Loc Key=FileProxy.PipeNameHint}"
+                 Opacity="0.75" TextWrapping="Wrap" />
+      <TextBlock x:Name="PipeError" Grid.Row="2" Grid.Column="1"
+                 Text="{loc:Loc Key=FileProxy.InvalidPipeName}"
+                 Foreground="{DynamicResource Level.Error}"
+                 TextWrapping="Wrap" IsVisible="False" />
+    </Grid>
+
+    <TextBlock Text="{loc:Loc Key=FileProxy.Auto}" FontWeight="SemiBold" Margin="0,6,0,0" />
+    <Grid ColumnDefinitions="140,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="6" Margin="8,0,0,0">
+      <TextBlock Text="{loc:Loc Key=FileProxy.LaunchFile}" VerticalAlignment="Center" />
+      <TextBox x:Name="LaunchFileBox" Grid.Column="1" />
+      <TextBlock Grid.Row="1" Text="{loc:Loc Key=FileProxy.LaunchArgs}" VerticalAlignment="Center" />
+      <TextBox x:Name="LaunchArgsBox" Grid.Row="1" Grid.Column="1" />
+      <TextBlock Grid.Row="2" Text="{loc:Loc Key=FileProxy.LaunchTimeout}" VerticalAlignment="Center" />
+      <TextBox x:Name="TimeoutBox" Grid.Row="2" Grid.Column="1" Width="140" HorizontalAlignment="Left" />
+    </Grid>
+
+    <TextBlock Text="{loc:Loc Key=FileProxy.Preview}" FontWeight="SemiBold" Margin="0,6,0,0" />
+    <TextBox x:Name="PreviewBox" IsReadOnly="True" TextWrapping="Wrap" MinHeight="48" />
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,8,0,0">
+      <Button x:Name="SaveButton" Content="{loc:Loc Key=FileProxy.Save}" IsDefault="True" MinWidth="88" />
+      <Button x:Name="CancelButton" Content="{loc:Loc Key=FileProxy.Cancel}" IsCancel="True" MinWidth="88" />
+    </StackPanel>
+  </StackPanel>
+</Window>

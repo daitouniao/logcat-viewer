@@ -26,6 +26,12 @@ public static class LogcoreErrorCodes
     public const int Panic = 19;
     public const int HandleInvalid = 20;
 
+    /// <summary>未连接代理：无自动拉起配置且管道无监听；params 携带 pipeName。</summary>
+    public const int ProxyNotConnected = 25;
+
+    /// <summary>协议不符：监听方握手不是预期代理；params 携带 pipeName 与 reason。</summary>
+    public const int ProxyProtocolMismatch = 26;
+
     /// <summary>绑定层发布的单批推入行数上限（与 core 的 MAX_FEED_LINES 一致）。</summary>
     public const int MaxFeedLines = 65536;
 
@@ -53,6 +59,8 @@ public static class LogcoreErrorCodes
         SubstrInvalid => "SUBSTR_INVALID",
         Panic => "PANIC",
         HandleInvalid => "HANDLE_INVALID",
+        ProxyNotConnected => "PROXY_NOT_CONNECTED",
+        ProxyProtocolMismatch => "PROXY_PROTOCOL_MISMATCH",
         _ => $"UNKNOWN_{code}",
     };
 }

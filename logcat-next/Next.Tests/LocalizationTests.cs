@@ -96,6 +96,36 @@ public class LocalizationTests
         Assert.Equal("Cancel", en["Capture.ClearConfirmCancel"]);
     }
 
+    /// <summary>文件代理设置键双语在位（tasks 3.1：设置菜单与对话框）。</summary>
+    [Fact]
+    public void FileProxyKeysExistInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
+        string[] keys =
+        [
+            "Menu.Settings", "Menu.FileProxy", "FileProxy.Title", "FileProxy.Mode",
+            "FileProxy.ModeOff", "FileProxy.ModeOn", "FileProxy.ModeAuto", "FileProxy.Manual",
+            "FileProxy.PipeName", "FileProxy.PipeNameHint", "FileProxy.Auto",
+            "FileProxy.LaunchFile", "FileProxy.LaunchArgs", "FileProxy.LaunchTimeout",
+            "FileProxy.InvalidPipeName", "FileProxy.Preview", "FileProxy.Save", "FileProxy.Cancel",
+            "Channel.Local", "Channel.FileProxy", "Channel.Capture",
+            "Status.LoadingProxyGrowing", "Stage.Spooling",
+            "FileProxy.HugeConfirmTitle", "FileProxy.HugeConfirmText", "FileProxy.HugeConfirmOk",
+        ];
+        foreach (var key in keys)
+        {
+            Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
+            Assert.True(en.ContainsKey(key), $"en 缺 {key}");
+        }
+        Assert.StartsWith("设置", zh["Menu.Settings"]);
+        Assert.StartsWith("Settings", en["Menu.Settings"]);
+        Assert.StartsWith("文件代理", zh["Menu.FileProxy"]);
+        Assert.StartsWith("File Proxy", en["Menu.FileProxy"]);
+        Assert.Equal("关闭", zh["FileProxy.ModeOff"]);
+        Assert.Equal("Off", en["FileProxy.ModeOff"]);
+    }
+
     /// <summary>占位符索引集合一致（{0:N0} 与 {0} 视为同一索引），避免格式错位。</summary>
     [Fact]
     public void PlaceholdersMatch()
