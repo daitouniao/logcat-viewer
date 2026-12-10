@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS, contextRowSchema, truncateRow } from './rows.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
@@ -86,7 +86,7 @@ export function createContextTool(manager: DocumentManager): {
     title: contextToolTitle,
     description: contextToolDescription,
     inputSchema: contextInputSchema,
-    outputSchema: contextOutputSchema,
+    outputSchema: withErrorEnvelope(contextOutputSchema),
     async handle(args, ctx) {
       const anchor = args['anchor'] as number;
       const before = typeof args['before'] === 'number' ? args['before'] : DEFAULT_CONTEXT_ROWS;

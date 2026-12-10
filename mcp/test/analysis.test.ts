@@ -18,7 +18,7 @@ import { after, before, describe, it } from 'node:test';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 
 import { crashesToolDescription, crashesToolTitle } from '../src/tools/crashes.js';
-import { summarizeToolDescription, summarizeToolTitle } from '../src/tools/summarize.js';
+import { summarizeInputSchema, summarizeToolDescription, summarizeToolTitle } from '../src/tools/summarize.js';
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -67,11 +67,57 @@ const FIXTURE_LINES = [
 
 let fixtureDir = '';
 let fixturePath = '';
+let dltFixturePath = '';
+
+/**
+ * 合成 DLT 记录（非 verbose、MSBF=0）：存储头（magic + 秒/微秒 LE + ECU 4 字节）
+ * + 标准头（HTYP=v1|UEH、MCNT、LEN BE）+ UEH（MSIN、NOAR、APID、CTID）+ payload。
+ */
+function dltRecord(options: {
+  seconds: number;
+  ecu: string;
+  mcnt: number;
+  mstp: number;
+  mtin: number;
+  apid: string;
+  ctid: string;
+  payload: Buffer;
+}): Buffer {
+  const msin = (options.mstp << 1) | (options.mtin << 5); // VERB=0（非 verbose）
+  const ueh = Buffer.from([
+    msin,
+    0,
+    ...Buffer.from(options.apid.padEnd(4, '\0').slice(0, 4), 'latin1'),
+    ...Buffer.from(options.ctid.padEnd(4, '\0').slice(0, 4), 'latin1'),
+  ]);
+  const len = 4 + ueh.length + options.payload.length;
+  const lenBuf = Buffer.alloc(2);
+  lenBuf.writeUInt16BE(len);
+  const storage = Buffer.alloc(16);
+  storage.write('DLT\x01', 0, 'latin1');
+  storage.writeUInt32LE(options.seconds, 4);
+  storage.writeUInt32LE(0, 8);
+  Buffer.from(options.ecu.padEnd(4, '\0').slice(0, 4), 'latin1').copy(storage, 12);
+  return Buffer.concat([storage, Buffer.from([0x21, options.mcnt]), lenBuf, ueh, options.payload]);
+}
+
+function nonVerbosePayload(id: number): Buffer {
+  return Buffer.concat([Buffer.from([id, 0, 0, 0]), Buffer.from([0xaa, 0xbb])]);
+}
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-analysis-'));
   fixturePath = path.join(fixtureDir, 'analysis.log');
   writeFileSync(fixturePath, `${FIXTURE_LINES.join('\n')}\n`, 'utf8');
+  // DLT 夹具：3 行 log（info×2、warn×1）+ 1 行 app-trace（级别为空）。
+  const records = Buffer.concat([
+    dltRecord({ seconds: 1_700_000_000, ecu: 'MOBI', mcnt: 1, mstp: 0, mtin: 4, apid: 'SENS', ctid: 'AJP8', payload: nonVerbosePayload(1) }),
+    dltRecord({ seconds: 1_700_000_000, ecu: 'MOBI', mcnt: 2, mstp: 0, mtin: 4, apid: 'SENS', ctid: 'AJP8', payload: nonVerbosePayload(2) }),
+    dltRecord({ seconds: 1_700_000_000, ecu: 'MOBI', mcnt: 3, mstp: 0, mtin: 3, apid: 'OTHR', ctid: 'CTX2', payload: nonVerbosePayload(3) }),
+    dltRecord({ seconds: 1_700_000_000, ecu: 'MOBI', mcnt: 4, mstp: 1, mtin: 3, apid: 'SENS', ctid: 'AJP8', payload: nonVerbosePayload(4) }),
+  ]);
+  dltFixturePath = path.join(fixtureDir, 'analysis.dlt');
+  writeFileSync(dltFixturePath, records);
 });
 
 after(() => {
@@ -137,9 +183,25 @@ describe('分析工具的描述面', () => {
     assert.match(summarizeToolDescription, /tag/);
     assert.match(summarizeToolDescription, /pid/);
     assert.match(summarizeToolDescription, /minute/);
+    // DLT 三维度（mcp-blackbox-alignment）：ecu / apid / type 与缺失项口径。
+    assert.match(summarizeToolDescription, /"ecu"/);
+    assert.match(summarizeToolDescription, /"apid"/);
+    assert.match(summarizeToolDescription, /"type"/);
+    assert.match(summarizeToolDescription, /non-DLT/);
+    // DLT 时间基准口径：timeRange 按存储时间填写、不做时区换算。
+    assert.match(summarizeToolDescription, /no timezone conversion/);
     assert.match(summarizeToolDescription, /"missing"/);
     assert.match(summarizeToolDescription, /engine/i);
     assert.match(summarizeToolDescription, /document size/i);
+  });
+
+  it('summarize 的 groupBy 描述列明七个维度并说明非 DLT 文档归缺失项', () => {
+    const groupBy = summarizeInputSchema.shape['groupBy'];
+    const text = groupBy?.description ?? '';
+    for (const dimension of ['level', 'tag', 'pid', 'minute', 'ecu', 'apid', 'type']) {
+      assert.match(text, new RegExp(`\\b${dimension}\\b`), `groupBy 描述缺维度 ${dimension}`);
+    }
+    assert.match(text, /缺失项/);
   });
 });
 
@@ -376,6 +438,67 @@ describe('统计分布聚合（引擎端到端）', () => {
         const sorted = [...counts].sort((left, right) => right - left);
         assert.deepEqual(counts, sorted, `${dimension} 维度按计数降序`);
       }
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('非 DLT 文档的 DLT 三维度整体归缺失项', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: fixturePath });
+
+      for (const [index, dimension] of ['ecu', 'apid', 'type'].entries()) {
+        const result = await callTool(server, 3 + index, 'summarize', { groupBy: dimension });
+        assert.ok(!result.isError, `${dimension} 维度聚合应成功`);
+        const items = result.structuredContent['items'] as Array<Record<string, unknown>>;
+        assert.equal(items.length, 1, `${dimension} 维度只含缺失项`);
+        assert.equal(items[0]?.['missing'], true);
+        assert.equal(items[0]?.['count'], FIXTURE_LINES.length);
+      }
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('DLT 文档的 DLT 三维度按元数据计数，缺失行独立成项', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = await callTool(server, 2, 'list', { path: dltFixturePath });
+      assert.ok(!opened.isError, 'DLT 夹具应成功打开');
+
+      const ecu = await callTool(server, 3, 'summarize', { groupBy: 'ecu' });
+      const apid = await callTool(server, 4, 'summarize', { groupBy: 'apid' });
+      const type = await callTool(server, 5, 'summarize', { groupBy: 'type' });
+      const level = await callTool(server, 6, 'summarize', { groupBy: 'level' });
+
+      const valuesOf = (result: Record<string, unknown>): Array<[unknown, number, boolean]> =>
+        (result['items'] as Array<Record<string, unknown>>).map((item) => [
+          item['value'],
+          item['count'] as number,
+          item['missing'] === true,
+        ]);
+
+      // ecu：全部行取存储头 ECU「MOBI」。
+      assert.deepEqual(valuesOf(ecu.structuredContent), [['MOBI', 4, false]]);
+      // apid：SENS 3 行 + OTHER 1 行，无缺失。
+      assert.deepEqual(valuesOf(apid.structuredContent), [
+        ['SENS', 3, false],
+        ['OTHR', 1, false],
+      ]);
+      // type：log 3 行 + app-trace 1 行。
+      assert.deepEqual(valuesOf(type.structuredContent), [
+        ['log', 3, false],
+        ['app-trace', 1, false],
+      ]);
+      // level：info 2 行 + warn 1 行 + app-trace 行缺失 1（非日志类级别为空）。
+      assert.deepEqual(valuesOf(level.structuredContent), [
+        [3, 2, false],
+        [4, 1, false],
+        [null, 1, true],
+      ]);
     } finally {
       server.kill();
     }

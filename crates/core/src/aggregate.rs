@@ -11,15 +11,18 @@ use serde_json::{json, Map, Value};
 use crate::crash::{KIND_ANR, KIND_JAVA, KIND_NATIVE, KIND_TOMBSTONE};
 use crate::error::{CoreError, CoreResult};
 use crate::result::ResultSet;
-use crate::sidecar::{CrashEntry, Payload};
+use crate::sidecar::{CrashEntry, DltMeta, Payload};
 
-/// 分布维度：固定四类。
+/// 分布维度：固定七类（通用四类 + DLT 头部三类）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dimension {
     Level,
     Tag,
     Pid,
     Minute,
+    Ecu,
+    Apid,
+    Type,
 }
 
 impl Dimension {
@@ -29,6 +32,9 @@ impl Dimension {
             "tag" => Some(Self::Tag),
             "pid" => Some(Self::Pid),
             "minute" => Some(Self::Minute),
+            "ecu" => Some(Self::Ecu),
+            "apid" => Some(Self::Apid),
+            "type" => Some(Self::Type),
             _ => None,
         }
     }
@@ -138,8 +144,48 @@ fn count(payload: &Payload, result: &ResultSet, dimension: Dimension) -> Distrib
                     .map(|minute| (json!(minute), counts[minute as usize])),
             );
         }
+        // DLT 头部三维度（来源标识 / 应用标识 / 消息类型）：与 tag 同型的字典
+        // 计数，缺失（无 DLT 元数据、id 缺失或越界）进独立缺失桶。
+        Dimension::Ecu => {
+            count_dlt_text(payload, result, |d| (&d.ecus, &d.ecu_ids), &mut items, &mut missing)
+        }
+        Dimension::Apid => {
+            count_dlt_text(payload, result, |d| (&d.apids, &d.apid_ids), &mut items, &mut missing)
+        }
+        Dimension::Type => {
+            count_dlt_text(payload, result, |d| (&d.types, &d.type_ids), &mut items, &mut missing)
+        }
     }
     Distribution { items, missing }
+}
+
+/// DLT 文本维度计数：按字典 id 计数后取回字典文本；非 DLT 源整体进缺失桶。
+fn count_dlt_text(
+    payload: &Payload,
+    result: &ResultSet,
+    columns: impl Fn(&DltMeta) -> (&Vec<String>, &Vec<i32>),
+    items: &mut Vec<(Value, u64)>,
+    missing: &mut u64,
+) {
+    let Some(dlt) = &payload.dlt else {
+        *missing += result.len() as u64;
+        return;
+    };
+    let (dict, ids) = columns(dlt);
+    let mut counts: HashMap<usize, u64> = HashMap::new();
+    for ord in 0..result.len() {
+        let id = ids[result.doc_row(ord) as usize];
+        if id < 0 || id as usize >= dict.len() {
+            *missing += 1;
+        } else {
+            *counts.entry(id as usize).or_default() += 1;
+        }
+    }
+    items.extend(
+        counts
+            .into_iter()
+            .map(|(id, count)| (Value::String(dict[id].clone()), count)),
+    );
 }
 
 /// 计数降序；同计数按取值升序（文本按 UTF-8 字节序）。
@@ -521,6 +567,92 @@ mod tests {
             aggregate(&payload, &result, "not json").unwrap_err(),
             "request",
         );
+    }
+
+    // ── DLT 头部三维度（ecu / apid / type） ──
+
+    /// 三行 DLT 行：ecu 两行 MOBI + 一行缺失；apid 三行各有归属；type 两行 log + 一行缺失。
+    fn dlt_payload() -> Payload {
+        let mut payload = payload_of(&[Row::default(), Row::default(), Row::default()]);
+        payload.dlt = Some(DltMeta {
+            ecus: vec!["MOBI".into()],
+            ecu_ids: vec![0, 0, -1],
+            apids: vec!["SENS".into(), "AJP8".into()],
+            apid_ids: vec![0, -1, 1],
+            types: vec!["log".into()],
+            type_ids: vec![0, 0, -1],
+            ..Default::default()
+        });
+        payload
+    }
+
+    #[test]
+    fn aggregate_ecu_distribution() {
+        let payload = dlt_payload();
+        let value = aggregate(&payload, &identity(&payload), r#"{"dimension":"ecu"}"#).unwrap();
+        let items = items_of(&value);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["value"], "MOBI");
+        assert_eq!(items[0]["count"], 2);
+        assert_eq!(items[1]["missing"], true);
+        assert_eq!(items[1]["count"], 1);
+        assert_eq!(value["totalDistinct"], 1);
+    }
+
+    #[test]
+    fn aggregate_apid_distribution() {
+        let payload = dlt_payload();
+        let value = aggregate(&payload, &identity(&payload), r#"{"dimension":"apid"}"#).unwrap();
+        let items = items_of(&value);
+        assert_eq!(items.len(), 3);
+        // 计数相同按取值升序（文本按 UTF-8 字节序）：AJP8 < SENS。
+        assert_eq!(items[0]["value"], "AJP8");
+        assert_eq!(items[0]["count"], 1);
+        assert_eq!(items[1]["value"], "SENS");
+        assert_eq!(items[1]["count"], 1);
+        assert_eq!(items[2]["missing"], true);
+        assert_eq!(items[2]["count"], 1);
+    }
+
+    #[test]
+    fn aggregate_type_distribution() {
+        let payload = dlt_payload();
+        let value = aggregate(&payload, &identity(&payload), r#"{"dimension":"type"}"#).unwrap();
+        let items = items_of(&value);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["value"], "log");
+        assert_eq!(items[0]["count"], 2);
+        assert_eq!(items[1]["missing"], true);
+        assert_eq!(items[1]["count"], 1);
+    }
+
+    #[test]
+    fn aggregate_dlt_dims_all_missing_for_plain_payload() {
+        // 非 DLT 源（payload 无 DLT 元数据）：三维度整体归缺失桶，不视为错误。
+        let payload = payload_of(&[Row::default(), Row::default()]);
+        for dimension in ["ecu", "apid", "type"] {
+            let request = format!(r#"{{"dimension":"{dimension}"}}"#);
+            let value = aggregate(&payload, &identity(&payload), &request).unwrap();
+            let items = items_of(&value);
+            assert_eq!(items.len(), 1, "dimension={dimension}");
+            assert_eq!(items[0]["missing"], true, "dimension={dimension}");
+            assert_eq!(items[0]["count"], 2, "dimension={dimension}");
+        }
+    }
+
+    #[test]
+    fn aggregate_dlt_dim_dict_out_of_range_is_missing() {
+        let mut payload = dlt_payload();
+        if let Some(dlt) = payload.dlt.as_mut() {
+            dlt.ecu_ids[0] = 99; // 字典越界同样计为缺失
+        }
+        let value = aggregate(&payload, &identity(&payload), r#"{"dimension":"ecu"}"#).unwrap();
+        let items = items_of(&value);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["value"], "MOBI");
+        assert_eq!(items[0]["count"], 1);
+        assert_eq!(items[1]["missing"], true);
+        assert_eq!(items[1]["count"], 2);
     }
 
     // ── 2.2 排序与截断 ──

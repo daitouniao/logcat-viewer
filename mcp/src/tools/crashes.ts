@@ -7,7 +7,7 @@
  */
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN } from '../logcore/crash-kind.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
@@ -110,7 +110,7 @@ export function createCrashesTool(manager: DocumentManager): {
     title: crashesToolTitle,
     description: crashesToolDescription,
     inputSchema: crashesInputSchema,
-    outputSchema: crashesOutputSchema,
+    outputSchema: withErrorEnvelope(crashesOutputSchema),
     async handle(args, ctx) {
       const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;

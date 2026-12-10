@@ -4,6 +4,7 @@
  * 本文件是 MCP 端对外行为契约的实现处：结果信封、错误信封、错误码命名族
  * 与契约版本标识都在此定义。工具层只负责产出业务数据，不自行拼装信封。
  */
+import { z } from 'zod';
 
 /**
  * 契约版本标识：语义化版本串；契约发生不向后兼容的变更时递增。
@@ -12,8 +13,11 @@
  * （不向后兼容变更；见 change `mcp-crash-kinds`）。
  * 0.3.0：打开行为接入文件代理分流，新增 `TOOL_PROXY_UNAVAILABLE` 错误码
  * （向后兼容的增量；见 change `next-file-proxy`）。
+ * 0.4.0：各工具出参模式由「仅成功形状」放宽为「成功形状或错误信封」的任一
+ * 匹配，错误结果的结构化内容自此符合声明模式（向后兼容的增量；见 change
+ * `mcp-blackbox-alignment`）。
  */
-export const CONTRACT_VERSION = '0.3.0';
+export const CONTRACT_VERSION = '0.4.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';
@@ -83,4 +87,35 @@ export function failureResult(code: ToolErrorCodeValue, message: string) {
     content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
     structuredContent: payload,
   };
+}
+
+// ── 错误信封模式（出参模式的失败分支）──
+
+/** 错误码取值集合：与上方 `ToolErrorCode` 的取值一一对应（zod 枚举需元组形态）。 */
+export const ToolErrorCodeValues = Object.values(ToolErrorCode) as [
+  ToolErrorCodeValue,
+  ...ToolErrorCodeValue[],
+];
+
+/**
+ * 错误信封形状：与 `failureResult` 的结构化内容一一对应。
+ *
+ * 错误码是调用方可按值分支的对外契约，故模式限定取值集合；描述为英文文本。
+ */
+export const errorEnvelopeSchema = z.object({
+  error: z.object({
+    code: z.enum(ToolErrorCodeValues),
+    message: z.string(),
+  }),
+});
+
+/**
+ * 工具出参模式的统一组合：成功形状 ∪ 错误信封的任一匹配。
+ *
+ * 全部工具共用此组合（单点派生，不逐工具复制）：失败返回体自此符合声明
+ * 模式，校验型客户端不再把工具失败误报为协议层错误。成功路径的校验语义
+ * 不变——成功输出仍按传入的成功形状逐字段校验。
+ */
+export function withErrorEnvelope(success: z.ZodType) {
+  return z.union([success, errorEnvelopeSchema]);
 }

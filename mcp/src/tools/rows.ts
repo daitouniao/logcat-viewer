@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN } from '../logcore/crash-kind.js';
 import { isEmptyCondition } from './filter-condition.js';
@@ -185,7 +185,7 @@ export function createRowsTool(manager: DocumentManager): {
     title: rowsToolTitle,
     description: rowsToolDescription,
     inputSchema: rowsInputSchema,
-    outputSchema: rowsOutputSchema,
+    outputSchema: withErrorEnvelope(rowsOutputSchema),
     async handle(args, ctx) {
       const start = typeof args['start'] === 'number' ? args['start'] : undefined;
       if (start === 0) {
