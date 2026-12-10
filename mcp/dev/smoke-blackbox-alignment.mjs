@@ -152,12 +152,9 @@ try {
 
   await send('tools/call', { name: 'list', arguments: { path: fixturePath } });
 
-  const badQuery = await send('tools/call', { name: 'search', arguments: { query: { msg: { values: ['x'], mode: 'regex' } } } });
+  const badQuery = await send('tools/call', { name: 'search', arguments: { query: { msg: { values: ['[unclosed'], mode: 'regex' } } } });
   // 非法 regex 由引擎拒绝：错误码 TOOL_FAILED。
-  check('search 非法 regex 返回错误信封（非协议错误）', isErrorEnvelope(badResult(badQuery)), JSON.stringify(badQuery.result?.structuredContent ?? {}));
-  function badResult(response) {
-    return response.result?.structuredContent;
-  }
+  check('search 非法 regex 返回错误信封（非协议错误）', isErrorEnvelope(badQuery.result?.structuredContent), JSON.stringify(badQuery.result?.structuredContent ?? {}));
 
   const emptyQuery = await send('tools/call', { name: 'search', arguments: { query: {} } });
   check('search 空 query 返回错误信封', isErrorEnvelope(emptyQuery.result?.structuredContent), JSON.stringify(emptyQuery.result?.structuredContent ?? {}));
