@@ -41,7 +41,7 @@
 - [x] 6.3 C# 与 Next 全量回归（dotnet test 主树口径），确认无新增失败
 - [x] 6.4 按 AGENTS.md §2.7 从 wt 部署：备份 `dist.bak-YYYYMMDD` → `npm run build` 同步 → 冒烟（工具清单齐全 + 新描述文案显式断言 + 错误路径返回体过出参模式断言 + SEP-2106 wrap 实证结论记录）；引擎改动同步 `vendor/logcore.dll` 并注明构建 profile
 - [ ] 6.5 建议用户以黑盒客户端对错误路径（非法 regex / 空 query / 越界 levels / 不存在路径 / anchor 越界 / rows start:0）复测，确认不再出现 -32602 且真实错误码可见（验收环节）
-- [ ] 6.6 全量 CI 同口径验证（cargo build + run-tests-en-us.sh），全绿后待 wt 合入
+- [x] 6.6 全量 CI 同口径验证（cargo build + run-tests-en-us.sh），全绿后待 wt 合入
 - [ ] 6.7 wt 合入主分支（`git merge wt/mcp-blackbox-alignment`），tasks 勾选及时提交
 
 ## Workflow follow-up
