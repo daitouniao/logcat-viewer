@@ -2813,6 +2813,48 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>复制成功：状态栏「已复制 N 行」（选中记录数，当前区域千分位）。</summary>
     public void ShowCopied(long rows) => SetStatus("Status.Copied", rows);
 
+    /// <summary>
+    /// 某维度的过滤收藏（最近在前）：设置层只读视图。
+    /// </summary>
+    public IReadOnlyList<string> FavoritesFor(FavoriteDimension dimension) =>
+        AppStorage.Settings.FavoritesFor(dimension);
+
+    /// <summary>
+    /// 收藏 / 取消收藏当前文本（spec 收藏与取消收藏）：空文本不可收藏，
+    /// 反馈走状态栏并标明所属维度。
+    /// </summary>
+    public bool ToggleFavorite(FavoriteDimension dimension, string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            SetStatus("Status.FavoriteEmpty");
+            return false;
+        }
+
+        var added = AppStorage.Settings.ToggleFavorite(dimension, text);
+        SetStatus(
+            added ? "Status.FavoriteAdded" : "Status.FavoriteRemoved",
+            FavoriteDimensionLabel(dimension),
+            text.Trim());
+        return added;
+    }
+
+    /// <summary>清空某维度的收藏（确认由调用方负责），反馈标明维度。</summary>
+    public void ClearFavorites(FavoriteDimension dimension)
+    {
+        AppStorage.Settings.ClearFavorites(dimension);
+        SetStatus("Status.FavoriteCleared", FavoriteDimensionLabel(dimension));
+    }
+
+    /// <summary>维度名（反馈与确认文案用）：复用既有列名文案。</summary>
+    public string FavoriteDimensionLabel(FavoriteDimension dimension) => dimension switch
+    {
+        FavoriteDimension.Tag => _loc["column.tag"],
+        FavoriteDimension.Message => _loc["column.message"],
+        FavoriteDimension.Apid => _loc["column.apid"],
+        _ => _loc["column.ctid"],
+    };
+
     /// <summary>选区内有页取数失败：整体失败，不写剪贴板。</summary>
     public void ShowCopyFetchFailed() => SetStatus("Status.CopyFetchFailed");
 

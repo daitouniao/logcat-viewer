@@ -1,5 +1,6 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Next.App.Services;
 
 namespace Next.App.Storage;
 
@@ -26,6 +27,18 @@ public sealed class NextSettings
 
     /// <summary>文件代理配置（本 change）；缺失或损坏按关闭处理。</summary>
     public FileProxySettings? FileProxy { get; set; }
+
+    /// <summary>过滤收藏节（design D1）：四个维度各一个字符串数组，最近在前。</summary>
+    public FavoriteSettings? Favorites { get; set; }
+}
+
+/// <summary>过滤收藏节：Tag / 正文 / APID / CTID 各一个字符串数组。</summary>
+public sealed class FavoriteSettings
+{
+    public List<string>? Tag { get; set; }
+    public List<string>? Message { get; set; }
+    public List<string>? Apid { get; set; }
+    public List<string>? Ctid { get; set; }
 }
 
 /// <summary>文件代理设置节：模式原样持久化，取值语义由文件代理契约解析。</summary>
@@ -57,6 +70,9 @@ sealed class SettingsFile
     public JsonElement? ColumnWidths { get; set; }
     public JsonElement? ColumnWidthsByFormat { get; set; }
     public JsonElement? FileProxy { get; set; }
+
+    /// <summary>收藏节按原始 JSON 读：逐维度逐条校验，坏条目只丢自身（design D3）。</summary>
+    public JsonElement? Favorites { get; set; }
 }
 
 public interface INextSettingsStore
@@ -106,6 +122,7 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 ColumnWidths = ReadColumnWidths(file.ColumnWidths),
                 ColumnWidthsByFormat = ReadColumnWidthsByFormat(file.ColumnWidthsByFormat),
                 FileProxy = ReadFileProxy(file.FileProxy),
+                Favorites = ReadFavorites(file.Favorites),
             };
         }
         catch (Exception)
@@ -126,6 +143,10 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
         if (WriteFileProxy(settings.FileProxy) is { Count: > 0 } proxy)
         {
             toWrite["FileProxy"] = proxy;
+        }
+        if (WriteFavorites(settings.Favorites) is { Count: > 0 } favorites)
+        {
+            toWrite["Favorites"] = favorites;
         }
         // 旧版全局列宽键不再回写（只读迁移源，本 change D2）；按源格式分套写入
         if (settings.ColumnWidthsByFormat is { Count: > 0 } byFormat)
@@ -248,6 +269,64 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
         if (proxy.LaunchFile is not null) section["LaunchFile"] = proxy.LaunchFile;
         if (proxy.LaunchArgs is not null) section["LaunchArgs"] = proxy.LaunchArgs;
         if (proxy.LaunchTimeoutMs is not null) section["LaunchTimeoutMs"] = proxy.LaunchTimeoutMs;
+        return section;
+    }
+
+    /// <summary>
+    /// 收藏节按原始 JSON 逐维度逐条读（design D3）：节形状不符整节作废；
+    /// 单个维度键非数组只作废该维度，其余维度照常；数组内非文本与空白条目丢弃。
+    /// </summary>
+    static FavoriteSettings ReadFavorites(JsonElement? raw)
+    {
+        var favorites = new FavoriteSettings
+        {
+            Tag = ReadFavoriteList(raw, "Tag"),
+            Message = ReadFavoriteList(raw, "Message"),
+            Apid = ReadFavoriteList(raw, "Apid"),
+            Ctid = ReadFavoriteList(raw, "Ctid"),
+        };
+        return favorites;
+    }
+
+    /// <summary>单个维度的收藏数组读：非数组时该维度按空列表处理（不影响其它维度）。</summary>
+    static List<string> ReadFavoriteList(JsonElement? raw, string dimension)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj
+            || !obj.TryGetProperty(dimension, out var array)
+            || array.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var values = new List<string>();
+        foreach (var item in array.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                continue;   // 非文本条目丢弃（不拖垮其余条目）
+            }
+            var text = item.GetString();
+            if (text is null)
+            {
+                continue;
+            }
+            values.Add(text);
+        }
+        return FilterFavorites.Normalize(values).ToList();
+    }
+
+    /// <summary>收藏节写出：只写已识别的维度键，空列表不落键。</summary>
+    static Dictionary<string, object?> WriteFavorites(FavoriteSettings? favorites)
+    {
+        var section = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (favorites is null)
+        {
+            return section;
+        }
+        if (favorites.Tag is { Count: > 0 } tag) section["Tag"] = tag;
+        if (favorites.Message is { Count: > 0 } message) section["Message"] = message;
+        if (favorites.Apid is { Count: > 0 } apid) section["Apid"] = apid;
+        if (favorites.Ctid is { Count: > 0 } ctid) section["Ctid"] = ctid;
         return section;
     }
 
