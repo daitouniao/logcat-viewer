@@ -276,7 +276,7 @@ describe('自述工具', () => {
       'transport',
     ]);
     assert.equal(output.serverVersion, '0.0.0-test');
-    assert.equal(output.contractVersion, '0.3.0');
+    assert.equal(output.contractVersion, '0.4.0');
     assert.equal(output.transport, 'stdio');
     assert.equal(
       output.protocolVersion,

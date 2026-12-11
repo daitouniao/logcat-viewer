@@ -201,6 +201,14 @@ async function waitForProgress(server: ServerProcess, token: string, timeoutMs =
 // ── list tool（契约 + 降级前置） ──
 
 describe('list tool', () => {
+  it('描述披露失败口径：文件缺失、非日志格式与无驻留文档的错误码（mcp-blackbox-alignment）', async () => {
+    const { listToolDescription } = await import('../src/tools/list.js');
+    assert.match(listToolDescription, /TOOL_FILE_NOT_FOUND/);
+    assert.match(listToolDescription, /TOOL_FORMAT_UNSUPPORTED/);
+    assert.match(listToolDescription, /TOOL_DOC_NOT_FOUND/);
+    assert.match(listToolDescription, /not a supported log format/);
+  });
+
   it('缺少路径返回 TOOL_PATH_REQUIRED，不触碰引擎', async () => {
     const server = startServer();
     try {

@@ -198,6 +198,29 @@ describe('描述披露：取值域与文档标识语义', () => {
     assert.match(searchToolDescription, /every valid level \(1–7\) is likewise treated as no condition/);
   });
 
+  it('search 首句即披露 msg 只扫消息体、搜 tag 用 tags（mcp-blackbox-alignment）', () => {
+    // 首句醒目位置：IMPORTANT 前置，两轮黑盒均在此踩坑。
+    assert.match(
+      searchToolDescription,
+      /^Query log rows matching a filter in the open document\. IMPORTANT: "msg" matches the /,
+    );
+    assert.match(searchToolDescription, /yields 0 hits/);
+    assert.match(searchToolDescription, /"tags"[\s\S]*?instead\./);
+  });
+
+  it('search 披露 ecus 为存储头 ECU、tag 列为 APID/CTID 复合（ecus 与 apids 语义区分）', () => {
+    assert.match(searchToolDescription, /storage-header ECU id/);
+    assert.match(searchToolDescription, /"apids"\/"ctids"/);
+    assert.match(searchToolDescription, /composite "APID\/CTID"/);
+  });
+
+  it('search 披露 timeRange 按存储时间填写、不做时区换算（DLT 与文件名时区差异）', () => {
+    assert.match(searchToolDescription, /no timezone conversion/);
+    assert.match(searchToolDescription, /stored-time form/);
+    assert.match(searchToolDescription, /differ from the/);
+    assert.match(searchToolDescription, /file name's local time/);
+  });
+
   it('四个工具的描述均披露 timeRange 口径（端点格式、闭区间与至少一端）', () => {
     for (const description of [
       searchToolDescription,

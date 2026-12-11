@@ -1,7 +1,13 @@
 import { Server } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
-import { failureResult, successResult, ToolErrorCode } from './contract.js';
+import {
+  errorEnvelopeSchema,
+  failureResult,
+  successResult,
+  ToolErrorCode,
+  withErrorEnvelope,
+} from './contract.js';
 import { reportDiagnostic } from './diagnostics.js';
 import { DocumentManager } from './docs/manager.js';
 import { LogcoreEngine } from './logcore/engine.js';
@@ -70,7 +76,7 @@ function createInfoTool(server: Server, serverVersion: string): ToolDefinition {
     title: infoToolTitle,
     description: infoToolDescription,
     inputSchema: infoInputSchema,
-    outputSchema: infoOutputSchema,
+    outputSchema: withErrorEnvelope(infoOutputSchema),
     handle: () =>
       buildInfoOutput({
         serverVersion,
@@ -102,19 +108,32 @@ function toInputJsonSchema(schema: z.ZodType): InputJsonSchema {
 /**
  * 把工具出参模式转成协议要求的 JSON Schema。
  *
- * 与入参模式的转换同构（同一 `z.toJSONSchema` 路径 + 「根必须为对象」断言），
- * 复用工具定义里已持有的出参模式对象，不引入第二套模式来源——避免「列举时
- * 给客户端看的形状」与「调用时校验用的形状」漂移。
+ * 与入参模式的转换同构（同一 `z.toJSONSchema` 路径 + 「根必须描述对象形状」
+ * 断言），复用工具定义里已持有的出参模式对象，不引入第二套模式来源——避免
+ * 「列举时给客户端看的形状」与「调用时校验用的形状」漂移。
+ *
+ * 出参模式自 0.4.0 起允许「成功形状 ∪ 错误信封」的任一匹配：zod union 序列化
+ * 根为 anyOf 而非对象，此处补对象根类型并校验任一匹配的各分支均为对象——
+ * 既满足协议「出参模式描述对象形状」的要求，又让新 era 客户端直接拿到精确
+ * 声明，不触发 SDK 对非对象根的旧 era 声明包装（SEP-2106）。
  *
  * 转换失败属编程错误，直接抛出而非静默跳过该工具：工具条目缺出参模式会让
  * 客户端拿到残缺的声明面，静默降级比整体失败更难排查。
  */
 function toOutputJsonSchema(schema: z.ZodType): OutputJsonSchema {
   const json = z.toJSONSchema(schema) as { [key: string]: unknown; type?: string };
-  if (json.type !== 'object') {
+  if (json.type === 'object') {
+    return { ...json, type: 'object' };
+  }
+  const branches = (json as { anyOf?: unknown[] }).anyOf;
+  if (
+    !Array.isArray(branches) ||
+    branches.length === 0 ||
+    branches.some((branch) => (branch as { type?: string }).type !== 'object')
+  ) {
     throw new Error('Tool output schema must describe an object');
   }
-  return { ...json, type: 'object' };
+  return { ...json, type: 'object' as const };
 }
 
 /**
@@ -220,10 +239,20 @@ export function createServerWithTools(
     } catch (error) {
       // 带码失败（ToolError）原样进错误信封；其余异常归泛 TOOL_FAILED，
       // 不向外泄漏服务端内部细节。
-      if (error instanceof ToolError) {
-        return failureResult(error.code, error.message);
+      const envelope =
+        error instanceof ToolError
+          ? failureResult(error.code, error.message)
+          : failureResult(ToolErrorCode.Failed, `Tool failed: ${name}`);
+      // 防御性自校验：错误信封形状须与声明模式一致（spec：失败返回体符合
+      // 出参模式）。漂移属编程错误，照常返回信封让调用方拿到失败原因，
+      // 同时向标准错误报告以暴露漂移。
+      const drift = errorEnvelopeSchema.safeParse(envelope.structuredContent);
+      if (!drift.success) {
+        reportDiagnostic(
+          `error envelope drifted from its schema for tool ${name}: ${drift.error.message}`,
+        );
       }
-      return failureResult(ToolErrorCode.Failed, `Tool failed: ${name}`);
+      return envelope;
     }
 
     const validated = tool.outputSchema.safeParse(output);

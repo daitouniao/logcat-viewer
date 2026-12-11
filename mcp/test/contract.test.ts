@@ -14,10 +14,13 @@ import { z } from 'zod';
 
 import {
   CONTRACT_VERSION,
+  errorEnvelopeSchema,
   failureResult,
   successResult,
   ToolErrorCode,
+  ToolErrorCodeValues,
   TRANSPORT,
+  withErrorEnvelope,
 } from '../src/contract.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -135,7 +138,72 @@ describe('契约常量', () => {
     assert.match(CONTRACT_VERSION, /^\d+\.\d+\.\d+$/);
   });
 
+  it('契约版本随出参模式放宽递增至 0.4.0', () => {
+    assert.equal(CONTRACT_VERSION, '0.4.0');
+  });
+
   it('传输形态标识为标准输入输出', () => {
     assert.equal(TRANSPORT, 'stdio');
+  });
+});
+
+describe('错误信封纳入出参模式', () => {
+  it('failureResult 产出过错误信封模式', () => {
+    for (const code of ToolErrorCodeValues) {
+      const result = failureResult(code, `boom: ${code}`);
+      const parsed = errorEnvelopeSchema.safeParse(result.structuredContent);
+      assert.ok(parsed.success, `${code} 的信封不符错误信封模式`);
+      if (parsed.success) {
+        assert.equal(parsed.data.error.code, code);
+      }
+    }
+  });
+
+  it('错误信封模式拒绝未知错误码与非对象载荷', () => {
+    assert.equal(errorEnvelopeSchema.safeParse({ error: { code: 'TOOL_NOPE', message: 'x' } }).success, false);
+    assert.equal(errorEnvelopeSchema.safeParse({ error: { code: 'TOOL_FAILED' } }).success, false);
+    assert.equal(errorEnvelopeSchema.safeParse('not-an-object').success, false);
+  });
+
+  it('组合模式同时接受成功形状与错误信封', () => {
+    const schema = withErrorEnvelope(z.object({ count: z.number() }));
+    assert.ok(schema.safeParse({ count: 1 }).success, '成功输出被组合模式拒绝');
+    assert.ok(
+      schema.safeParse({ error: { code: 'TOOL_FAILED', message: 'x' } }).success,
+      '错误信封被组合模式拒绝',
+    );
+    assert.equal(schema.safeParse({ count: 'nope' }).success, false);
+    assert.equal(schema.safeParse({}).success, false);
+  });
+
+  it('全部工具出参模式均接受错误信封（单点组合的清单核对）', async () => {
+    const { contextOutputSchema } = await import('../src/tools/context.js');
+    const { crashesOutputSchema } = await import('../src/tools/crashes.js');
+    const { exportOutputSchema } = await import('../src/tools/export.js');
+    const { infoOutputSchema } = await import('../src/tools/info.js');
+    const { listOutputSchema } = await import('../src/tools/list.js');
+    const { marksOutputSchema } = await import('../src/tools/marks.js');
+    const { rowsOutputSchema } = await import('../src/tools/rows.js');
+    const { searchOutputSchema } = await import('../src/tools/search.js');
+    const { summarizeOutputSchema } = await import('../src/tools/summarize.js');
+
+    const envelope = { error: { code: 'TOOL_DOC_NOT_FOUND', message: 'no doc' } };
+    const schemas: Array<[string, z.ZodType]> = [
+      ['context', contextOutputSchema],
+      ['crashes', crashesOutputSchema],
+      ['export', exportOutputSchema],
+      ['info', infoOutputSchema],
+      ['list', listOutputSchema],
+      ['marks', marksOutputSchema],
+      ['rows', rowsOutputSchema],
+      ['search', searchOutputSchema],
+      ['summarize', summarizeOutputSchema],
+    ];
+    for (const [name, schema] of schemas) {
+      assert.ok(
+        withErrorEnvelope(schema).safeParse(envelope).success,
+        `${name} 的出参模式不接受错误信封`,
+      );
+    }
   });
 });

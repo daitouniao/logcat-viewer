@@ -702,7 +702,7 @@ export class LogcoreBinding {
   /**
    * 分布聚合：请求 JSON 文本 → 响应 JSON 值。
    *
-   * 引擎侧契约（logcore/aggregation）：请求 `{"dimension":"level|tag|pid|minute",
+   * 引擎侧契约（logcore/aggregation）：请求 `{"dimension":"level|tag|pid|minute|ecu|apid|type",
    * "topN":N}`，响应 `{"items":[...],"totalDistinct":N,"truncated":bool}`。
    * 仅文件源查询可用；符号缺失或调用失败按带码失败上抛。
    */

@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import type { DocMeta, DocumentManager, ExplicitEncoding, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
@@ -86,7 +86,11 @@ export const listToolDescription =
   'Chinese text is returned readable instead of garbled. To override detection, pass ' +
   '"encoding" ("Utf8", "Gbk", "Utf16Le" or "Utf16Be"); when omitted the engine detects ' +
   'the encoding automatically. Explicit ' +
-  'encoding requires an engine that supports it. Binary files are rejected. The "format" ' +
+  'encoding requires an engine that supports it. Binary files are rejected. Failure codes: ' +
+  'a path that does not exist (or cannot be read) fails with TOOL_FILE_NOT_FOUND; a readable ' +
+  'file that is not a supported log format (e.g. a binary such as an mp4) fails with ' +
+  'TOOL_FORMAT_UNSUPPORTED; omitting "path" with no open document fails with ' +
+  'TOOL_DOC_NOT_FOUND. The "format" ' +
   'field identifies the source format ("Logcat", "Dlt", ...) and "columns" is the ordered ' +
   'declared column set (each entry carries "id", "labelKey" and "width") — use the column ' +
   'ids to build query and export conditions; "loadMode" is "OneShot" or "Progressive", and ' +
@@ -144,7 +148,7 @@ export function createListTool(manager: DocumentManager): {
     title: listToolTitle,
     description: listToolDescription,
     inputSchema: listInputSchema,
-    outputSchema: listOutputSchema,
+    outputSchema: withErrorEnvelope(listOutputSchema),
     async handle(args, ctx) {
       // schema 已把 path 校验为 string | undefined（null 在校验层拒绝），此处断言收窄。
       const path = args['path'] as string | undefined;

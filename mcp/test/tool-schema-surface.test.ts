@@ -2,8 +2,12 @@
  * 声明面（tools/list 的出参模式、入参属性描述、未知键拒绝）的契约测试。
  *
  * 覆盖：
- * - 列举结果携带出参模式，根为对象类型，且与该工具声明的出参模式同源；
- * - 实际返回字段集 ⊆ 出参模式顶层属性集（条件性字段允许「模式有而结果无」）；
+ * - 列举结果携带出参模式，根为对象类型（任一匹配根下各分支均为对象），
+ *   且与该工具声明的出参模式同源；
+ * - 出参模式任一匹配含成功形状分支与错误信封分支，失败返回体过声明模式
+ *   （mcp-blackbox-alignment：错误信封纳入出参模式）；
+ * - 实际返回字段集 ⊆ 出参模式成功分支顶层属性集（条件性字段允许「模式有而
+ *   结果无」）；
  * - 入参模式的每个属性携带非空描述；
  * - 全部已注册工具拒绝未声明入参键，错误码 TOOL_FAILED 且描述含键名；
  * - 出参模式转换失败时列举整体失败，而非静默跳过该工具。
@@ -20,6 +24,7 @@ import { after, before, describe, it } from 'node:test';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
+import { withErrorEnvelope } from '../src/contract.js';
 import { createServer, createServerWithTools } from '../src/server.js';
 import { contextInputSchema } from '../src/tools/context.js';
 import { contextOutputSchema } from '../src/tools/context.js';
@@ -101,6 +106,28 @@ interface JsonSchema {
   type?: string;
   properties?: Record<string, { description?: string }>;
   additionalProperties?: unknown;
+  anyOf?: JsonSchema[];
+}
+
+/**
+ * 任一匹配根下取「成功形状」分支（不含 error 属性的对象分支）。
+ *
+ * 出参模式自 0.4.0 起为「成功形状 ∪ 错误信封」；无任一匹配（直根对象）时
+ * 原样返回，兼容直根断言。
+ */
+function successBranch(schema: JsonSchema): JsonSchema {
+  const branches = schema.anyOf;
+  if (!Array.isArray(branches)) return schema;
+  const success = branches.find((branch) => !(branch.properties && 'error' in branch.properties));
+  assert.ok(success, '出参模式任一匹配缺成功形状分支');
+  return success;
+}
+
+/** 任一匹配根下取「错误信封」分支；无任一匹配时返回 null。 */
+function errorBranch(schema: JsonSchema): JsonSchema | null {
+  const branches = schema.anyOf;
+  if (!Array.isArray(branches)) return null;
+  return branches.find((branch) => branch.properties && 'error' in branch.properties) ?? null;
 }
 
 interface ListedTool {
@@ -172,24 +199,34 @@ async function callTool(
 }
 
 describe('列举返回出参模式', () => {
-  it('每个已注册工具条目含根为对象的出参模式', async () => {
+  it('每个已注册工具条目含根为对象的出参模式，任一匹配含成功与错误两分支', async () => {
     const tools = await listTools();
 
     assert.deepEqual(tools.map((tool) => tool.name).sort(), REGISTERED_TOOLS);
     for (const tool of tools) {
       assert.ok(tool.outputSchema, `${tool.name} 缺出参模式`);
       assert.equal(tool.outputSchema.type, 'object');
-      assert.ok(tool.outputSchema.properties, `${tool.name} 的出参模式缺顶层属性集`);
-      assert.ok(Object.keys(tool.outputSchema.properties).length > 0);
+      const success = successBranch(tool.outputSchema);
+      assert.ok(success.properties, `${tool.name} 的出参模式成功分支缺顶层属性集`);
+      assert.ok(Object.keys(success.properties).length > 0);
+      const error = errorBranch(tool.outputSchema);
+      assert.ok(error, `${tool.name} 的出参模式缺错误信封分支`);
+      assert.ok(error.properties && 'error' in error.properties, `${tool.name} 的错误信封分支缺 error 属性`);
     }
   });
 
-  it('列举的出参模式与该工具声明的出参模式同源', async () => {
+  it('列举的出参模式与该工具声明的出参模式同源（成功形状 ∪ 错误信封）', async () => {
     const tools = await listTools();
 
     for (const tool of tools) {
-      const declared = z.toJSONSchema(DECLARED_OUTPUT_SCHEMAS[tool.name] as z.ZodType) as JsonSchema;
-      assert.deepEqual(tool.outputSchema, declared, `${tool.name} 的出参模式与声明不一致`);
+      const declared = z.toJSONSchema(
+        withErrorEnvelope(DECLARED_OUTPUT_SCHEMAS[tool.name] as z.ZodType),
+      ) as JsonSchema;
+      assert.deepEqual(
+        tool.outputSchema,
+        { ...declared, type: 'object' },
+        `${tool.name} 的出参模式与声明不一致`,
+      );
     }
   });
 
@@ -199,7 +236,7 @@ describe('列举返回出参模式', () => {
     const context = tools.find((tool) => tool.name === 'context');
 
     for (const tool of [rows, context]) {
-      const rowSchema = tool?.outputSchema.properties?.['rows'];
+      const rowSchema = successBranch(tool?.outputSchema ?? {}).properties?.['rows'];
       assert.ok(rowSchema, `${tool?.name} 的出参模式缺 rows 属性`);
       const items = (rowSchema as unknown as { items?: JsonSchema }).items;
       assert.ok(items, `${tool?.name} 的行记录模式缺 items`);
@@ -275,6 +312,13 @@ describe('未知入参键的拒绝', () => {
       );
       // 不产生部分结果：错误信封只含 error 一项。
       assert.deepEqual(Object.keys(result.structuredContent), ['error']);
+      // 失败返回体符合该工具声明的出参模式（mcp-blackbox-alignment：错误信封
+      // 纳入出参模式；校验型客户端以此为准，不再把失败误报为协议层错误）。
+      const declared = DECLARED_OUTPUT_SCHEMAS[name];
+      assert.ok(
+        withErrorEnvelope(declared as z.ZodType).safeParse(result.structuredContent).success,
+        `${name} 的错误返回体不符合其声明的出参模式`,
+      );
     }
     await client.close();
   });
@@ -369,7 +413,7 @@ describe('实际返回字段集 ⊆ 出参模式顶层属性集（引擎端到�
         const result = (response.result ?? {}) as ToolResult;
         assert.notEqual(result.isError, true, `${item.tool} 调用失败：${JSON.stringify(result.structuredContent)}`);
 
-        const declared = Object.keys(schemaOf(item.tool).properties ?? {});
+        const declared = Object.keys(successBranch(schemaOf(item.tool)).properties ?? {});
         const actual = Object.keys(result.structuredContent);
         for (const field of actual) {
           assert.ok(declared.includes(field), `${item.tool} 的实际返回字段 ${field} 未被出参模式覆盖`);
@@ -399,6 +443,12 @@ describe('实际返回字段集 ⊆ 出参模式顶层属性集（引擎端到�
       assert.equal(result.structuredContent.error?.code, 'TOOL_FAILED');
       // 不返回部分结果：错误信封只含 error 一项，不含 count 等计数字段。
       assert.deepEqual(Object.keys(result.structuredContent), ['error']);
+      // 失败返回体过该工具声明的出参模式（错误信封纳入出参模式的行为级核对）。
+      assert.ok(
+        withErrorEnvelope(searchOutputSchema as z.ZodType).safeParse(result.structuredContent)
+          .success,
+        'search 的错误返回体不符合其声明的出参模式',
+      );
     } finally {
       server.kill();
     }

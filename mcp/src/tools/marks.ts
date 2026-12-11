@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
@@ -74,7 +74,7 @@ export function createMarksTool(manager: DocumentManager): {
     title: marksToolTitle,
     description: marksToolDescription,
     inputSchema: marksInputSchema,
-    outputSchema: marksOutputSchema,
+    outputSchema: withErrorEnvelope(marksOutputSchema),
     async handle(args, ctx) {
       const action = args['action'] as 'mark' | 'unmark' | 'clear' | 'next' | 'prev';
       const openCtx: OpenContext = { signal: ctx.signal };

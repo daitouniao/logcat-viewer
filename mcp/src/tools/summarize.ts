@@ -6,7 +6,7 @@
  */
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { isEmptyCondition } from './filter-condition.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
@@ -15,8 +15,19 @@ import type { ToolContext } from '../tool-context.js';
 /** 分布取值上限（缺省 100、上限 1000，超限按参数错误拒绝）。 */
 export const MAX_DISTRIBUTION_ITEMS = 1000;
 
-/** 聚合维度（与引擎维度同名）：级别 / 标签 / 进程标识 / 分钟。 */
-export const AGGREGATE_DIMENSIONS = ['level', 'tag', 'pid', 'minute'] as const;
+/**
+ * 聚合维度（与引擎维度同名）：级别 / 标签 / 进程标识 / 分钟，及 DLT 头部三维度
+ * 来源标识（ECU）/ 应用标识（APID）/ 消息类型。
+ */
+export const AGGREGATE_DIMENSIONS = [
+  'level',
+  'tag',
+  'pid',
+  'minute',
+  'ecu',
+  'apid',
+  'type',
+] as const;
 
 export const summarizeOutputSchema = z.object({
   /** 分布计数项（按计数降序；「元数据缺失」项独立保留在末位）。 */
@@ -45,11 +56,12 @@ export const summarizeInputSchema = z
   .object({
     /** 文档标识；缺省作用于当前驻留文档。 */
     doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
-    /** 聚合维度（必填）：级别 / 标签 / 进程标识 / 分钟。 */
+    /** 聚合维度（必填）：级别 / 标签 / 进程标识 / 分钟，及 DLT 的 ecu / apid / type。 */
     groupBy: z
       .enum(AGGREGATE_DIMENSIONS)
       .describe(
-        '聚合维度（必填）：level 级别 / tag 标签 / pid 进程标识 / minute 分钟（小时内分钟 0–59）',
+        '聚合维度（必填）：level 级别 / tag 标签 / pid 进程标识 / minute 分钟（小时内分钟 0–59）；' +
+          'ecu 来源标识（存储头 ECU）/ apid 应用标识 / type 消息类型（仅 DLT 文档有值，其余文档归缺失项）',
       ),
     /** 取值上限；缺省 100，上限 1000，超限按参数错误拒绝。 */
     topN: z
@@ -77,19 +89,24 @@ export const summarizeToolTitle = 'Summarize the open log by dimension';
 export const summarizeToolDescription =
   'Summarize the open document by one dimension — "what the distribution is". ' +
   'Returns the row counts per value of the requested dimension ("groupBy": ' +
-  '"level", "tag", "pid" or "minute" — minute is the minute within the hour, ' +
-  '0–59), sorted by count descending, together with "totalDistinct" (the ' +
+  '"level", "tag", "pid", "minute" (minute within the hour, 0–59), or, for DLT ' +
+  'documents, "ecu" (storage-header ECU id), "apid" (application id) or "type" ' +
+  '(message type)), sorted by count descending, together with "totalDistinct" (the ' +
   'number of distinct values before truncation), a "truncated" flag, the ' +
   'number of rows covered ("hitCount") and the elapsed time. Rows whose ' +
   'value for that dimension is unavailable (unknown level or process id, ' +
-  'missing tag, unknown timestamp) are reported as a separate ' +
+  'missing tag, unknown timestamp; or any of the DLT dimensions on a non-DLT ' +
+  'document) are reported as a separate ' +
   '"missing" item instead of being folded into any value, so the counts add ' +
   'up to the number of covered rows. The optional "doc" names the document ' +
   'to summarize — it defaults to the currently open document, and an ' +
   'identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
   'The optional "filter" takes the same column-keyed object as the "search" ' +
   'tool\'s "query" (including the "timeRange" interval condition ' +
-  '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval) and is applied ' +
+  '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval on the row ' +
+  'timestamps; timestamps are shown as stored in the source with no timezone ' +
+  'conversion, so "timeRange" endpoints must be filled in that same stored-time ' +
+  'form, which for DLT documents may differ from the file name\'s local time) and is applied ' +
   'before aggregating, so the counts then ' +
   'describe the matching rows only; a filter with no valid condition is ' +
   'rejected with TOOL_FAILED rather than silently meaning "no filter" — a "timeRange" ' +
@@ -113,7 +130,7 @@ export function createSummarizeTool(manager: DocumentManager): {
     title: summarizeToolTitle,
     description: summarizeToolDescription,
     inputSchema: summarizeInputSchema,
-    outputSchema: summarizeOutputSchema,
+    outputSchema: withErrorEnvelope(summarizeOutputSchema),
     async handle(args, ctx) {
       const filter = (args['filter'] ?? undefined) as Record<string, unknown> | undefined;
       if (filter !== undefined && isEmptyCondition(filter)) {

@@ -101,7 +101,7 @@ describe('宿主与引擎不同代', () => {
     assert.equal(info.error, undefined);
     const output = (info.result as { structuredContent: Record<string, unknown> }).structuredContent;
     assert.equal(output.transport, 'stdio');
-    assert.equal(output.contractVersion, '0.3.0');
+    assert.equal(output.contractVersion, '0.4.0');
     assert.equal(output.serverVersion, '0.0.0-test');
     assert.ok(typeof output.protocolVersion === 'string');
     assert.ok(output.capabilities !== undefined);

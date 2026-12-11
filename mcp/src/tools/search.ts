@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { ToolErrorCode } from '../contract.js';
+import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { isEmptyCondition } from './filter-condition.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
@@ -54,17 +54,18 @@ export const searchInputSchema = z
 export const searchToolTitle = 'Query and locate matching log rows';
 
 export const searchToolDescription =
-  'Query log rows matching a filter in the open document. The optional "doc" names the ' +
+  'Query log rows matching a filter in the open document. IMPORTANT: "msg" matches the ' +
+  'message body column ONLY — text that appears only in a log tag (e.g. searching a ' +
+  'tag name like "hwcomposer" with "msg") yields 0 hits; search tags with the "tags" ' +
+  'condition instead. The optional "doc" names the ' +
   'document to query — it defaults to the currently open document, and an identifier that ' +
   'matches no open document fails with TOOL_DOC_NOT_FOUND. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
   '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
   '"op" combines multiple values within the column; "case" defaults to false, i.e. ' +
-  'matching is case-insensitive by default). NOTE: "msg" matches the message body ' +
-  'column ONLY — the tag column is NOT scanned, so text that appears only in a log tag ' +
-  '(e.g. searching a tag name with "msg") yields 0 hits; search tags with the "tags" ' +
-  'condition instead; "tags" — same shape with ' +
+  'matching is case-insensitive by default; "msg" matches the message body column ' +
+  'ONLY — the tag column is NOT scanned); "tags" — same shape with ' +
   '"match":"exact"|"substring" instead of "mode"; "pids"/"tids" — {"values":[numbers],' +
   '"exclude":bool}; "levels"/"minutes"/"crashKinds" — plain numeric arrays, e.g. ' +
   '{"levels":[3]} or {"crashKinds":[0]}; the valid values are levels 1–7, minutes 0–59 ' +
@@ -72,7 +73,11 @@ export const searchToolDescription =
   '"crashKinds" accepts 0 (Java), 1 (Native), ' +
   '2 (ANR), 3 (Tombstone) and matches only rows carrying one of those crash categories ' +
   '(an empty array is treated as absent); DLT dimensions: "ecus"/"types"/"subtypes"/' +
-  '"apids"/"ctids" — same shape as "tags" ("match":"exact"|"substring"); "sessions"/' +
+  '"apids"/"ctids" — same shape as "tags" ("match":"exact"|"substring"). Note that for ' +
+  'DLT rows the "ecus" dimension is the storage-header ECU id (often one constant value ' +
+  'per file), while the application/context ids that look like tag names live in ' +
+  '"apids"/"ctids" — filter by "apids" for those; the tag column of a DLT row is the ' +
+  'composite "APID/CTID" string; "sessions"/' +
   '"messageCounters"/"noars" — {"values":[numbers],"exclude":bool} with sessions ' +
   '0–4294967295 and messageCounters / noars 0–255 (out-of-range values are rejected); a row ' +
   'missing a DLT field does not match a positive DLT condition and is kept when that ' +
@@ -80,7 +85,11 @@ export const searchToolDescription =
   '"timeRange" — {"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"}: a closed interval on the ' +
   'row timestamps with both endpoints optional but at least one required; the format is ' +
   'month-day hours:minutes:seconds, endpoint validation (format, ordering) is done by the ' +
-  'engine and invalid or reversed intervals are rejected as errors; a time range with at ' +
+  'engine and invalid or reversed intervals are rejected as errors; timestamps are shown ' +
+  'as stored in the source with no timezone conversion, so endpoints must be filled in ' +
+  'that same stored-time form (for DLT documents the stored time may differ from the ' +
+  'file name\'s local time — e.g. a file named by 10:47 local time may store 02:47); a ' +
+  'time range with at ' +
   'least one non-empty endpoint counts as a valid condition on its own; ' +
   '"markedOnly" — boolean; true matches rows ' +
   'marked in the document (marks restored at ' +
@@ -112,7 +121,7 @@ export function createSearchTool(manager: DocumentManager): {
     title: searchToolTitle,
     description: searchToolDescription,
     inputSchema: searchInputSchema,
-    outputSchema: searchOutputSchema,
+    outputSchema: withErrorEnvelope(searchOutputSchema),
     async handle(args, ctx) {
       const query = args['query'] as Record<string, unknown>;
       if (isEmptyCondition(query)) {
