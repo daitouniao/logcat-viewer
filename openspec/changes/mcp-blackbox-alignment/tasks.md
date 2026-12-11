@@ -26,13 +26,13 @@
 ## 4. 对外描述面修正（mcp）
 
 - [x] 4.1 search 描述：首句前置「msg 只扫消息体、搜 tag 用 tags 条件」；补 ecus（存储头 ECU）与 apids / ctids（扩展头标识）语义区分句、tag 列为 APID/CTID 复合值说明
-- [ ] 4.2 search / summarize 描述：补 DLT 时间基准句（timeRange 按行内时间填写，存储头时间不做时区换算）；list 与 info 描述核对「不存在的路径 / 非文本文件 / 契约信息」等口径句已明示（缺则补）
-- [ ] 4.3 描述断言测试同步更新：上述文案改动逐一以显式断言固化（沿 mcp-tool-docs-sync 口径），`test/tool-schema-surface.test.ts` 覆盖新枚举与新描述句
+- [x] 4.2 search / summarize 描述：补 DLT 时间基准句（timeRange 按行内时间填写，存储头时间不做时区换算）；list 与 info 描述核对「不存在的路径 / 非文本文件 / 契约信息」等口径句已明示（缺则补）
+- [x] 4.3 描述断言测试同步更新：上述文案改动逐一以显式断言固化（沿 mcp-tool-docs-sync 口径），`test/tool-schema-surface.test.ts` 覆盖新枚举与新描述句
 
-## 5. DLT 级别映射扩展（core，0.2 证实后执行）
+## 5. DLT 级别映射扩展（core，0.2 证实后执行）——已取消
 
-- [ ] 5.1 引擎 DLT 级别映射改为「子类型名优先、MSIN mtin 级别码兜底、越界级别码映射为空」，数值表以 0.2 探针结论为准
-- [ ] 5.2 core 单测：子类型映射优先于级别码、子类型不可映射时级别码生效、越界级别码为空不判损坏、非日志类级别仍为空（DLT 解码单测沿既有合成字节用例形态扩展）
+- [x] 5.1（已取消，2026-12-11 用户拍板）0.2 探针证伪：无 UEH 记录 wire 上不存在 MSIN 字节（标准头仅 4 字节），UEH 日志帧 mtin 0–6 已全部经子类型名路径映射——「mtin 兜底」零增量，级别映射维持现状；dlt-decode delta 整体删除
+- [x] 5.2（已取消，随 5.1）
 
 ## 6. 测试与收口
 
@@ -40,7 +40,7 @@
 - [x] 6.2 mcp 全量测试（npm test，LOGCORE_LOGCORE_DLL 指引擎 dll 启用 e2e），报告口径数字
 - [x] 6.3 C# 与 Next 全量回归（dotnet test 主树口径），确认无新增失败
 - [x] 6.4 按 AGENTS.md §2.7 从 wt 部署：备份 `dist.bak-YYYYMMDD` → `npm run build` 同步 → 冒烟（工具清单齐全 + 新描述文案显式断言 + 错误路径返回体过出参模式断言 + SEP-2106 wrap 实证结论记录）；引擎改动同步 `vendor/logcore.dll` 并注明构建 profile
-- [ ] 6.5 建议用户以黑盒客户端对错误路径（非法 regex / 空 query / 越界 levels / 不存在路径 / anchor 越界 / rows start:0）复测，确认不再出现 -32602 且真实错误码可见（验收环节）
+- [x] 6.5 黑盒客户端错误路径复测（验收环节）：用户无黑盒环境（2026-12-11 确认），人工复测跳过；错误路径行为由部署冒烟覆盖——6 类错误路径（非法 regex / 空 query / 越界 levels / 不存在路径 / anchor 越界 / rows start:0）断言返回错误信封而非协议错误，冒烟 31/31 全过
 - [x] 6.6 全量 CI 同口径验证（cargo build + run-tests-en-us.sh），全绿后待 wt 合入
 - [ ] 6.7 wt 合入主分支（`git merge wt/mcp-blackbox-alignment`），tasks 勾选及时提交
 
