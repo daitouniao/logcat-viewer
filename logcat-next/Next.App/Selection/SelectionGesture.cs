@@ -57,6 +57,24 @@ internal sealed class SelectionGesture
         Anchor = row;
     }
 
+    /// <summary>过滤收敛（spec 正文过滤锚定）：选择集合替换为该单行并把锚点指向该行。</summary>
+    public void ConvergeTo(long row) => Select(row);
+
+    /// <summary>
+    /// 结果集整体替换的选择分流（spec 行选择）：收敛目标存在且选择非空时收敛为单行（返回 true），
+    /// 打开 / 重新装载文件等装载类替换与无目标场景清空选择与锚点（返回 false）。
+    /// </summary>
+    public bool TryConverge(long? target)
+    {
+        if (target is { } row && !_selection.IsEmpty)
+        {
+            ConvergeTo(row);
+            return true;
+        }
+        Reset();
+        return false;
+    }
+
     /// <summary>重新装载 / 结果集变化：清空选择与锚点。</summary>
     public void Reset()
     {

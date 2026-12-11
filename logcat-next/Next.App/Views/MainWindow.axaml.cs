@@ -163,6 +163,8 @@ public partial class MainWindow : Window
             Win32Properties.AddWndProcHookCallback(this, OnWndProcHook);
         }
         _vm.ScrollRequested += OnScrollRequested;
+        // 跟随与选择互斥（spec 选中记录暂停跟随）：采集运行中恢复跟随时清空选择手势
+        _vm.FollowResumedWhileCapturing += () => _gesture.Reset();
         _vm.AutoApplyDue += OnAutoApplyDue;
         Closed += (_, _) => _vm.OnWindowClosed();
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
@@ -1104,7 +1106,7 @@ public partial class MainWindow : Window
             return;
         }
         _gesture.Select(target);
-        OnScrollRequested(target);
+        OnScrollRequested(target, 0);
         Scroller.Focus();
     }
 
@@ -1116,8 +1118,9 @@ public partial class MainWindow : Window
         }
         if (e.PropertyName == nameof(MainViewModel.Provider))
         {
-            // 重新装载 / 结果集变化：清空选择与锚点，不残留指向旧记录的选择（spec 行选择）
-            _gesture.Reset();
+            // 结果集整体替换分流（spec 行选择 / design D4）：先取收敛目标——取到且选择非空则收敛为
+            // 单行（过滤生效 / 清除的选中行口径）；取不到或无选择则清空（打开 / 重新装载文件等）
+            _gesture.TryConverge(_vm.ConsumeSelectionTarget());
             // 装载完成后焦点交回日志区；套用过滤时焦点留在输入框（design D7/D10）
             if (_vm.Provider is not null && !_vm.IsFilterActive && !IsFilterControlFocused())
             {
@@ -1300,7 +1303,7 @@ public partial class MainWindow : Window
             return;   // 无结果 / 失败：视图与选择保持不动，状态栏已提示
         }
         _gesture.Select(target);
-        OnScrollRequested(target);
+        OnScrollRequested(target, 0);
         Scroller.Focus();
     }
 
@@ -1330,7 +1333,8 @@ public partial class MainWindow : Window
         {
             return;
         }
-        await _vm.SetMarkedOnlyAsync(MarkedOnlyCheck.IsChecked == true, CurrentAnchorDocRow());
+        var anchor = CaptureFilterAnchor();
+        await _vm.SetMarkedOnlyAsync(MarkedOnlyCheck.IsChecked == true, anchor.DocRow, anchor.RowOffset, anchor.HasSelection);
     }
 
     /// <summary>Ctrl+C：无选中不消费按键；成功 / 取数失败 / 剪贴板失败各自落状态栏（design D6）。</summary>
@@ -1550,7 +1554,8 @@ public partial class MainWindow : Window
         {
             return;
         }
-        var action = await _vm.ApplyFilterAsync(CurrentAnchorDocRow());
+        var anchor = CaptureFilterAnchor();
+        var action = await _vm.ApplyFilterAsync(anchor.DocRow, anchor.RowOffset, anchor.HasSelection);
         if (!auto && action == FilterAction.Cleared)
         {
             Scroller.Focus();   // 显式提交导致全部条件为空时清除，焦点交回日志区（自动生效不抢焦点）
@@ -1565,24 +1570,52 @@ public partial class MainWindow : Window
         {
             return;
         }
-        _vm.ClearFilter(VisibleFirstDocRow());
+        var anchor = CaptureFilterAnchor();
+        if (anchor.HasSelection)
+        {
+            // 选中行恢复口径（spec 清除过滤与恢复位置）：按选中行源行号 + 屏幕偏移恢复并保持选中
+            _vm.ClearFilter(anchor.DocRow, anchor.RowOffset, hasSelection: true);
+        }
+        else
+        {
+            _vm.ClearFilter(VisibleFirstDocRow());
+        }
         Scroller.Focus();
     }
 
-    /// <summary>套用过滤的锚点：当前可见首行对应的文档行号（命中视图未缓存时回退上次锚点）。</summary>
-    long CurrentAnchorDocRow()
+    /// <summary>
+    /// 套用 / 清除过滤的锚点（design D5）：有选中行时为选择锚点行（MarkTarget 规则）及其相对视口顶部的行偏移；
+    /// 无选中行时维持现状口径——可见首行文档行号（命中视图页未缓存回退上次锚点）。
+    /// </summary>
+    FilterAnchor CaptureFilterAnchor()
     {
         var provider = _vm.Provider;
-        if (provider is null || provider.TotalRows == 0)
+        var total = provider is null ? 0 : (long)provider.TotalRows;
+        var firstVisible = total > 0
+            ? Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, total - 1)
+            : 0;
+        var anchor = _gesture.Anchor;
+        var firstSelected = _selection.IsEmpty ? (long?)null : _selection.OrderedRanges[0].Start;
+        return FilterAnchorCapture.Capture(
+            total,
+            _vm.IsFilterActive,
+            firstVisible,
+            anchor,
+            anchor is { } value && _selection.Contains(value),
+            firstSelected,
+            DocRowOfViewRow,
+            _vm.LastAppliedAnchorDocRow);
+    }
+
+    /// <summary>视图行号 → 文档行号：全量视图恒等；命中视图取缓存页（未缓存返回 null）。</summary>
+    long? DocRowOfViewRow(long viewRow)
+    {
+        var provider = _vm.Provider;
+        if (provider is null)
         {
-            return 0;
+            return null;
         }
-        var firstVisible = Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, (long)provider.TotalRows - 1);
-        if (!_vm.IsFilterActive)
-        {
-            return firstVisible;   // 全量视图：视图行号即文档行号
-        }
-        return provider.TryGetCachedRow(firstVisible)?.Ord ?? _vm.LastAppliedAnchorDocRow;
+        return !_vm.IsFilterActive ? viewRow : provider.TryGetCachedRow(viewRow)?.Ord;
     }
 
     /// <summary>清除过滤的锚点：当前可见首行的源文件行号；空命中视图返回 null（回到套用前锚点）。</summary>
@@ -1601,13 +1634,14 @@ public partial class MainWindow : Window
         return provider.TryGetCachedRow(firstVisible)?.Ord;
     }
 
-    void OnScrollRequested(long row)
+    void OnScrollRequested(long row, long rowOffset)
     {
         void Apply()
         {
             UpdateViewport();
             var max = Math.Max(0, Scroller.Extent.Height - Scroller.Viewport.Height);
-            Scroller.Offset = new Vector(Scroller.Offset.X, Math.Clamp(row * RowHeight, 0, max));
+            // 钉屏偏移（design D2）：目标行相对视口顶部的行偏移换算像素，越界收敛到列表边界
+            Scroller.Offset = new Vector(Scroller.Offset.X, Math.Clamp((row - rowOffset) * RowHeight, 0, max));
         }
         // 等布局按新视图行数算出滚动范围后再定位，避免被旧 extent 夹住
         Dispatcher.UIThread.Post(Apply, DispatcherPriority.Loaded);

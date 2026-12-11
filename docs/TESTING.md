@@ -15,6 +15,8 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-10 **next-filter-selection-pin**：过滤切换选中行钉屏——套用 / 清除过滤时选中行存活则保持选中并钉回原屏幕偏移，被滤掉则转移最近存活行（平距取前），区间选择收敛单行；无选中维持页首定位；打开 / 重载文件仍清空选择。采集跟随与选择互斥：恢复跟随（勾选「跟随」开关或滚动回底）清空选择集合，选中暂停跟随沿用，停止采集提升为文件视图后「跟随」开关复位未勾选。Next.Tests 835 → **858**（+23：`FilterAnchorTests` 新建 7——选中行锚点换算、无选中页首、页未就绪退化三类；`FilterStateTests` +7——锚点滚动目标、收敛目标与偏移透传；`SelectionTests` +4——手势收敛到指定行；`CaptureSelectionFollowTests` +5——恢复跟随清空选择、采集暂停态过滤收敛钉回、清除恢复、提升复位）。收口修 1 个真 bug：锚点解析把 `Resolve` 返回的文档行号误当命中视图行号下发（命中视图两轴不同，文档行号常大于命中数 → 收敛目标指向结果集之外，实测表现为过滤后选中被取消）；改为取锚点页 `FirstOrd`（页头首行结果集序号），用例期望同步改为视图行语义。实测 Next.Tests **858/858**（zh 区域 Debug，wt 内 debug dll）、主仓 `logcat.Tests` **932/932**（Release，wt 目录）；README 双语 Esc 快捷键行同步（清除过滤保留选中）；覆盖率未重采。
+>
 > 2026-12-09 **V0.2.0-pre4 发版验证**（master，Release）：主仓 `logcat.Tests` **932/932**（en-US）；Next.Tests **830/830**（排除 `FileProxyIntegrationTests`）+ `FileProxyIntegration` **5/5** 单独验证；MCP **328/328**（引擎 e2e 启用，0 跳过）；Rust 串行 **core 1053 + cabi 70**（2 ignored）。包 `logcat-V0.2.0-pre4-win-x64-fd.zip`（19 MB / 1286 文件）解压冒烟 4/4：9 工具齐全、打开 274 万行真实日志取行、engineVersion=0.2.0。覆盖率未重采。
 > 发版前修正 `LivePageProvider_GrowsTotal` 用例竞态：先让数据源增长再通知供给（补后缀是异步取页，源未增长时会取到空页且不再重试）。
 >

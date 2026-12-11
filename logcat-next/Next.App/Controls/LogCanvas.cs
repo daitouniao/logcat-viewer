@@ -162,7 +162,8 @@ public class LogCanvas : Control
         if (e.GetNewValue<IViewRowSource?>() is { } fresh)
         {
             fresh.Changed += _providerDataChanged;
-            PrefetchViewport(fresh);
+            // 不在此处预取：此刻 OffsetY 仍是旧视图的滚动位置，
+            // 换视图后窗口会立即按钉屏目标滚动，等 OffsetY 更新后再预取真实视口。
         }
         InvalidateVisual();
     }
@@ -170,10 +171,10 @@ public class LogCanvas : Control
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
-        // 滚动偏移 / 视口高度变化 → 重绘；主题变化走 ActualThemeVariantChanged
+        // 滚动偏移 / 视口高度变化 → 预取并重绘；主题变化走 ActualThemeVariantChanged
         if (change.Property == OffsetYProperty || change.Property == ViewportHeightProperty)
         {
-            if (change.Property == ViewportHeightProperty && Provider is { } p)
+            if (Provider is { } p)
             {
                 PrefetchViewport(p);
             }

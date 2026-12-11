@@ -224,7 +224,7 @@ python tests/coverage-report.py     # 输出 tests/coverage-report.html
 | `F3` / `Shift+F3` | 在结果中查找下一个 / 上一个           |
 | `M`               | 标记当前行                            |
 | `Enter`           | 查看当前行完整记录                    |
-| `Esc`             | 停止当前任务并清空选择                |
+| `Esc`             | 停止当前任务并清除过滤（有选中时保留选中并钉回原屏幕位置） |
 | `Ctrl+Q`          | 退出应用                              |
 
 也支持把日志文件直接拖拽到窗口中打开。
