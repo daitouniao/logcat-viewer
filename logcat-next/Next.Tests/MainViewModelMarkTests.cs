@@ -78,4 +78,26 @@ public class MainViewModelMarkTests
 
         Assert.Null(vm.NavigateMark(forward: true, anchor: 0));
     }
+
+    /// <summary>菜单读标记状态与画布同口径：存储优先（tasks 2.3）。</summary>
+    [Fact]
+    public void MenuSeesMarkStateFromStore()
+    {
+        var store = new MarkTestSupport.FakeMarkStore();
+        store.Marked.Add(120);
+        var vm = MakeViewModel(store);
+
+        Assert.True(vm.IsMarked(120, pageFlag: false));   // 存储命中，页快照过期为 false
+        Assert.False(vm.IsMarked(121, pageFlag: false));
+    }
+
+    /// <summary>存储读失败时回退页标记（与画布同口径，不打断菜单）。</summary>
+    [Fact]
+    public void MenuFallsBackToPageFlagWhenStoreUnavailable()
+    {
+        var vm = MakeViewModel(new MarkTestSupport.FakeMarkStore { ThrowOnRead = true });
+
+        Assert.True(vm.IsMarked(5, pageFlag: true));
+        Assert.False(vm.IsMarked(5, pageFlag: false));
+    }
 }

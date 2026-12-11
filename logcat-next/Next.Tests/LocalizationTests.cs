@@ -126,6 +126,45 @@ public class LocalizationTests
         Assert.Equal("Off", en["FileProxy.ModeOff"]);
     }
 
+    /// <summary>行右键菜单键双语在位（tasks 3.5）：文案双语各断言一次，取值与行数占位按模板拼装。</summary>
+    [Fact]
+    public void RowMenuKeysExistInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
+        string[] keys =
+        [
+            "Menu.CopyOriginal", "Menu.CopyAsTable", "Menu.FilterByTag", "Menu.FilterByPid",
+            "Menu.FilterByTid", "Menu.Mark", "Menu.Unmark", "Menu.ViewDetail",
+        ];
+        foreach (var key in keys)
+        {
+            Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
+            Assert.True(en.ContainsKey(key), $"en 缺 {key}");
+        }
+        Assert.StartsWith("复制原始文本", zh["Menu.CopyOriginal"]);
+        Assert.StartsWith("Copy raw text", en["Menu.CopyOriginal"]);
+        Assert.StartsWith("复制为表格行", zh["Menu.CopyAsTable"]);
+        Assert.StartsWith("Copy as table rows", en["Menu.CopyAsTable"]);
+        Assert.StartsWith("按此 tag 过滤", zh["Menu.FilterByTag"]);
+        Assert.StartsWith("Filter by this tag", en["Menu.FilterByTag"]);
+        Assert.StartsWith("按此 PID 过滤", zh["Menu.FilterByPid"]);
+        Assert.StartsWith("Filter by this PID", en["Menu.FilterByPid"]);
+        Assert.StartsWith("按此 TID 过滤", zh["Menu.FilterByTid"]);
+        Assert.StartsWith("Filter by this TID", en["Menu.FilterByTid"]);
+        Assert.Equal("标记", zh["Menu.Mark"]);
+        Assert.Equal("Mark", en["Menu.Mark"]);
+        Assert.Equal("取消标记", zh["Menu.Unmark"]);
+        Assert.Equal("Unmark", en["Menu.Unmark"]);
+        Assert.Equal("查看完整记录", zh["Menu.ViewDetail"]);
+        Assert.Equal("View full record", en["Menu.ViewDetail"]);
+        // 取值 / 行数原样插入模板，不被翻译
+        Assert.Contains("MyTag", string.Format(zh["Menu.FilterByTag"], "MyTag"));
+        Assert.Contains("MyTag", string.Format(en["Menu.FilterByTag"], "MyTag"));
+        Assert.Contains("3", string.Format(zh["Menu.CopyOriginal"], 3));
+        Assert.Contains("3", string.Format(en["Menu.CopyOriginal"], 3));
+    }
+
     /// <summary>占位符索引集合一致（{0:N0} 与 {0} 视为同一索引），避免格式错位。</summary>
     [Fact]
     public void PlaceholdersMatch()

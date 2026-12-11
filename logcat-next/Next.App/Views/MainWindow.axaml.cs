@@ -72,6 +72,13 @@ public partial class MainWindow : Window
     Flyout? _apidOptionsFlyout;
     Flyout? _ctidOptionsFlyout;
     bool _copying;
+
+    /// <summary>右键按压位置（相对日志区）：菜单打开时据此命中目标行；键盘唤出为 null（design D2）。</summary>
+    Point? _rightPressPoint;
+
+    /// <summary>日志区上下文菜单实例：只建一次，打开时重建全部项（design D1）。</summary>
+    ContextMenu? _logMenu;
+
     int _dragColumn = -1;
     double _dragStartX;
     double _dragStartWidth;
@@ -1516,7 +1523,7 @@ public partial class MainWindow : Window
         Scroller.Focus();
     }
 
-    /// <summary>目标视图行：选择锚点 → 选择集首行 → 视口首行（design D4）。</summary>
+    /// <summary>目标视图行：选择锚点 → 选择集首行 → 视口首行（design D4；M 键与键盘唤出菜单共用）。</summary>
     long? ResolveTargetViewRow()
     {
         var total = _vm.ViewRowCount > (ulong)long.MaxValue ? long.MaxValue : (long)_vm.ViewRowCount;
@@ -1527,12 +1534,12 @@ public partial class MainWindow : Window
         var firstVisible = Math.Clamp((long)(Scroller.Offset.Y / RowHeight), 0, total - 1);
         var anchor = _gesture.Anchor;
         var firstSelected = _selection.IsEmpty ? (long?)null : _selection.OrderedRanges[0].Start;
-        var resolved = MarkTarget.Resolve(
+        return RowMenuTarget.ResolveViewRow(
             anchor,
             anchor is { } value && _selection.Contains(value),
             firstSelected,
-            firstVisible);
-        return resolved >= 0 && resolved < total ? resolved : null;
+            firstVisible,
+            total);
     }
 
     /// <summary>「仅看标记」复选框：点击立即按当前锚点重建；焦点不离开日志区。</summary>
@@ -1607,16 +1614,119 @@ public partial class MainWindow : Window
     string[] CopyDataColumns() => _layout.ColumnIds.Skip(1).ToArray();
 
     /// <summary>
-    /// 日志区右键菜单最小集（design D14）：复制原始文本（与 Ctrl+C 同口径）+ 复制为表格行；
-    /// 无选中时两项都不执行复制。语言切换后由 OnLanguageChanged 重建刷新文案。
+    /// 日志区上下文菜单（design D1）：菜单实例只建一次，每次打开时按目标行、门控与选中行数重建全部项，
+    /// 语言切换 / 标记变化 / 视图切换都不残留旧内容。留白右键只放两项复制；
+    /// 命中行但记录未就绪、或键盘唤出解析不出目标行时不打开菜单（design D2/D3）。
     /// </summary>
     void BuildLogContextMenu()
     {
-        var copyOriginal = new MenuItem { Header = LocalizationService.Instance["Menu.CopyOriginal"] };
-        copyOriginal.Click += async (_, _) => await CopySelectionCoreAsync(asTable: false);
-        var copyTable = new MenuItem { Header = LocalizationService.Instance["Menu.CopyAsTable"] };
-        copyTable.Click += async (_, _) => await CopySelectionCoreAsync(asTable: true);
-        Scroller.ContextMenu = new ContextMenu { Items = { copyOriginal, copyTable } };
+        var menu = new ContextMenu();
+        menu.Opening += OnLogMenuOpening;
+        menu.Closed += (_, _) => _rightPressPoint = null;
+        _logMenu = menu;
+        Scroller.ContextMenu = menu;
+    }
+
+    void OnLogMenuOpening(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (_logMenu is not { } menu)
+        {
+            return;
+        }
+        var pressPoint = _rightPressPoint;
+        _rightPressPoint = null;
+        long? viewRow;
+        if (pressPoint is { } point)
+        {
+            viewRow = HitTestRow(point);   // null = 命中留白：菜单只保留两项复制
+        }
+        else
+        {
+            viewRow = ResolveTargetViewRow();
+            if (viewRow is null)
+            {
+                e.Cancel = true;   // 键盘唤出取不到目标行：不打开菜单
+                return;
+            }
+        }
+        RowMenuTarget? target = null;
+        LogcorePageRow? record = null;
+        if (viewRow is { } row)
+        {
+            if (_vm.Provider?.TryGetCachedRow(row) is not { } cached)
+            {
+                e.Cancel = true;   // 记录未就绪：不出现半套菜单
+                return;
+            }
+            record = cached;
+            target = new RowMenuTarget(cached.Tag, cached.Pid, cached.Tid);
+        }
+        var marked = record is { } markedRow && _vm.IsMarked(markedRow.Ord, markedRow.IsMarked);
+        menu.Items.Clear();
+        foreach (var item in RowMenuLayout.Build(
+                     target, _vm.TextFilterEnabled, _vm.MarksEnabled, marked, _selection.Count))
+        {
+            if (item.IsSeparator)
+            {
+                menu.Items.Add(new Separator());
+                continue;
+            }
+            var menuItem = new MenuItem
+            {
+                Header = string.Format(
+                    LocalizationService.Instance[item.LabelKey], item.Args.ToArray()),
+                IsEnabled = item.Enabled,
+            };
+            menuItem.Click += async (_, _) => await RunRowMenuAsync(item, target, record);
+            menu.Items.Add(menuItem);
+        }
+    }
+
+    /// <summary>
+    /// 菜单项执行（design D5/D7/D8/D10）：过滤动作改写条件后由既有防抖自动生效，
+    /// 标记与详情走既有通道，动作结束后焦点留在日志区。
+    /// </summary>
+    async Task RunRowMenuAsync(RowMenuItem item, RowMenuTarget? target, LogcorePageRow? record)
+    {
+        if (item.TryFilterDimension(out var dimension) && target is { } row)
+        {
+            _vm.ApplyRowMenuFilter(dimension, row.ValueOf(dimension));
+        }
+        else
+        {
+            switch (item.Kind)
+            {
+                case RowMenuItemKind.CopyOriginal:
+                    await CopySelectionCoreAsync(asTable: false);
+                    break;
+                case RowMenuItemKind.CopyAsTable:
+                    await CopySelectionCoreAsync(asTable: true);
+                    break;
+                case RowMenuItemKind.ToggleMark when record is { } markRow:
+                    _vm.ToggleMark(markRow.Ord);   // 过滤视图同样按源文件行号切换
+                    break;
+                case RowMenuItemKind.ViewDetail when record is { } detailRow:
+                    await OpenRecordDetailAsync(detailRow);
+                    break;
+            }
+        }
+        Scroller.Focus();
+    }
+
+    /// <summary>
+    /// 完整记录窗口（design D8）：双击非行号列与菜单「查看完整记录」共用同一构造与降级口径，
+    /// 只用已渲染记录，不额外发起取数。
+    /// </summary>
+    async Task OpenRecordDetailAsync(LogcorePageRow record)
+    {
+        var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord + 1);
+        var crash = record.CrashKind is { } kind
+            ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
+            : null;
+        // 上下文读取器（design D3）：装载中 / 采集中 / 能力不支持为 null，窗口内降级说明
+        await new RecordDetailWindow(
+            title, CopyTextBuilder.RowText(record), crash,
+            _vm.CreateRecordContext(), record.Ord).ShowDialog(this);
     }
 
     void OnLogPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -1630,8 +1740,13 @@ public partial class MainWindow : Window
         if (point.Properties.PointerUpdateKind is PointerUpdateKind.RightButtonPressed
             or PointerUpdateKind.MiddleButtonPressed)
         {
+            // 右键位置留给菜单打开时命中目标行（design D2）：右键仍不参与选择，中键不打开菜单
+            _rightPressPoint = point.Properties.PointerUpdateKind == PointerUpdateKind.RightButtonPressed
+                ? point.Position
+                : null;
             return;
         }
+        _rightPressPoint = null;
         var kind = SelectionClickKind.Plain;
         if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
         {
@@ -1674,14 +1789,7 @@ public partial class MainWindow : Window
         {
             return;
         }
-        var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord + 1);
-        var crash = record.CrashKind is { } kind
-            ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
-            : null;
-        // 上下文读取器（design D3）：装载中 / 采集中 / 能力不支持为 null，窗口内降级说明
-        await new RecordDetailWindow(
-            title, CopyTextBuilder.RowText(record), crash,
-            _vm.CreateRecordContext(), record.Ord).ShowDialog(this);
+        await OpenRecordDetailAsync(record);
         Scroller.Focus();
     }
 
@@ -2225,7 +2333,7 @@ public partial class MainWindow : Window
 
     void OnLanguageChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        BuildLogContextMenu();
+        // 菜单项在每次打开时按当前语言重建，此处无需重建菜单实例
         // 索引器通知（"Item"）触发文案刷新；状态栏非绑定路径由 VM 自刷
         if (e.PropertyName == "Item")
         {

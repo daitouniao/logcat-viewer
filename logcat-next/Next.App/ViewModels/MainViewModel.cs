@@ -355,6 +355,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>画布读取标记状态的读面；无文档 / 装载中 / 标记能力不可用为 null。</summary>
     public IMarkView? MarkView => _marks;
 
+    /// <summary>
+    /// 目标行标记状态的只读查询（design D7）：与画布同口径（存储优先、页标记兜底），
+    /// 无标记能力时按页快照回答。菜单据此决定文案是「标记」还是「取消标记」。
+    /// </summary>
+    public bool IsMarked(long docRow, bool pageFlag) => _marks?.IsMarked(docRow, pageFlag) ?? pageFlag;
+
     /// <summary>当前源标记总数（「仅看标记」文案与标记计数）。</summary>
     public ulong MarkCount => _marks?.Count ?? 0;
 
@@ -2426,6 +2432,27 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>取走选择收敛目标（design D4）：窗口在供给替换时消费，决定收敛或清空。</summary>
     public long? ConsumeSelectionTarget() => _filter.ConsumeSelectionTarget();
+
+    /// <summary>
+    /// 行右键过滤动作（design D5）：门控不满足时不改写条件；改写只写条件文本与排除开关，
+    /// 生效沿用既有防抖自动生效链路（不强制立即查询），条件等值时由等价判定吸收。
+    /// </summary>
+    public void ApplyRowMenuFilter(RowMenuFilterDimension dimension, string value)
+    {
+        if (!TextFilterEnabled)
+        {
+            return;
+        }
+        var next = new RowMenuFilterState(TagText, TagOptions, PidText, PidExclude, TidText, TidExclude)
+            .Replace(dimension, value);
+        // 未涉及维度写回等值：属性 setter 提前返回，不重复调度自动生效
+        TagText = next.TagText;
+        TagOptions = next.TagOptions;
+        PidText = next.PidText;
+        PidExclude = next.PidExclude;
+        TidText = next.TidText;
+        TidExclude = next.TidExclude;
+    }
 
     /// <summary>切换目标行标记：返回切换后状态；无文档或失败返回 null 并落状态栏。</summary>
     public bool? ToggleMark(long docRow)
