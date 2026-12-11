@@ -25,4 +25,4 @@
 - [x] 4.2 主树 C# 全量回归（`dotnet test tests/logcat.Tests/logcat.Tests.csproj`，执行方式按 docs/TESTING.md 与既有委托口径），无新增失败
 - [x] 4.3 描述面核查：核对两份 README 与 `docs/TESTING.md` changelog 锚点中涉及过滤 / 行选择的描述是否需要同步；涉及则中英文同步更新并附断言
 - [x] 4.4 UI 冒烟（用户确认）：选中行存活钉回原偏移、被滤掉清空选择并保持视口位置、无选中行为不变、清除过滤恢复选中与偏移、采集跟随贴底例外、恢复跟随（勾选开关与滚动回底）清空选中、打开新文件清空选择
-- [ ] 4.5 wt 合入目标分支 `master`（合入前置：4.1–4.3 完成；`cargo build` + `bash scripts/run-tests-en-us.sh` 与 CI 同口径验证按 AGENTS.md push 规则仅在需要 push 时执行）
+- [x] 4.5 wt 合入目标分支 `master`（合入前置：4.1–4.3 完成；`cargo build` + `bash scripts/run-tests-en-us.sh` 与 CI 同口径验证按 AGENTS.md push 规则仅在需要 push 时执行）
