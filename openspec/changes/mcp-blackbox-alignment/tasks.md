@@ -42,7 +42,7 @@
 - [x] 6.4 按 AGENTS.md §2.7 从 wt 部署：备份 `dist.bak-YYYYMMDD` → `npm run build` 同步 → 冒烟（工具清单齐全 + 新描述文案显式断言 + 错误路径返回体过出参模式断言 + SEP-2106 wrap 实证结论记录）；引擎改动同步 `vendor/logcore.dll` 并注明构建 profile
 - [x] 6.5 黑盒客户端错误路径复测（验收环节）：用户无黑盒环境（2026-12-11 确认），人工复测跳过；错误路径行为由部署冒烟覆盖——6 类错误路径（非法 regex / 空 query / 越界 levels / 不存在路径 / anchor 越界 / rows start:0）断言返回错误信封而非协议错误，冒烟 31/31 全过
 - [x] 6.6 全量 CI 同口径验证（cargo build + run-tests-en-us.sh），全绿后待 wt 合入
-- [ ] 6.7 wt 合入主分支（`git merge wt/mcp-blackbox-alignment`），tasks 勾选及时提交
+- [x] 6.7 wt 合入主分支（`git merge wt/mcp-blackbox-alignment` → master `a3304a8`），tasks 勾选及时提交
 
 ## Workflow follow-up
 
