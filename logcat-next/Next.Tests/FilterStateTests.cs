@@ -1047,4 +1047,119 @@ public class FilterStateTests
         Assert.Equal(1, opener.Opens);
         Assert.Same(view, vm.Provider);
     }
+
+    // ── 选中行钉屏（tasks 2.1/2.2，spec 正文过滤锚定） ──
+
+    /// <summary>有选中行：滚动目标为锚点解析出的命中行并携带行偏移，收敛目标同源。</summary>
+    [Fact]
+    public async Task SelectedAnchorScrollsToResolvedHitRowWithOffset()
+    {
+        var opener = new Opener { Hits = [2, 5, 9] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(5, 100, rowOffset: 3, hasSelection: true));
+
+        // Resolve(5)=5 为文档行号，命中视图行号取页头首行序号：页起点即该命中，FirstOrd=1
+        Assert.Equal(1, controller.ConsumeScrollRow());
+        Assert.Equal(3, controller.ConsumeScrollOffset());   // 携带原屏幕行偏移
+        Assert.Equal(1, controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>无选中行：维持页首定位现状，偏移为 0，收敛目标为空。</summary>
+    [Fact]
+    public async Task NoSelectionKeepsPageHeadAndNullTarget()
+    {
+        var opener = new Opener { Hits = [2, 5, 9] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(5, 100));
+
+        // Resolve(5)=5，所在页 FirstOrd=1：与既有页首口径一致
+        Assert.Equal(1, controller.ConsumeScrollRow());
+        Assert.Equal(0, controller.ConsumeScrollOffset());
+        Assert.Null(controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>锚点行被滤掉：收敛目标转移最近存活行（平距取前）。</summary>
+    [Fact]
+    public async Task FilteredOutAnchorTransfersToNearestSurvivingRow()
+    {
+        var opener = new Opener { Hits = [3, 7] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        // 锚点 5 被滤掉：Resolve 取最近存活文档行 3（平距取前口径），命中视图行号 = 页 FirstOrd = 0
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(5, 100, rowOffset: 2, hasSelection: true));
+
+        Assert.Equal(0, controller.ConsumeScrollRow());
+        Assert.Equal(2, controller.ConsumeScrollOffset());
+        Assert.Equal(0, controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>命中为空：滚动与收敛目标均为空（窗口按空命中口径清空选择）。</summary>
+    [Fact]
+    public async Task EmptyHitsYieldNullScrollAndSelectionTarget()
+    {
+        var opener = new Opener { Hits = [] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+
+        Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(500, 1000, rowOffset: 4, hasSelection: true));
+
+        Assert.Equal(0, controller.ConsumeScrollRow());
+        Assert.Equal(0, controller.ConsumeScrollOffset());
+        Assert.Null(controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>清除路径有选中行：收敛目标为源行对应的全量视图行号，并恢复偏移。</summary>
+    [Fact]
+    public async Task ClearWithSelectionTargetsSourceRowWithOffset()
+    {
+        var opener = new Opener { Hits = [2, 5, 9] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(5, 100, rowOffset: 3, hasSelection: true);
+        controller.ConsumeScrollRow();
+        controller.ConsumeSelectionTarget();
+
+        Assert.Equal(FilterAction.Cleared, controller.Clear(500, rowOffset: 3, hasSelection: true));
+
+        Assert.Equal(500, controller.ConsumeScrollRow());    // 全量视图：源行号即视图行号
+        Assert.Equal(3, controller.ConsumeScrollOffset());
+        Assert.Equal(500, controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>清除路径无选中行：维持可见首行口径，收敛目标为空。</summary>
+    [Fact]
+    public async Task ClearWithoutSelectionKeepsLegacyAnchor()
+    {
+        var opener = new Opener { Hits = [2, 5, 9] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+        controller.ConsumeScrollRow();
+
+        Assert.Equal(FilterAction.Cleared, controller.Clear(500));
+
+        Assert.Equal(500, controller.ConsumeScrollRow());
+        Assert.Equal(0, controller.ConsumeScrollOffset());
+        Assert.Null(controller.ConsumeSelectionTarget());
+    }
+
+    /// <summary>装载重置丢弃滚动与收敛目标（晚到不残留）。</summary>
+    [Fact]
+    public async Task ResetClearsPendingSelectionTarget()
+    {
+        var opener = new Opener { Hits = [2, 5, 9] };
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(5, 100, rowOffset: 3, hasSelection: true);
+
+        controller.Reset();
+
+        Assert.Null(controller.ConsumeScrollRow());
+        Assert.Null(controller.ConsumeSelectionTarget());
+    }
 }

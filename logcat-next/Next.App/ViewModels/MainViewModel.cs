@@ -503,9 +503,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 return;
             }
             _followEnabled = value;
+            if (value && _captureState == CaptureState.Capturing)
+            {
+                // 跟随与选择互斥（spec 选中记录暂停跟随）：恢复跟随（重新勾选或回底自动恢复）
+                // 清空选择集合；窗口订阅后清空选择手势
+                FollowResumedWhileCapturing?.Invoke();
+            }
             Raise();
         }
     }
+
+    /// <summary>采集运行中恢复跟随（跟随与选择互斥）：窗口据此清空选择集合与锚点。</summary>
+    public event Action? FollowResumedWhileCapturing;
 
     /// <summary>失败兜底复制失败时允许重试。</summary>
     public bool CaptureCanRetry =>
@@ -877,8 +886,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(CrashKinds));
     }
 
-    /// <summary>过滤套用 / 清除后的滚动目标（视图行号）；窗口据此移动滚动条。</summary>
-    public event Action<long>? ScrollRequested;
+    /// <summary>过滤套用 / 清除后的滚动目标（视图行号 + 屏幕行偏移，design D2）；窗口据此移动滚动条。</summary>
+    public event Action<long, long>? ScrollRequested;
 
     /// <summary>打开文件对话框 → 装载。窗口层提供 StorageProvider。</summary>
     public async Task OpenFileAsync(TopLevel topLevel)
@@ -2081,7 +2090,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     ViewRowCount = _filter.View?.TotalRows ?? 0;
                     if (FollowEnabled && counts.MatchedRows > 0)
                     {
-                        ScrollRequested?.Invoke((long)ViewRowCount - 1);
+                        ScrollRequested?.Invoke((long)ViewRowCount - 1, 0);
                     }
                 }
                 else
@@ -2245,6 +2254,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
             return;
         }
         _captureState = state;
+        if (state == CaptureState.Promoted && FollowEnabled)
+        {
+            FollowEnabled = false;   // 提升为文件视图：无跟随语义，「跟随」开关复位（spec 提升后跟随开关复位）
+        }
         Raise(nameof(CaptureState));
         Raise(nameof(CaptureActive));
         Raise(nameof(IsCapturing));
@@ -2263,7 +2276,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
 
-    public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow)
+    public async Task<FilterAction> ApplyFilterAsync(long anchorDocRow, long rowOffset = 0, bool hasSelection = false)
     {
         if (_captureState is CaptureState.Starting or CaptureState.Stopping)
         {
@@ -2275,15 +2288,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _filter.LiveMode = live;
         if (live)
         {
-            // 跟随态过滤生效跳到命中视图末尾；暂停态沿用调用方给的锚点
+            // 跟随态过滤生效跳到命中视图末尾；暂停态沿用调用方给的锚点。
+            // 跟随与选择互斥（spec 采集态）：跟随态选择集合为空，防御性复位入参。
             if (FollowEnabled)
             {
                 anchorDocRow = (long)TotalRows;
+                rowOffset = 0;
+                hasSelection = false;
             }
             // 释放旧查询前排空残留事件，避免旧条件计数污染新结果集
             _capture?.DrainEvents();
         }
-        var action = await _filter.ApplyAsync(anchorDocRow, TotalRows);
+        var action = await _filter.ApplyAsync(anchorDocRow, TotalRows, rowOffset, hasSelection);
         if (action == FilterAction.Applied)
         {
             if (live)
@@ -2378,14 +2394,17 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>Esc / 清除控件：恢复全量视图，返回结果供窗口交回焦点。</summary>
-    public FilterAction ClearFilter(long? visibleFirstDocRow)
+    public FilterAction ClearFilter(long? visibleFirstDocRow, long rowOffset = 0, bool hasSelection = false)
     {
         CancelAutoApply();
         if (_captureState == CaptureState.Capturing && FollowEnabled)
         {
-            visibleFirstDocRow = (long)TotalRows - 1;   // 采集中跟随态清除过滤贴底
+            // 采集中跟随态清除过滤贴底；跟随与选择互斥，选中行恢复口径不适用
+            visibleFirstDocRow = (long)TotalRows - 1;
+            rowOffset = 0;
+            hasSelection = false;
         }
-        var action = _filter.Clear(visibleFirstDocRow);
+        var action = _filter.Clear(visibleFirstDocRow, rowOffset, hasSelection);
         if (action == FilterAction.Cleared)
         {
             RestoreStatusAfterClear();
@@ -2394,7 +2413,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     }
 
     /// <summary>「仅看标记」开关切换后立即按当前锚点重建视图（查询进行中忽略）。</summary>
-    public async Task<FilterAction> SetMarkedOnlyAsync(bool value, long anchorDocRow)
+    public async Task<FilterAction> SetMarkedOnlyAsync(bool value, long anchorDocRow, long rowOffset = 0, bool hasSelection = false)
     {
         if (_filter.IsFiltering)
         {
@@ -2402,8 +2421,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         CancelAutoApply();
         MarkedOnly = value;
-        return await ApplyFilterAsync(anchorDocRow);
+        return await ApplyFilterAsync(anchorDocRow, rowOffset, hasSelection);
     }
+
+    /// <summary>取走选择收敛目标（design D4）：窗口在供给替换时消费，决定收敛或清空。</summary>
+    public long? ConsumeSelectionTarget() => _filter.ConsumeSelectionTarget();
 
     /// <summary>切换目标行标记：返回切换后状态；无文档或失败返回 null 并落状态栏。</summary>
     public bool? ToggleMark(long docRow)
@@ -2845,14 +2867,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(CounterText));
         Raise(nameof(FilterErrorText));
         var filterRow = _filter.ConsumeScrollRow();
+        var filterOffset = filterRow is null ? 0 : _filter.ConsumeScrollOffset();
         if (_followTailOnce)
         {
             _followTailOnce = false;
             filterRow = Math.Max(filterRow ?? 0, (long)ViewRowCount - 1);   // 过滤生效贴到命中末尾
+            filterOffset = 0;
         }
         if (filterRow is { } row)
         {
-            ScrollRequested?.Invoke(row);
+            ScrollRequested?.Invoke(row, filterOffset);
         }
         if (!_filter.IsFiltering && _autoApplyDirty && HasRows)
         {

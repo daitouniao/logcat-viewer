@@ -31,6 +31,8 @@ public sealed class FilterController
     long _version;
     long _appliedAnchorDocRow;
     long? _pendingScroll;
+    long _pendingScrollOffset;
+    long? _pendingSelectionTarget;
     FilterConditionSet? _appliedConditions;
 
     /// <summary>
@@ -177,8 +179,32 @@ public sealed class FilterController
         return row;
     }
 
+    /// <summary>取走滚动目标的屏幕行偏移（design D2）：与 ConsumeScrollRow 同批产出、按行数换算像素。</summary>
+    public long ConsumeScrollOffset()
+    {
+        var offset = _pendingScrollOffset;
+        _pendingScrollOffset = 0;
+        return offset;
+    }
+
+    /// <summary>
+    /// 取走选择收敛目标视图行号（design D4）：套用前有选中行且命中非空时为锚点解析出的命中行
+    /// （锚点行命中即该行；未命中即最近存活行，平距取前），命中为空或套用前无选中时为 null。
+    /// 取后清空；清除过滤路径为选中行的全量视图行号（必存活，无转移）。
+    /// </summary>
+    public long? ConsumeSelectionTarget()
+    {
+        var target = _pendingSelectionTarget;
+        _pendingSelectionTarget = null;
+        return target;
+    }
+
     /// <summary>回车生效：归一化 → 校验 → 后台开启查询 → 替换命中视图。</summary>
-    public async Task<FilterAction> ApplyAsync(long anchorDocRow, ulong docRows)
+    /// <param name="anchorDocRow">锚点文档行号（spec 正文过滤锚定）。</param>
+    /// <param name="docRows">文档总行数。</param>
+    /// <param name="rowOffset">锚点行相对视口顶部的行偏移（design D2；无选中时为 0）。</param>
+    /// <param name="hasSelection">套用前选择集合是否非空（design D4：决定收敛目标与滚动口径）。</param>
+    public async Task<FilterAction> ApplyAsync(long anchorDocRow, ulong docRows, long rowOffset = 0, bool hasSelection = false)
     {
         if (IsFiltering)
         {
@@ -251,7 +277,22 @@ public sealed class FilterController
             ActiveKeywords = conditions.Message;
             _appliedConditions = conditions;
             _appliedAnchorDocRow = anchorDocRow;
-            _pendingScroll = opened.AnchorPage?.FirstOrd ?? 0;
+            if (hasSelection && opened.AnchorPage is { } anchorPage)
+            {
+                // 有选中行（design D4）：滚动与收敛目标都指向锚点解析出的命中视图行（存活即锚点行，
+                // 被滤掉即最近存活行，平距取前），按原屏幕行偏移钉回（design D2）。
+                // 视图行号取页头首行结果集序号（Resolve 返回的是文档行号，命中视图两轴不同）。
+                _pendingScroll = anchorPage.FirstOrd;
+                _pendingScrollOffset = rowOffset;
+                _pendingSelectionTarget = anchorPage.FirstOrd;
+            }
+            else
+            {
+                // 无选中或命中为空：维持页首定位现状（design D3）
+                _pendingScroll = opened.AnchorPage?.FirstOrd ?? 0;
+                _pendingScrollOffset = 0;
+                _pendingSelectionTarget = null;
+            }
             IsFiltering = false;
             RaiseChanged();
             return FilterAction.Applied;
@@ -306,7 +347,10 @@ public sealed class FilterController
     }
 
     /// <summary>清除过滤并恢复全量视图；进行中不生效。</summary>
-    public FilterAction Clear(long? visibleFirstDocRow)
+    /// <param name="visibleFirstDocRow">无选中恢复口径：可见首行文档行号（null 回退套用前锚点）。</param>
+    /// <param name="rowOffset">选中行恢复口径：清除前的屏幕行偏移（design D2）。</param>
+    /// <param name="hasSelection">清除前选择集合是否非空（design D4）：true 时按选中行收敛恢复。</param>
+    public FilterAction Clear(long? visibleFirstDocRow, long rowOffset = 0, bool hasSelection = false)
     {
         if (IsFiltering)
         {
@@ -351,7 +395,19 @@ public sealed class FilterController
         Elapsed = null;
         ActiveKeywords = [];
         ClearError(raise: false);
-        _pendingScroll = visibleFirstDocRow ?? _appliedAnchorDocRow;
+        var restoreRow = visibleFirstDocRow ?? _appliedAnchorDocRow;
+        _pendingScroll = restoreRow;
+        if (hasSelection)
+        {
+            // 选中行恢复全量（design D7）：该行在全量视图必存活，无转移分支，恢复原屏幕偏移。
+            _pendingScrollOffset = rowOffset;
+            _pendingSelectionTarget = restoreRow;
+        }
+        else
+        {
+            _pendingScrollOffset = 0;
+            _pendingSelectionTarget = null;
+        }
         _version++;
         RaiseChanged();
         return FilterAction.Cleared;
@@ -391,6 +447,8 @@ public sealed class FilterController
         ActiveKeywords = [];
         _appliedAnchorDocRow = 0;
         _pendingScroll = null;
+        _pendingScrollOffset = 0;
+        _pendingSelectionTarget = null;
         ClearError(raise: false);
         var retired = View;
         View = null;
@@ -441,7 +499,7 @@ public sealed class FilterController
         }
     }
 
-    /// <summary>开启查询：仅计时 open_query，随后取结果数与锚点命中页（design D11）。</summary>
+    /// <summary>开启查询：仅计时 open_query，随后取结果数与锚点命中行及所在页（design D11）。</summary>
     (IQueryPageSource Query, TimeSpan Elapsed, ulong Hits, LogcorePage? AnchorPage) OpenQuery(
         string payload,
         long anchorDocRow)
@@ -456,6 +514,7 @@ public sealed class FilterController
             LogcorePage? anchorPage = null;
             if (hits > 0 && query.Resolve(anchorDocRow) is { } resolved)
             {
+                // 页起点即解析命中的视图行（页头首行结果集序号），供钉屏与收敛目标取用
                 anchorPage = query.GetPage(resolved, 1);
             }
             return (query, elapsed, hits, anchorPage);

@@ -283,4 +283,62 @@ public class DetailOpenTests
         Assert.True(selection.Contains(3));
         Assert.Equal(1, selection.Count);
     }
+
+    // ── 过滤收敛（tasks 3.1/3.3，spec 行选择结果集替换分流） ──
+
+    /// <summary>收敛操作：选择集合替换为该单行，锚点指向该行。</summary>
+    [Fact]
+    public void ConvergeToReplacesSelectionAndAnchor()
+    {
+        var selection = new RowSelection();
+        var gesture = new SelectionGesture(selection);
+        gesture.Click(2, SelectionClickKind.Plain);
+        gesture.Click(8, SelectionClickKind.Extend);   // 区间 [2, 8]
+
+        gesture.ConvergeTo(5);
+
+        Assert.True(selection.Contains(5));
+        Assert.Equal(1, selection.Count);
+        Assert.Equal(5, gesture.Anchor);
+    }
+
+    /// <summary>收敛目标存在且选择非空：收敛为单行并返回 true。</summary>
+    [Fact]
+    public void TryConvergeWithTargetAndSelectionConverges()
+    {
+        var selection = new RowSelection();
+        var gesture = new SelectionGesture(selection);
+        gesture.Click(4, SelectionClickKind.Plain);
+
+        Assert.True(gesture.TryConverge(9));
+
+        Assert.True(selection.Contains(9));
+        Assert.Equal(1, selection.Count);
+        Assert.Equal(9, gesture.Anchor);
+    }
+
+    /// <summary>收敛目标为空（装载类替换 / 命中为空 / 无选中）：清空选择与锚点并返回 false。</summary>
+    [Fact]
+    public void TryConvergeWithNullTargetResets()
+    {
+        var selection = new RowSelection();
+        var gesture = new SelectionGesture(selection);
+        gesture.Click(4, SelectionClickKind.Plain);
+
+        Assert.False(gesture.TryConverge(null));
+        Assert.Equal(0, selection.Count);
+        Assert.Null(gesture.Anchor);
+    }
+
+    /// <summary>收敛目标存在但无选中（过滤前选择为空）：清空语义不变，不凭空造选中。</summary>
+    [Fact]
+    public void TryConvergeWithTargetButNoSelectionResets()
+    {
+        var selection = new RowSelection();
+        var gesture = new SelectionGesture(selection);
+
+        Assert.False(gesture.TryConverge(7));
+        Assert.Equal(0, selection.Count);
+        Assert.Null(gesture.Anchor);
+    }
 }

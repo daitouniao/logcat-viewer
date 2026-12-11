@@ -221,7 +221,7 @@ The scope is defined in `tests/logcat.Tests/coverlet.runsettings` and excludes t
 | `F3` / `Shift+F3` | Find next / previous in results                        |
 | `M`               | Mark the current row                                   |
 | `Enter`           | View the full record for the current row               |
-| `Esc`             | Stop the current task and clear the selection          |
+| `Esc`             | Stop the current task and clear the filter (kept selection is pinned back to its on-screen position) |
 | `Ctrl+Q`          | Quit                                                   |
 
 You can also drag a log file straight onto the window.
