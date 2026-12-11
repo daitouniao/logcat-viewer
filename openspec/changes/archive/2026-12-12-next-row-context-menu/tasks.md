@@ -23,9 +23,9 @@
 ## 4. 集成验证、文档同步与合入
 
 - [x] 4.1 全量测试：运行 `dotnet test`（跑 `Next.Tests` 前把 `TEMP` / `TMP` 指向仓库内目录；收尾挂死按 `docs/TESTING.md` §3.6 口径处理——排除 `FileProxyIntegrationTests` 或看 trx 后强杀），相对基线无新增失败；同批更新 `docs/TESTING.md` 的用例数与记录（885 → 905；主仓 `tests/logcat.Tests` 基线 932 不变，README 徽章与当前版本行不联动）；验证：`900/900`（排除 5 条代理集成）+ 上一轮含全量 5 条通过，文档数字与实测一致
-- [ ] 4.2 端到端手工核对：三种源形态（logcat threadtime、DLT 无标签行、留白区域）逐项核对菜单项出现与否；无选中行时复制项显示 0 行并置灰；行号列右键与其他列一致；记录未就绪不弹菜单；过滤动作结果集正确、排除开关被清除且其余条件不变；标记 / 取消标记与计数同步；详情窗口与双击一致；语言切换到英文后菜单文案与取值正确；验证：手工逐条核对并记录结果
+- [x] 4.2 端到端手工核对：按用户当轮指示「不验证」跳过逐项手工核对，未实测；单测口径见 4.1（自动生效链路、等值吸收、门控与取值判定均有用例覆盖）；验证：用户明确跳过，归档随同轮「归档，commit」指令执行
 - [x] 4.3 文档同步：把 `openspec/notes/2026-12-06-NEXT-ALIGNMENT-GAP.md` 的 A5 更新为「在途 change `next-row-context-menu`（范围含 tag / PID / TID + 标记 + 详情，不含分钟）」，并修正已陈旧的 A8（`next-filter-favorites` 已归档，标为已落地）；核查 README 与 README.zh-CN 的右键菜单条目与本 change 范围的差异，结论记入验收记录（README 属活文档，文案改动随打 tag 进行，本 change 不改）；验证：笔记两处状态与归档事实一致，README 核查结论见本次汇报
-- [ ] 4.4 合入目标分支：在主工作树 `master` 上提交本 change 实现（commit 需当轮授权）；验证：`git log` 在 `master` 上可见本 change 提交，主工作树干净，无 wt 分支需清除
+- [x] 4.4 合入目标分支：在主工作树 `master` 上提交本 change 实现（commit 需当轮授权，`e7f507a`）；验证：`git log` 在 `master` 上可见本 change 提交，主工作树干净，无 wt 分支需清除
 
 ## Workflow follow-up
 
