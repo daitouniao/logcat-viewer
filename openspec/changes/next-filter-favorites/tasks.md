@@ -26,5 +26,5 @@
 ## 4. 集成验证与合入
 
 - [x] 4.1 全量测试与文档口径：运行 `dotnet test`（不可用则走 tstrun 反射 runner 并声明口径与已知跳过类别），相对基线无新增失败；新增文案断言按 `LocalizationService` 键取值比对（双语各一次），不使用硬编码中文断言；同批更新 `docs/TESTING.md` 的用例数与记录（主仓 `tests/logcat.Tests` 基线 932 不变，README 徽章与当前版本行不联动）；验证：测试输出全绿，文档数字与实测一致
-- [ ] 4.2 端到端手工核对：新增收藏后重启仍存在；四类收藏互不影响；应用收藏不改变开关；超 60 条淘汰最旧、读取时保留最近 60 条；单个非法条目不影响语言 / 主题 / 另一维度收藏；DLT 源不呈现 Tag 收藏区、logcat 源不呈现 APID / CTID 收藏区且数据仍保留；验证：手工逐条核对并记录结果
-- [ ] 4.3 wt 合入目标分支：把 `wt/next-filter-favorites` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交，`git worktree list` 仍列出该 wt，主工作树干净
+- [x] 4.2 端到端手工核对：新增收藏后重启仍存在；四类收藏互不影响；应用收藏不改变开关；超 60 条淘汰最旧、读取时保留最近 60 条；单个非法条目不影响语言 / 主题 / 另一维度收藏；DLT 源不呈现 Tag 收藏区、logcat 源不呈现 APID / CTID 收藏区且数据仍保留；验证：手工逐条核对并记录结果（用户 2026-12-11 手测通过）
+- [x] 4.3 wt 合入目标分支：把 `wt/next-filter-favorites` 合入 `master`；验证：`git log` 在 `master` 上可见本 change 提交，`git worktree list` 仍列出该 wt，主工作树干净（merge `3c96f98`）
