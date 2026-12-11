@@ -224,8 +224,9 @@ public sealed class FilterController
         if (conditions.IsEmpty)
         {
             // 全集与空集等价于未启用；保留面板上的全选勾选状态（design D1），只清视图。
+            // 有选中时按选中行口径恢复（design D7）：删除最后一个条件与 Esc 清除同样保持选中与原屏幕偏移。
             var keepAllLevels = LevelMask == FilterConditions.AllLevelsMask;
-            var cleared = Clear(visibleFirstDocRow: null);
+            var cleared = Clear(hasSelection ? anchorDocRow : null, rowOffset, hasSelection);
             if (keepAllLevels)
             {
                 LevelMask = FilterConditions.AllLevelsMask;
@@ -279,12 +280,13 @@ public sealed class FilterController
             _appliedAnchorDocRow = anchorDocRow;
             if (hasSelection && opened.AnchorPage is { } anchorPage)
             {
-                // 有选中行（design D4）：滚动与收敛目标都指向锚点解析出的命中视图行（存活即锚点行，
-                // 被滤掉即最近存活行，平距取前），按原屏幕行偏移钉回（design D2）。
+                // 有选中行（design D4）：滚动按锚点解析出的命中视图行钉回原屏幕行偏移（design D2）。
+                // 锚点行仍命中 → 保持选中；锚点行被滤掉 → 清空选择（不收敛到临近行），视口位置保持。
                 // 视图行号取页头首行结果集序号（Resolve 返回的是文档行号，命中视图两轴不同）。
+                var anchorAlive = anchorPage.Rows.Length > 0 && anchorPage.Rows[0].Ord == (uint)anchorDocRow;
                 _pendingScroll = anchorPage.FirstOrd;
                 _pendingScrollOffset = rowOffset;
-                _pendingSelectionTarget = anchorPage.FirstOrd;
+                _pendingSelectionTarget = anchorAlive ? anchorPage.FirstOrd : null;
             }
             else
             {

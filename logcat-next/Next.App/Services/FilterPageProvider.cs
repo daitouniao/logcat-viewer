@@ -58,7 +58,16 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
                 // 结果集只追加：命中数只增不减，晚到的旧条件计数不得回退视图行数（design D6）
                 _hitCount = hitCount;
             }
-            _docRows = docTotalRows > long.MaxValue ? long.MaxValue : (long)docTotalRows;
+            // 文档行数同样只增不减：采集态晚到的旧条件计数可能带 0 或更小值，
+            // 回退会让跳转二分上界失效（LocatePageAsync 直接返回 null 并永久记失败），表现为列表长期空白。
+            if (docTotalRows > 0)
+            {
+                var rows = docTotalRows > long.MaxValue ? long.MaxValue : (long)docTotalRows;
+                if (rows > _docRows)
+                {
+                    _docRows = rows;
+                }
+            }
         }
         NotifyChanged();
     }
@@ -171,7 +180,13 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
         {
             if (_jumpInflight.Count > 0 || _pendingJump is not null)
             {
-                _pendingJump = ord;   // 已有跳转在途：只保留最新目标
+                // 已有跳转在排队：同一视口区域内保留更早的目标（通常是视口首行），
+                // 避免链跳到视口末行、在视口顶部留下只能靠反向取页慢补的空洞；
+                // 目标跨区域（滚动/跳转离开当前区域）则改用新目标，保证滚动跟手。
+                if (_pendingJump is not { } pending || Math.Abs(ord - pending) > SequentialWindow)
+                {
+                    _pendingJump = ord;
+                }
                 return;
             }
 

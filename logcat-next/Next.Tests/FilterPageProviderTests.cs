@@ -265,9 +265,24 @@ public class FilterPageProviderTests
         Assert.Contains(fake.FullPageStarts, start => start > hits[^2] && start <= hits[^1]);
     }
 
-    /// <summary>拖动式连续目标只保留最新一次：在途跳转期间的中途目标被覆盖。</summary>
+    /// <summary>采集态晚到的旧条件计数带 0 文档行数时不得回退二分上界，否则跳转永久失败导致列表空白。</summary>
     [Fact]
-    public async Task RapidJumpTargetsKeepOnlyLatest()
+    public async Task StaleZeroDocRowsDoNotBreakJump()
+    {
+        var hits = Dense(20000);
+        var fake = new FakeQuery(hits);
+        using var provider = new FilterPageProvider(fake, (ulong)hits.Length, hits.Length);
+
+        provider.UpdateCounts((ulong)hits.Length, 0);
+
+        _ = provider.TryGetRow(10000);
+        await WaitRowAsync(provider, 10000);
+        Assert.NotNull(provider.TryGetRow(10000));
+    }
+
+    /// <summary>连续目标只保留最早一次：在途跳转期间的后续目标不抢占队列。</summary>
+    [Fact]
+    public async Task RapidJumpTargetsKeepEarliest()
     {
         var hits = Dense(20000);
         var fake = new FakeQuery(hits);
@@ -276,7 +291,7 @@ public class FilterPageProviderTests
         _ = provider.TryGetRow(0);
         await WaitRowAsync(provider, 4095);
 
-        // 第一个跳转在途时连续给出后续目标：中途目标被覆盖，只保留最新一次
+        // 第一个跳转在途时连续给出后续目标：保留最早的目标，避免链跳到视口尾行后留下视口顶部空洞
         using var gate = new ManualResetEventSlim(false);
         fake.Gate = gate;
         // 目标间距超过一页，确保「是否被丢弃」可从整页请求看出
@@ -289,9 +304,9 @@ public class FilterPageProviderTests
 
         var starts = fake.FullPageStarts;
         Assert.Contains(10000L, starts);
-        Assert.DoesNotContain(15000L, starts);
+        Assert.Contains(15000L, starts);
         Assert.DoesNotContain(15001L, starts);
-        Assert.Contains(15002L, starts);
+        Assert.DoesNotContain(15002L, starts);
     }
 
     /// <summary>取页失败不再重试：失败页对应的顺序区间只请求一次。</summary>

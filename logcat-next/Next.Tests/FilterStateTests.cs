@@ -481,6 +481,24 @@ public class FilterStateTests
         Assert.Equal(FilterConditions.AllLevelsMask, controller.LevelMask);
     }
 
+    /// <summary>删除最后一个条件（空条件套用）与 Esc 清除同口径：有选中时按选中行恢复并保持选中。</summary>
+    [Fact]
+    public async Task EmptyApplyWithSelectionRestoresAnchorRow()
+    {
+        var opener = new Opener();
+        var controller = MakeController(opener);
+        controller.Input = "hit";
+        await controller.ApplyAsync(0, 100);
+
+        controller.Input = "";
+        var action = await controller.ApplyAsync(500, 100, rowOffset: 3, hasSelection: true);
+
+        Assert.Equal(FilterAction.Cleared, action);
+        Assert.Equal(500, controller.ConsumeScrollRow());
+        Assert.Equal(3, controller.ConsumeScrollOffset());
+        Assert.Equal(500, controller.ConsumeSelectionTarget());
+    }
+
     /// <summary>非法 PID 保留原视图与输入，标出字段且不发起查询。</summary>
     [Fact]
     public async Task InvalidPidKeepsViewAndMarksField()
@@ -1082,20 +1100,20 @@ public class FilterStateTests
         Assert.Null(controller.ConsumeSelectionTarget());
     }
 
-    /// <summary>锚点行被滤掉：收敛目标转移最近存活行（平距取前）。</summary>
+    /// <summary>锚点行被滤掉：清空选择（不收敛到临近行），视口仍按原偏移钉到最近存活行。</summary>
     [Fact]
-    public async Task FilteredOutAnchorTransfersToNearestSurvivingRow()
+    public async Task FilteredOutAnchorClearsSelectionKeepingViewport()
     {
         var opener = new Opener { Hits = [3, 7] };
         var controller = MakeController(opener);
         controller.Input = "hit";
 
-        // 锚点 5 被滤掉：Resolve 取最近存活文档行 3（平距取前口径），命中视图行号 = 页 FirstOrd = 0
+        // 锚点 5 被滤掉：Resolve 取最近存活文档行 3，命中视图行号 = 页 FirstOrd = 0
         Assert.Equal(FilterAction.Applied, await controller.ApplyAsync(5, 100, rowOffset: 2, hasSelection: true));
 
         Assert.Equal(0, controller.ConsumeScrollRow());
         Assert.Equal(2, controller.ConsumeScrollOffset());
-        Assert.Equal(0, controller.ConsumeSelectionTarget());
+        Assert.Null(controller.ConsumeSelectionTarget());
     }
 
     /// <summary>命中为空：滚动与收敛目标均为空（窗口按空命中口径清空选择）。</summary>

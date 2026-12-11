@@ -198,9 +198,9 @@ public class CaptureSelectionFollowTests
         vm.NotifySelectionNonEmpty();   // 选中暂停跟随
         Assert.False(vm.FollowEnabled);
 
-        Assert.Equal(FilterAction.Applied, await vm.ApplyFilterAsync(500, rowOffset: 2, hasSelection: true));
+        Assert.Equal(FilterAction.Applied, await vm.ApplyFilterAsync(9, rowOffset: 2, hasSelection: true));
 
-        Assert.Equal(2, vm.ConsumeSelectionTarget());   // Resolve(500)=9 为文档行，命中视图行号 = 页 FirstOrd = 2
+        Assert.Equal(2, vm.ConsumeSelectionTarget());   // 锚点行 9 命中：命中视图行号 = 页 FirstOrd = 2，保持选中
         Assert.False(vm.FollowEnabled);                 // 跟随保持暂停
     }
 
