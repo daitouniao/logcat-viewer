@@ -29,6 +29,7 @@ public sealed class NextSettingsService : ISettingsService
         Value = store.Load() ?? new NextSettings { SchemaVersion = JsonNextSettingsStore.CurrentSchemaVersion };
         Value.RecentFiles ??= new List<string>();
         Value.ColumnWidthsByFormat ??= new Dictionary<string, double[]>(StringComparer.Ordinal);
+        Value.Favorites ??= new FavoriteSettings();
         // 旧版全局列宽只读迁移：仅当按格式记录尚无 Logcat 套时作为初值（spec 迁移场景）
         if (Value.ColumnWidths is { Length: > 0 } legacy
             && !Value.ColumnWidthsByFormat.ContainsKey(LogcatFormat))
@@ -45,6 +46,67 @@ public sealed class NextSettingsService : ISettingsService
 
     /// <summary>文件代理配置；缺失按空配置处理（消费者按关闭模式工作）。</summary>
     public FileProxySettings? FileProxy => Value.FileProxy;
+
+    /// <summary>
+    /// 某维度的过滤收藏（最近在前，design D4/D6）：只读视图，缺失按空列表处理。
+    /// </summary>
+    public IReadOnlyList<string> FavoritesFor(FavoriteDimension dimension)
+    {
+        var favorites = Value.Favorites!;
+        var list = dimension switch
+        {
+            FavoriteDimension.Tag => favorites.Tag,
+            FavoriteDimension.Message => favorites.Message,
+            FavoriteDimension.Apid => favorites.Apid,
+            _ => favorites.Ctid,
+        };
+        return list ?? [];
+    }
+
+    /// <summary>
+    /// 切换某维度的收藏：以输入文本 trim 后的值为准，已存在（大小写不敏感）则移除、
+    /// 否则新增到最前；每次变更整体落盘。返回本次是否新增（空文本不改动列表）。
+    /// </summary>
+    public bool ToggleFavorite(FavoriteDimension dimension, string? text)
+    {
+        var value = FilterFavorites.NormalizeValue(text);
+        if (value is null)
+        {
+            return false;
+        }
+
+        var (items, added) = FilterFavorites.Toggle(FavoritesFor(dimension), value);
+        SetFavorites(dimension, items);
+        return added;
+    }
+
+    /// <summary>清空某维度的收藏并落盘（其余维度不受影响）。</summary>
+    public void ClearFavorites(FavoriteDimension dimension)
+    {
+        SetFavorites(dimension, []);
+    }
+
+    void SetFavorites(FavoriteDimension dimension, IReadOnlyList<string> items)
+    {
+        var favorites = Value.Favorites!;
+        var list = items.ToList();
+        switch (dimension)
+        {
+            case FavoriteDimension.Tag:
+                favorites.Tag = list;
+                break;
+            case FavoriteDimension.Message:
+                favorites.Message = list;
+                break;
+            case FavoriteDimension.Apid:
+                favorites.Apid = list;
+                break;
+            default:
+                favorites.Ctid = list;
+                break;
+        }
+        Persist();
+    }
 
     /// <summary>最近打开的文件路径（最近在前）；列表变化时触发 <see cref="RecentFilesChanged"/>。</summary>
     public IReadOnlyList<string> RecentFiles => Value.RecentFiles!;
@@ -176,5 +238,6 @@ public sealed class NextSettingsService : ISettingsService
         RecentFiles = Value.RecentFiles,
         ColumnWidthsByFormat = Value.ColumnWidthsByFormat,
         FileProxy = Value.FileProxy,
+        Favorites = Value.Favorites,
     });
 }

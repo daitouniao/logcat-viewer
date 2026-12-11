@@ -1,6 +1,6 @@
 # 单元测试与覆盖率实操指南
 
-> 最后更新：2026-12-09
+> 最后更新：2026-12-10
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 > **CI 语言环境陷阱**（本地全绿、推送就红）见 §3.4。
@@ -15,6 +15,17 @@
 | 方法覆盖率 | 92.77% (295 / 318，判据「方法内 ≥1 行命中」)——同上，同一批采集 |
 | 统计口径   | 仅 Services + Models（UI 与设备/系统集成层已排除，见 §4）；主体已迁 `logcat-uicore/` |
 
+> 2026-12-10 **next-filter-favorites**：新壳过滤收藏（Tag / 正文 / APID / CTID 四类）。收藏随语言、主题、
+> 最近文件、列宽、文件代理配置同文件同节保存（`Favorites` 节，读取容错：坏条目 / 坏维度键不影响其他设置与其它维度）；
+> 收藏值整段保存（不按空白拆分）、单条 ≤200 标量、每类 ≤60 条（新增置最前、超限淘汰最旧）、大小写不敏感去重且保留原始大小写；
+> Tag 与正文复用既有选项浮层，APID / CTID 各加 18 DIP 悬浮收藏钮与仅含收藏区的浮层；应用收藏写回输入并收浮层、回焦置尾；
+> 清空走既有模态确认；反馈走状态栏并带维度名。
+> Next.Tests 835 → **860**（+25，全在 `FilterFavoritesTests`——设置层容错读写与归一化 / 切换 / 长度上限 / 按类清空 /
+> 会话内降级 23 条，另加双语文案键在位与经 `LocalizationService` 键取值各 1 条）。实测 Next.Tests **855/855**
+> （排除 `FileProxyIntegrationTests`，Debug；wt 内先 `cargo build -p logcore` 补引擎 dll，否则 72 条引擎相关用例级联失败）+
+> `FileProxyIntegration` **5/5** 单独验证（trx 读数；`dotnet test` 退出挂死按 §3.6 处理）；主仓 `logcat.Tests` **932** 维持
+> （本 change 不动主仓）；覆盖率未重采。
+>
 > 2026-12-09 **V0.2.0-pre4 发版验证**（master，Release）：主仓 `logcat.Tests` **932/932**（en-US）；Next.Tests **830/830**（排除 `FileProxyIntegrationTests`）+ `FileProxyIntegration` **5/5** 单独验证；MCP **328/328**（引擎 e2e 启用，0 跳过）；Rust 串行 **core 1053 + cabi 70**（2 ignored）。包 `logcat-V0.2.0-pre4-win-x64-fd.zip`（19 MB / 1286 文件）解压冒烟 4/4：9 工具齐全、打开 274 万行真实日志取行、engineVersion=0.2.0。覆盖率未重采。
 > 发版前修正 `LivePageProvider_GrowsTotal` 用例竞态：先让数据源增长再通知供给（补后缀是异步取页，源未增长时会取到空页且不再重试）。
 >

@@ -276,14 +276,30 @@
                  Watermark="{loc:Loc Key=Filter.Placeholder.Apid}"
                  Height="24" MinHeight="0" MinWidth="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="ApidOptionsButton" Canvas.Top="0" Content="★"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding FilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Favorites.ButtonTooltip}"
+                Click="OnApidOptionsClick" />
         <TextBox x:Name="CtidBox" Canvas.Top="0"
                  Text="{Binding CtidText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"
                  Watermark="{loc:Loc Key=Filter.Placeholder.Ctid}"
                  Height="24" MinHeight="0" MinWidth="0"
                  VerticalContentAlignment="Center"
-                 Padding="6,0" />
+                 Padding="6,0,20,0" />
+        <Button x:Name="CtidOptionsButton" Canvas.Top="0" Content="★"
+                Height="20" MinHeight="0" Width="18" Padding="0"
+                HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                Background="Transparent" BorderThickness="0"
+                Foreground="{DynamicResource Text.Muted}"
+                IsEnabled="{Binding FilterEnabled}"
+                ToolTip.Tip="{loc:Loc Key=Filter.Favorites.ButtonTooltip}"
+                Click="OnCtidOptionsClick" />
         <TextBox x:Name="FilterBox" Canvas.Top="0"
                  Text="{Binding FilterText, Mode=TwoWay}"
                  IsEnabled="{Binding TextFilterEnabled}"

@@ -60,6 +60,17 @@ public partial class MainWindow : Window
     RadioButton? _msgOpAll;
     CheckBox? _msgCaseCheck;
     CheckBox? _msgExcludeCheck;
+
+    /// <summary>
+    /// 过滤收藏区（spec next/filter-favorites）：Tag / 正文复用既有文本选项浮层，
+    /// APID / CTID 用各自的收藏浮层；收藏状态只在浮层内表达，不进内嵌钮高亮。
+    /// </summary>
+    FavoritesPanel? _tagFavorites;
+    FavoritesPanel? _messageFavorites;
+    FavoritesPanel? _apidFavorites;
+    FavoritesPanel? _ctidFavorites;
+    Flyout? _apidOptionsFlyout;
+    Flyout? _ctidOptionsFlyout;
     bool _copying;
     int _dragColumn = -1;
     double _dragStartX;
@@ -274,8 +285,8 @@ public partial class MainWindow : Window
         PlaceDimensionBox(NoarBox, "noar");
         PlaceDimensionBox(TypeBox, "type");
         PlaceDimensionBox(SubtypeBox, "subtype");
-        PlaceDimensionBox(ApidBox, "apid");
-        PlaceDimensionBox(CtidBox, "ctid");
+        PlaceWithOverlayButton(ApidBox, ApidOptionsButton, "apid");
+        PlaceWithOverlayButton(CtidBox, CtidOptionsButton, "ctid");
         var messageIndex = _layout.ColumnCount - 1;
         // 正文选项钮（design D12）：内嵌输入框右缘（方案甲），输入框占满正文列；窄窗钳制保持右侧裁剪
         var messageWidth = Math.Max(0, _layout.MessageWidth(available));
@@ -349,9 +360,10 @@ public partial class MainWindow : Window
     /// <summary>
     /// 文本维度选项浮层（design D12）：组合方式（任一 / 全部）、区分大小写、排除。
     /// 勾选即经视图模型生效（走防抖与等价判定链路），浮层常驻状态与输入解耦。
+    /// <paramref name="contentPanel"/> 回传内容面板，供追加收藏区（spec 收藏区入口）。
     /// </summary>
     void BuildTextOptionsFlyout(ref Flyout? flyout, string titleKey, ref RadioButton? opAny, ref RadioButton? opAll,
-        ref CheckBox? caseCheck, ref CheckBox? excludeCheck, Action onChanged)
+        ref CheckBox? caseCheck, ref CheckBox? excludeCheck, Action onChanged, out StackPanel? contentPanel)
     {
         var panel = new StackPanel { Spacing = 6, Margin = new Thickness(10) };
         panel.Children.Add(new TextBlock
@@ -385,6 +397,7 @@ public partial class MainWindow : Window
         panel.Children.Add(caseCheck);
         panel.Children.Add(excludeCheck);
 
+        contentPanel = panel;
         flyout = new Flyout { Content = panel };
     }
 
@@ -397,6 +410,7 @@ public partial class MainWindow : Window
         }
         _tagOptionsFlyout ??= BuildTagOptionsFlyout();
         SyncTextOptionsFlyout(_vm.Filter.TagOptions, _tagOpAny, _tagOpAll, _tagCaseCheck, _tagExcludeCheck);
+        _tagFavorites?.Refresh();
         _tagOptionsFlyout.ShowAt(TagOptionsButton);
     }
 
@@ -411,7 +425,9 @@ public partial class MainWindow : Window
                     return;
                 }
                 _vm.TagOptions = new FilterTextOptions(all.IsChecked == true, c.IsChecked == true, x.IsChecked == true);
-            });
+            }, out var content);
+        _tagFavorites = CreateFavoritesPanel(FavoriteDimension.Tag);
+        content!.Children.Add(_tagFavorites.Root);
         return _tagOptionsFlyout!;
     }
 
@@ -424,6 +440,7 @@ public partial class MainWindow : Window
         }
         _messageOptionsFlyout ??= BuildMessageOptionsFlyout();
         SyncTextOptionsFlyout(_vm.Filter.MessageOptions, _msgOpAny, _msgOpAll, _msgCaseCheck, _msgExcludeCheck);
+        _messageFavorites?.Refresh();
         _messageOptionsFlyout.ShowAt(MessageOptionsButton);
     }
 
@@ -438,8 +455,200 @@ public partial class MainWindow : Window
                     return;
                 }
                 _vm.MessageOptions = new FilterTextOptions(all.IsChecked == true, c.IsChecked == true, x.IsChecked == true);
-            });
+            }, out var content);
+        _messageFavorites = CreateFavoritesPanel(FavoriteDimension.Message);
+        content!.Children.Add(_messageFavorites.Root);
         return _messageOptionsFlyout!;
+    }
+
+    // ── 过滤收藏（spec next/filter-favorites） ──
+
+    /// <summary>打开 APID 收藏浮层（仅收藏区；该维度无组合方式等文本选项）。</summary>
+    void OnApidOptionsClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        if (_apidOptionsFlyout is null)
+        {
+            _apidOptionsFlyout = BuildFavoritesOnlyFlyout(FavoriteDimension.Apid, ref _apidFavorites);
+        }
+        _apidFavorites?.Refresh();
+        _apidOptionsFlyout.ShowAt(ApidOptionsButton);
+    }
+
+    /// <summary>打开 CTID 收藏浮层（仅收藏区）。</summary>
+    void OnCtidOptionsClick(object? sender, RoutedEventArgs e)
+    {
+        if (!_vm.FilterEnabled)
+        {
+            return;
+        }
+        if (_ctidOptionsFlyout is null)
+        {
+            _ctidOptionsFlyout = BuildFavoritesOnlyFlyout(FavoriteDimension.Ctid, ref _ctidFavorites);
+        }
+        _ctidFavorites?.Refresh();
+        _ctidOptionsFlyout.ShowAt(CtidOptionsButton);
+    }
+
+    /// <summary>仅含收藏区的浮层（APID / CTID）。</summary>
+    Flyout BuildFavoritesOnlyFlyout(FavoriteDimension dimension, ref FavoritesPanel? panel)
+    {
+        var content = new StackPanel { Spacing = 6, Margin = new Thickness(10) };
+        panel = CreateFavoritesPanel(dimension);
+        content.Children.Add(panel.Root);
+        return new Flyout { Content = content };
+    }
+
+    FavoritesPanel CreateFavoritesPanel(FavoriteDimension dimension) => new(
+        dimension,
+        () => CurrentDimensionText(dimension),
+        () => _vm.FavoritesFor(dimension),
+        text => ToggleFavorite(dimension, text),
+        text => ApplyFavorite(dimension, text),
+        () => ClearFavoritesAsync(dimension));
+
+    /// <summary>某维度的当前输入文本（收藏 / 移除动作与当前项标记的判据）。</summary>
+    string CurrentDimensionText(FavoriteDimension dimension) => dimension switch
+    {
+        FavoriteDimension.Tag => _vm.TagText,
+        FavoriteDimension.Message => _vm.FilterText,
+        FavoriteDimension.Apid => _vm.ApidText,
+        _ => _vm.CtidText,
+    };
+
+    /// <summary>收藏 / 取消收藏：走视图模型（状态栏反馈 + 落盘），随后刷新收藏区。</summary>
+    void ToggleFavorite(FavoriteDimension dimension, string text)
+    {
+        _vm.ToggleFavorite(dimension, text);
+        // 刷新延到下一轮事件循环：收藏区当前正处理收藏按钮的点击，先移除自身会打断派发
+        Dispatcher.UIThread.Post(() => RefreshFavoritesPanel(dimension));
+    }
+
+    /// <summary>
+    /// 应用某条收藏（spec 应用收藏）：写回该维度输入（沿用防抖自动生效），
+    /// 收起浮层、焦点回输入框、光标置于末尾。
+    /// </summary>
+    void ApplyFavorite(FavoriteDimension dimension, string text)
+    {
+        switch (dimension)
+        {
+            case FavoriteDimension.Tag:
+                _vm.TagText = text;
+                break;
+            case FavoriteDimension.Message:
+                _vm.FilterText = text;
+                break;
+            case FavoriteDimension.Apid:
+                _vm.ApidText = text;
+                break;
+            default:
+                _vm.CtidText = text;
+                break;
+        }
+        CloseFavoritesFlyout(dimension);
+        // 浮层收起后再回焦与置尾（延一轮事件循环，避免浮层关闭过程抢回焦点）
+        Dispatcher.UIThread.Post(() => FocusDimensionInput(dimension));
+    }
+
+    void CloseFavoritesFlyout(FavoriteDimension dimension)
+    {
+        switch (dimension)
+        {
+            case FavoriteDimension.Tag:
+                _tagOptionsFlyout?.Hide();
+                break;
+            case FavoriteDimension.Message:
+                _messageOptionsFlyout?.Hide();
+                break;
+            case FavoriteDimension.Apid:
+                _apidOptionsFlyout?.Hide();
+                break;
+            default:
+                _ctidOptionsFlyout?.Hide();
+                break;
+        }
+    }
+
+    /// <summary>焦点回该维度输入框，光标置于末尾。</summary>
+    void FocusDimensionInput(FavoriteDimension dimension)
+    {
+        var box = dimension switch
+        {
+            FavoriteDimension.Tag => TagBox,
+            FavoriteDimension.Message => FilterBox,
+            FavoriteDimension.Apid => ApidBox,
+            _ => CtidBox,
+        };
+        box.Focus();
+        if (box is TextBox text)
+        {
+            text.CaretIndex = text.Text?.Length ?? 0;
+        }
+    }
+
+    /// <summary>清空某维度收藏（模态确认通过后执行；反馈走状态栏）。</summary>
+    async Task ClearFavoritesAsync(FavoriteDimension dimension)
+    {
+        if (!await ConfirmClearFavoritesAsync(dimension))
+        {
+            return;
+        }
+        _vm.ClearFavorites(dimension);
+        RefreshFavoritesPanel(dimension);
+    }
+
+    /// <summary>刷新指定维度的收藏区（浮层展开 / 收藏变更后）。</summary>
+    void RefreshFavoritesPanel(FavoriteDimension dimension)
+    {
+        var panel = dimension switch
+        {
+            FavoriteDimension.Tag => _tagFavorites,
+            FavoriteDimension.Message => _messageFavorites,
+            FavoriteDimension.Apid => _apidFavorites,
+            _ => _ctidFavorites,
+        };
+        panel?.Refresh();
+    }
+
+    /// <summary>清空收藏确认（沿用既有模态确认窗口模式，文案随运行时语言切换）。</summary>
+    async Task<bool> ConfirmClearFavoritesAsync(FavoriteDimension dimension)
+    {
+        var loc = LocalizationService.Instance;
+        var ok = new Button { Content = loc["Capture.ClearConfirmOk"], IsDefault = true, HorizontalAlignment = HorizontalAlignment.Right };
+        var cancel = new Button { Content = loc["Capture.ClearConfirmCancel"], IsCancel = true };
+        var dialog = new Window
+        {
+            Title = loc["Filter.Favorites.ClearConfirmTitle"],
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(20),
+                Spacing = 16,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = string.Format(loc["Filter.Favorites.ClearConfirmText"], _vm.FavoriteDimensionLabel(dimension)),
+                        TextWrapping = TextWrapping.Wrap,
+                    },
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { ok, cancel },
+                    },
+                },
+            },
+        };
+        ok.Click += (_, _) => dialog.Close(true);
+        cancel.Click += (_, _) => dialog.Close(false);
+        return await dialog.ShowDialog<bool>(this);
     }
 
     static void SyncTextOptionsFlyout(FilterTextOptions options, RadioButton? opAny, RadioButton? opAll,
@@ -1992,6 +2201,11 @@ public partial class MainWindow : Window
                 RefreshHeaderTexts();
                 RefreshLevelTexts();
                 RefreshAdvancedTexts();
+                // 收藏区文案随语言切换即时刷新（浮层内容由代码构造，不走 XAML 绑定）
+                _tagFavorites?.Refresh();
+                _messageFavorites?.Refresh();
+                _apidFavorites?.Refresh();
+                _ctidFavorites?.Refresh();
             });
         }
     }
