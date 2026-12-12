@@ -1322,3 +1322,49 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 - 数字看着不对 → §5，先查分母（§5.1）。
 - 数字好看但心里没底 → [`UT-AUDIT.md`](UT-AUDIT.md) 跑变异测试。
 - MCP 服务端（Node）→ §7，`npm --prefix mcp test`。
+- 发版 / push 前一次过 CI → §10，`bash scripts/ci-check.sh`。
+
+---
+
+## 10. 一键 CI 预检（发版 / push 前，2026-12-12 新增）
+
+`scripts/ci-check.sh` 把 GitHub CI 的四个作业面在本地一次跑齐，环境变量按 CI 口径自动设好，
+不再需要手工拼四套命令（run-tests-en-us.sh 只覆盖 cs 面，其余三面此前全靠手工）：
+
+| 面   | 对应 CI 作业 | 实际执行 |
+| ---- | ------------ | -------- |
+| rust | `rust` 作业  | `cargo build` + `cargo test --workspace -- --test-threads=1`（串行；2 条 `#[ignore]` 不跑，与 CI 同口径） |
+| cs   | `test` 作业前半 | `dotnet build/test tests/logcat.Tests`（Release + `LOGCAT_FORCE_UI_CULTURE=en-US`） |
+| next | `test` 作业后半 | `dotnet build/test logcat-next/Next.Tests`（Release） |
+| mcp  | `mcp` 作业   | `npm ci`（缺 node_modules 时）+ `npm run build` + `node --test`（`LOGCAT_LOGCORE_DLL` 指 debug dll，引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree，CI 同款步骤） |
+
+```bash
+bash scripts/ci-check.sh              # 全量
+bash scripts/ci-check.sh rust mcp     # 只跑指定面（可多个）
+bash scripts/ci-check.sh --fail-fast  # 任一面失败即停（默认跑完全部再汇总）
+bash scripts/ci-check.sh mcp --fresh  # mcp 面强制 npm ci
+```
+
+脚本行为：
+
+- **步骤 0 恒为 `cargo build`**（debug）：C# IT、Next 互操作与 MCP e2e 共用
+  `logcore/target/debug/logcore.dll` 与 `logcore-test-proxy.exe`，与 CI 相同；
+- **环境自动设好**：`LOGCAT_FORCE_UI_CULTURE=en-US`（语言）、`TMP/TEMP` 指向仓库内
+  `.tmp-test-temp`（对普通终端无害，对沙箱是绕过配方）、`LOGCAT_LOGCORE_DLL`（mcp 面）；
+- **跑完汇总再退出**：任一面失败不中断其余面（除非 `--fail-fast`），末尾打印各面
+  PASS/FAIL 与耗时；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
+- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`，失败面可直接翻日志。
+
+与 CI 的唯一差异：CI 的 mcp 用 Node 26/22 双版本矩阵，本地只跑当前 Node 版本
+（跨版本回归历史上只在依赖漂移上出过问题，`--fresh` 可复核锁文件安装）。
+
+实跑记录（2026-12-12）：**四面全 PASS，总 7 分 3 秒**——rust 1058 过 / 2 ignored（47s）、
+cs 932/932（30s）、next 905/905（8s）、mcp 340/340 + 发现链回退 65/65 零跳过（155s）。
+TMP/TEMP 重定向生效，此前 §3.5 的「删工作区目录」类伪失败在实跑中未出现。
+
+> 已知坑：报「failed to remove ... logcore-test-proxy.exe / 拒绝访问（os error 5）」时，
+> 是上一轮测试残留的 `logcore-test-proxy.exe` 进程锁住了 exe（脚本失败分支会提示），
+> `tasklist | findstr logcore-test-proxy` 找到后 taskkill 再重跑即可。
+
+> 注意：脚本在本机普通终端跑才是 CI 真口径。AI 工具沙箱里跑会有已知的
+> 「删工作区目录」类伪失败（§3.5），结果不可作为 push 依据。
