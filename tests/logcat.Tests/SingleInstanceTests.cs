@@ -5,10 +5,21 @@ using Xunit;
 namespace logcat.Tests;
 
 /// <summary>
+/// 单实例互斥量相关用例共用一个禁用并行 collection：两类用例都会真实持有
+/// <c>Local\logcat-viewer-single-instance</c> 这类固定名字的互斥量，并行跑会互抢，
+/// 表现为「全量偶发失败、单跑必过」（2026-12-12 全量观测到一次）。
+/// </summary>
+[CollectionDefinition("SingleInstance", DisableParallelization = true)]
+public sealed class SingleInstanceCollection
+{
+}
+
+/// <summary>
 /// 单实例守卫（任务 6.1，spec「单实例」，决策 D13 / BREAKING 行为变更）：
 /// 已持有时 TryAcquire 返回 false、释放后可获取、两个守卫对象互斥（第二实例启动即退出
 /// 的判定路径）。真双进程冒烟属维护者手工项（自动化覆盖同进程语义，互斥量语义等价）。
 /// </summary>
+[Collection("SingleInstance")]
 public class SingleInstanceTests
 {
     [Fact]

@@ -16,10 +16,23 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/server';
 import { request, startServer, type ServerProcess } from './helpers/server-process.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const DLL_PATH = path.resolve(here, '..', '..', '..', 'logcore', 'target', 'debug', 'logcore.dll');
-const dllGate = existsSync(DLL_PATH)
-  ? false
-  : `${DLL_PATH} not found; ABI introspection e2e requires the library`;
+
+/**
+ * dll 查找链：环境变量（预检脚本指向本次运行的原生库快照）→ 开发树 debug 产物。
+ * 不写死开发树路径：rust 面重链 target 目录期间，读原件的用例会撞上「dll 正在被写入」，
+ * 表现为打开文档失败（2026-12-12 四面并发复现一次）。
+ */
+const DLL_PATH = (() => {
+  const fromEnv = process.env.LOGCAT_LOGCORE_DLL;
+  if (fromEnv !== undefined && fromEnv !== '') {
+    return existsSync(fromEnv) ? fromEnv : null;
+  }
+  const devtree = path.resolve(here, '..', '..', '..', 'logcore', 'target', 'debug', 'logcore.dll');
+  return existsSync(devtree) ? devtree : null;
+})();
+const dllGate = DLL_PATH === null
+  ? 'logcore.dll not found; ABI introspection e2e requires the library'
+  : false;
 
 let fixtureDir = '';
 let fixturePath = '';
@@ -64,7 +77,7 @@ async function callTool(
 
 describe('ABI 自省诊断（引擎端到端）', { skip: dllGate }, () => {
   it('abi_info_diagnostic_on_stderr', { timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH });
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
     try {
       await initialize(server, 1);
 
@@ -72,7 +85,7 @@ describe('ABI 自省诊断（引擎端到端）', { skip: dllGate }, () => {
       assert.ok(!opened.isError, '文档打开成功');
 
       const stderr = server.stderrText();
-      assert.ok(stderr.includes(DLL_PATH), '诊断含 dll 路径');
+      assert.ok(stderr.includes(DLL_PATH ?? ''), '诊断含 dll 路径');
       assert.match(stderr, /engine abi introspection:/, '诊断含自省标识');
       assert.match(stderr, /abiVersion=1/, '诊断含 ABI 版本');
       assert.match(stderr, /engineVersion=/, '诊断含引擎版本');

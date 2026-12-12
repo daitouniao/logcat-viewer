@@ -16,9 +16,23 @@ internal static class LogcoreTestSupport
 
     internal static string RepoRoot() => Root.Value;
 
-    internal static string DebugDll() => Path.Combine(RepoRoot(), "logcore", "target", "debug", "logcore.dll");
+    /// <summary>
+    /// 引擎 dll：优先取环境变量 LOGCAT_LOGCORE_DLL（预检脚本用它指向本次运行的原生库快照，
+    /// 好让 rust 面独占 cargo 的 target 目录重链而不撞锁），未置位时回落开发树 cargo 产物。
+    /// </summary>
+    internal static string DebugDll()
+    {
+        var fromEnv = Environment.GetEnvironmentVariable("LOGCAT_LOGCORE_DLL");
+        if (!string.IsNullOrEmpty(fromEnv))
+        {
+            return fromEnv;
+        }
+        return Path.Combine(RepoRoot(), "logcore", "target", "debug", "logcore.dll");
+    }
 
-    internal static string TestProxyExe() => Path.Combine(RepoRoot(), "logcore", "target", "debug", "logcore-test-proxy.exe");
+    /// <summary>测试代理 exe：跟随 dll 同目录（快照目录同时含 dll 与代理 exe）。</summary>
+    internal static string TestProxyExe() =>
+        Path.Combine(Path.GetDirectoryName(DebugDll())!, "logcore-test-proxy.exe");
 
     internal static void EnsureLibrary()
     {

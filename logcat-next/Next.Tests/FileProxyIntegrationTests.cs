@@ -26,8 +26,21 @@ public class FileProxyIntegrationTests
         }
     }
 
-    static string ProxyExe => Path.Combine(
-        RepoRoot, "logcore", "target", "debug", "logcore-test-proxy.exe");
+    /// <summary>
+    /// 测试代理 exe：跟随 dll 所在目录。预检脚本把 LOGCORE_DLL 指向本次运行的原生库快照，
+    /// 快照目录同时含 dll 与代理 exe；未置位时回落开发树 cargo 产物。
+    /// </summary>
+    static string ProxyExe
+    {
+        get
+        {
+            var fromEnv = Environment.GetEnvironmentVariable("LOGCORE_DLL");
+            var dir = string.IsNullOrEmpty(fromEnv)
+                ? Path.Combine(RepoRoot, "logcore", "target", "debug")
+                : Path.GetDirectoryName(fromEnv)!;
+            return Path.Combine(dir, "logcore-test-proxy.exe");
+        }
+    }
 
     static async Task<Process> StartProxyAsync(string pipe, string serveDir)
     {

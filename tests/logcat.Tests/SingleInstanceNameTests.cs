@@ -6,7 +6,9 @@ namespace logcat.Tests;
 /// <summary>
 /// 互斥量名可注入（design D6）：andtools 传自己的名字与 logcat 并存运行，两 exe 互不抢占；
 /// 缺省构造拿 logcat 现名（既有 SingleInstanceTests 零改动覆盖该口径，此处只测注入名）。
+/// 与 SingleInstanceTests 同属 <c>SingleInstance</c> collection：两者都持有固定名互斥量。
 /// </summary>
+[Collection("SingleInstance")]
 public class SingleInstanceNameTests : IDisposable
 {
     readonly List<SingleInstance> _instances = new();

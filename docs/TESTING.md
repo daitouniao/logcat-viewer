@@ -11,7 +11,7 @@
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内 933/935（余 2 条为沙箱伪失败类，见 §3.5/§3.7） |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1058 + cabi 70 = 1128 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
 | next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **905** | 前置同上（装载层探测 debug dll）；沙箱内 896/905（9 条沙箱伪失败类） |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **340**（主 run）+ **63**（发现链回退 run） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **340**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 
@@ -345,8 +345,11 @@ CI_CHECK_TEMP_ROOT="$TEMP/logcat-test-tmp" bash scripts/ci-check.sh
 - 只影响 cs 面。rust / next 的已知伪失败类不经环境修复（上表原因）；未置位时脚本行为与历史口径完全一致；
 - 专用目录满了手动清（区外清理不受拦截）。
 
-> 附：引擎 dll（`logcore/target/debug/logcore.dll`）是四面共用的产物，**cargo 与
-> dotnet test 不得并行**——rust 重链期间 dll 是半成品，cs IT 会报「不是有效的 x64 DLL」。
+> 附：引擎 dll（`logcore/target/debug/logcore.dll`）是四面共用的产物。**消费者不直接读它**：
+> 预检脚本先把 `cargo build` 的产物连同 `logcore-test-proxy.exe` 复制成本次运行的快照
+> （`.tmp-test/ci-native/<运行戳>/`），cs / next / mcp 经环境变量读快照（`LOGCAT_LOGCORE_DLL` /
+> `LOGCORE_DLL`），rust 面才独占 target 目录重链，因此四面可以并行。手动跑 `dotnet test`
+> 不必设这两个变量（未置位时回落 `logcore/target/debug`，与历史口径一致）。
 >
 > 附：后台跑 ci-check **不要接管道**（如 `| tail`）——脚本经 `tee` 落日志，偶发的子进程泄漏
 > 会继承管道写端导致 tee 不退出、管道消费方在脚本正常结束后仍挂住。后台跑用文件重定向，
@@ -494,47 +497,63 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | rust | `rust` 作业 | `cargo build` + `cargo test --workspace -- --test-threads=1`（串行；2 条 `#[ignore]` 不跑，同 CI） |
 | cs | `test` 作业前半 | `dotnet build/test tests/logcat.Tests`（Release + `LOGCAT_FORCE_UI_CULTURE=en-US`） |
 | next | `test` 作业后半 | `dotnet build/test logcat-next/Next.Tests`（Release） |
-| mcp | `mcp` 作业 | `npm ci`（缺 node_modules 时）+ `npm run build` + 主 run `node --test`（`LOGCAT_LOGCORE_DLL` 指 debug dll，引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree：探针 + 定点一条真实读取，CI 同款步骤）；主 run 与回退验证在面内并发 |
+| mcp | `mcp` 作业 | `npm ci`（缺 node_modules 时）+ `npm run build` + 主 run `node --test`（引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree：探针 + 定点一条真实读取，CI 同款步骤） |
 
 ```bash
-bash scripts/ci-check.sh              # 全量（默认：rust 先独占跑，cs + next + mcp 并发）
+bash scripts/ci-check.sh              # 全量（默认：四面同时跑）
 bash scripts/ci-check.sh --serial     # 面间串行（rust→cs→next→mcp），逐面看日志用
 bash scripts/ci-check.sh rust mcp     # 只跑指定面（可多个）
 bash scripts/ci-check.sh --fail-fast  # 任一面失败即停（默认跑完全部再汇总；仅串行模式生效）
 bash scripts/ci-check.sh mcp --fresh  # mcp 面强制 npm ci
+CI_CHECK_TIMEOUT=900 bash scripts/ci-check.sh   # 单面超时秒数（默认 1800，0 = 不超时）
+MCP_TEST_CONCURRENCY=4 bash scripts/ci-check.sh # mcp 面文件级并发（默认 8）
 CI_CHECK_TEMP_ROOT="$TEMP/logcat-test-tmp" bash scripts/ci-check.sh   # AI 沙箱降噪（§3.7）
 ```
 
 脚本行为：
 
-- **步骤 0 恒为 `cargo build`**（debug）：C# IT、Next 互操作与 MCP e2e 共用
-  `logcore/target/debug/logcore.dll` 与 `logcore-test-proxy.exe`，与 CI 相同；
-- **rust 面先独占跑**：`cargo test` 会重链 target 下的 debug dll，与其它面加载中的
-  dll 相撞报 `LNK1104`（2026-12-12 实测），故默认模式下 rust 收尾后再并发其余三面；
-- **mcp 面内并发**：主 run 与发现链回退验证互不依赖（前者环境变量指 dll、后者置空走
-  devtree，夹具与缓存目录各自隔离），并发执行并各落一份 `<时间戳>.mcp-main.log` /
-  `.mcp-fallback.log`，失败时分别打印尾部；
+- **步骤 0 串行三件事**：`cargo build`（debug）→ 原生库快照（把 `logcore.dll` 与
+  `logcore-test-proxy.exe` 复制到 `.tmp-test/ci-native/<运行戳>/`）→ mcp 的 `npm ci` /
+  `npm run build` 与**发现链回退验证**。回退验证必须抢在 rust 面重链之前：它就是要经
+  开发树解析到 `logcore/target/debug` 的真实 dll 并读一次（实测约 1s）；
+- **四面同时跑**：cs / next / mcp 经环境变量读快照（`LOGCAT_LOGCORE_DLL` / `LOGCORE_DLL`），
+  rust 面独占 `logcore/target/debug` 自由重链。原因是 `cargo test` 会把 dev profile 的 dll
+  重链成 test profile 版本（`test-support` 特性经 dev-dependencies 打开，两份不是同一份
+  文件），任何读原件的面都会撞 `LNK1104` —— 消费者改读快照即可彻底避开；
+- **防重入**：`.tmp-test/ci-check.lock`（`mkdir` 原子锁 + PID 存活校验）。已有运行在跑时
+  拒绝启动并打印存活 PID；陈旧锁（PID 已消失）自动清理，异常退出由 `trap` 收尾；
+- **单面超时**：`CI_CHECK_TIMEOUT`（默认 1800s）。超时记 `TIMEOUT`、打印该面日志尾部、
+  退出码 1；超时只终止该面的直接进程，孙进程（`testhost` / `node`）可能残留，脚本会打印清理提示；
+- **mcp 文件级并发上限**：`MCP_TEST_CONCURRENCY`（默认 8）。不限并发时近核数个 node 进程会与
+  rust 面的落盘用例抢 I/O，实测把 rust 面从 59s 拖到 82s、整轮从 82s 涨到 105s；限到 8 后
+  mcp 面自身仍由最慢文件决定（约 73s），整轮回到最慢面 + 准备段；
 - **环境自动设好**：`LOGCAT_FORCE_UI_CULTURE=en-US`、`TMP/TEMP` 指向仓库内
-  `.tmp-test-temp`（普通终端无害，沙箱必要）、`LOGCAT_LOGCORE_DLL`（mcp 面）；
+  `.tmp-test-temp`（普通终端无害，沙箱必要）、`LOGCAT_LOGCORE_DLL` / `LOGCORE_DLL` 指向快照；
 - **跑完汇总再退出**：任一面失败不中断其余面（除非串行 + `--fail-fast`），末尾打印各面
-  PASS/FAIL 与耗时；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
-- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`（默认并行模式下各面还有
-  独立的 `<时间戳>.<面>.log`，主日志只有心跳与汇总，失败面自动打印日志末尾 40 行）；
-- **默认并行**：面关心跳每 20s 报一次进度，墙钟 ≈ rust 面 + 其余面中的最慢者
-  （本机 mcp 面约 1 分钟量级，为主 run 的大样本墙钟用例所钉）。
+  PASS/FAIL、耗时与总墙钟；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
+- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<运行戳>.log`（并行模式下各面还有
+  独立的 `<运行戳>.<面>.log`，主日志只有准备段、心跳与汇总，失败面自动打印日志末尾 40 行）；
+- **默认并行**：面关心跳每 20s 报一次进度，墙钟 ≈ 准备段（约 6s）+ 四面中的最慢者
+  （本机 mcp 面约 73s，由单文件的两条 25s 级大样本用例钉住）。
 
 与 CI 的唯一差异：CI 的 mcp 用 Node 26/22 双版本矩阵，本地只跑当前 Node 版本
-（`--fresh` 可复核锁文件安装）。
+（`--fresh` 可复核锁文件安装）；本地 mcp 主 run 额外带 `--test-concurrency`（CI 用 `npm test`，
+不设该参数——限并发只为压本地四面并发的 I/O 争用，不影响用例本身）。
 
 **实跑记录**（2026-12-12，本机；沙箱口径，`CI_CHECK_TEMP_ROOT` 置位）：
 
-- 默认全量 **四面全 PASS**：rust 60s → 并发 cs 55s / next 31s / mcp 84s，墙钟约 2 分 24 秒
-  （改造前串行约 4 分 50 秒）；
-- `--serial` 全量 **四面全 PASS**：rust 64s、cs 51s、next 22s、mcp 64s，合计约 3 分 21 秒；
-- mcp 面单独跑：主 run **340/340 零跳过**（约 58s）、回退验证 **1/1**（探针 + 定点用例，
-  合计约 1.2s），面总耗时 63s（改造前 186s：主 run 139s + 回退 41s）；
-- 夹具缩容实测：`open progress cancel` 27.5s、`open cancel e2e` 24.8s（原 55s / 79s）；
-  `export` 取消用例 33.6s（原 87s）。
+- 默认全量 **四面全 PASS**：准备段约 6s，随后 rust 59s / cs 61s / next 31s / mcp 73s 同时跑，
+  **总墙钟 82s**（改造前 2 分 24 秒 = rust 64s 独占 + 其余三面并发；再之前串行约 4 分 50 秒）；
+- `--serial` 全量四面全 PASS（rust 53s / cs 46s / next 20s / mcp 60s，总墙钟 189s），逐面日志用；
+- 不限 mcp 并发时对照：rust 95~96s、cs 58~66s、mcp 59~74s，总墙钟 **105~107s**
+  （I/O 争用把 rust 面拖慢，故默认加并发上限）；
+- `rust cs` 两面（不含 mcp）：rust 59s / cs 46s，总墙钟 62s——说明 mcp 的大样本夹具是主要争用源；
+- mcp 面单独跑：主 run **340/340 零跳过**、回退验证 **1/1**（探针命中 devtree + 定点用例）；
+- 稳定性探针：并发起第二份运行被锁拒绝（退出码 2）；陈旧锁（PID 已消失）自动清理后正常跑；
+  `CI_CHECK_TIMEOUT=1` 时该面记 `TIMEOUT` 且退出码 1；环境变量注入经负向探针确认
+  （把 `LOGCAT_LOGCORE_DLL` / `LOGCORE_DLL` 指向不存在的路径，C# IT 与 Next e2e 分别报「缺少 …」）；
+- 夹具缩容实测（沿上轮）：`open progress cancel` 27.5s、`open cancel e2e` 24.8s、
+  `export` 取消用例 33.6s。
 
 > **push 门禁（AGENTS §一.7）**：脚本在本机**普通终端**跑才是 CI 真口径；沙箱结果不作为
 > push 依据。全绿才可 push；只跑部分面不算验证。
