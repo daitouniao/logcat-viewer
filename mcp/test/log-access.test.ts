@@ -4,15 +4,17 @@
  * 契约部分（`list tool` / `search count tool` / `rows tool` /
  * `engine unavailable degradation` / `doc session lifecycle`）不依赖引擎：
  * 入参校验与拒绝路径必须先于任何引擎触碰，错误码即契约（spec「错误语义」）。
- * 端到端部分（`log access e2e` / `open progress cancel` / `open cancel e2e`）
- * 需要真实 logcore.dll：找不到 dll 时跳过并计数——CI 的 mcp 作业先构建引擎
- * 并注入 LOGCAT_LOGCORE_DLL，本地开发树命中回退查找时自动启用。
+ * 端到端部分（`log access e2e`）需要真实 logcore.dll：找不到 dll 时跳过并
+ * 计数——CI 的 mcp 作业先构建引擎并注入 LOGCAT_LOGCORE_DLL，本地开发树命中
+ * 回退查找时自动启用。墙钟慢用例（`open progress cancel` / `open cancel e2e`
+ * 与 500 万行大样本夹具）已拆至 `log-access-slow.test.ts`：文件级并行 +
+ * 发现链回退 run 定点运行本文件时不再重跑慢用例（change `mcp-e2e-speedup`）。
  *
  * 过滤 JSON 语义以 `crates/core/src/filter.rs` 为准：`case: true` 为大小写
  * 敏感（原样比较），缺省 `false` 折叠不敏感；`exclude: true` 为列级取反。
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, appendFileSync, statSync, rmSync, writeFileSync, closeSync, openSync } from 'node:fs';
+import { existsSync, mkdtempSync, appendFileSync, statSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,13 +74,10 @@ function logLine(n: number): string {
 
 let fixtureDir: string;
 let fixturePath: string;
-let bigPath: string;
 /** GBK 夹具路径（编码判定与正文归一的端到端取证）。 */
 let gbkPath: string;
 /** 夹具逐行字节长度（侧车夹具的行偏移复验口径）。 */
 let fixtureLineBytes: number[] = [];
-
-const bigLineCount = 5_000_000;
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-test-'));
@@ -102,22 +101,6 @@ before(() => {
       Buffer.from('10-08 00:00:01.000 1000 2000 D SurfaceFlinger: routine event\n', 'utf8'),
     ]),
   );
-
-  // 大样本（打开取消/进度用）：约 1.2M 行，装载耗时以秒计，给取消留窗口。
-  bigPath = path.join(fixtureDir, 'big.log');
-  const handle = openSync(bigPath, 'w');
-  const chunk: string[] = [];
-  for (let n = 1; n <= bigLineCount; n += 1) {
-    chunk.push(
-      `10-08 ${String(Math.floor(n / 60000) % 24).padStart(2, '0')}:${String(Math.floor(n / 1000) % 60).padStart(2, '0')}.${String(n % 1000).padStart(3, '0')} ${1000 + (n % 7)} ${2000 + (n % 5)} D ChunkTag: fill line ${n} padding padding padding`,
-    );
-    if (chunk.length >= 50_000) {
-      appendFileSync(handle, `${chunk.join('\n')}\n`, 'utf8');
-      chunk.length = 0;
-    }
-  }
-  if (chunk.length > 0) appendFileSync(handle, `${chunk.join('\n')}\n`, 'utf8');
-  closeSync(handle);
 });
 
 after(() => {
@@ -176,26 +159,6 @@ function assertFailure(result: ToolResult, code: string): void {
 function assertSuccess(result: ToolResult): Record<string, unknown> {
   assert.notEqual(result.isError, true, `期望成功，实际：${JSON.stringify(result.structuredContent)}`);
   return result.structuredContent;
-}
-
-/** 等待携带指定进度令牌的进度通知。 */
-async function waitForProgress(server: ServerProcess, token: string, timeoutMs = 30000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const found = server.stdoutLines.some((line) => {
-      try {
-        const parsed = JSON.parse(line) as { method?: string; params?: { progressToken?: unknown } };
-        return parsed.method === 'notifications/progress' && parsed.params?.progressToken === token;
-      } catch {
-        return false;
-      }
-    });
-    if (found) return;
-    if (Date.now() > deadline) {
-      throw new Error('Timed out waiting for progress notification');
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
 }
 
 // ── list tool（契约 + 降级前置） ──
@@ -1327,66 +1290,6 @@ describe('context e2e', () => {
       await callTool(server, 2, 'list', { path: fixturePath });
       const result = await callTool(server, 3, 'context', { anchor: FIXTURE_ROW_COUNT + 1 });
       assertFailure(result, 'TOOL_FAILED');
-    } finally {
-      server.kill();
-    }
-  });
-});
-
-// ── open progress cancel（打开过程可干预） ──
-
-describe('open progress cancel', () => {
-  it('携带进度令牌时收到节流后的进度通知', dllGate, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
-    try {
-      await initialize(server, 1);
-      server.send(
-        request(2, 'tools/call', {
-          name: 'list',
-          arguments: { path: bigPath },
-          _meta: { progressToken: 'tok-progress' },
-        }),
-      );
-      await waitForProgress(server, 'tok-progress');
-      await server.waitForResponse(2, 120000);
-    } finally {
-      server.kill();
-    }
-  });
-});
-
-// ── open cancel e2e（打开中途取消） ──
-
-describe('open cancel e2e', () => {
-  it('大样本打开中途取消：TOOL_CANCELLED、无驻留、会话存活、同路径重开正常', { ...dllGate, timeout: 180000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
-    try {
-      await initialize(server, 1);
-      server.send(
-        request(2, 'tools/call', {
-          name: 'list',
-          arguments: { path: bigPath },
-          _meta: { progressToken: 'tok-cancel' },
-        }),
-      );
-      // 装载确已开动（收到进度）再取消，避免装载已完成导致竞态。
-      await waitForProgress(server, 'tok-cancel');
-      server.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } });
-
-      // 协议规定（SDK 依此实现）：取消的请求不发送响应——成功与错误载体
-      // 一律省略。因此这里的可观察契约是「无响应 + 会话不受影响」。
-      await new Promise((resolve) => setTimeout(resolve, 4000));
-      const responded = server.stdoutLines.some((line) => line.includes('"id":2'));
-      assert.equal(responded, false, '取消后不应有 id 2 的响应');
-
-      const resident = assertSuccess(await callTool(server, 3, 'list', {}));
-      assert.deepEqual(resident.docs, [], '取消后不得驻留任何文档');
-
-      // 重开 = 取消后从头再装载大样本，耗时以十秒计（CI runner 实测 ~18s），
-      // 必须显式放宽，与上方「open progress cancel」的 120s 口径一致。
-      const reopen = assertSuccess(await callTool(server, 4, 'list', { path: bigPath }, 120000));
-      const doc = (reopen.docs as Array<Record<string, unknown>>)[0];
-      assert.equal(doc?.rowCount, bigLineCount, '取消后同路径重开必须正常');
     } finally {
       server.kill();
     }
