@@ -1137,6 +1137,17 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 均为 Windows，故那条永远跑不到的用例已删除，不留长期跳过项。
 断开标准输入触发退出是另一条用例，已在本机通过。
 
+> 2026-12-12 **mcp-e2e-speedup**：测试布局调整，**用例总数 340 不变**（-2 +2，零新增零删除）。
+> 「大样本打开中途取消」与「携带进度令牌的进度通知」两条墙钟用例（含 500 万行大样本夹具生成，
+> 仅被这两条用例引用）从 `log-access.test.ts` 拆至独立文件 `log-access-slow.test.ts`：
+> node --test 的并行发生在文件级、文件内恒串行，拆出后主 run 借文件级并行与 export e2e 等重叠；
+> CI 与 ci-check.sh 的发现链回退验证按文件名定点运行 `log-access.test.js`，慢用例自然从回退 run
+> 排除——CI 步骤与脚本命令均不变，不引入新环境变量。实测（wt 内 cargo build debug dll）：
+> 主 run **340/340 零跳过 124.4s**（拆分前 155-189s）；回退腿 probe devtree 命中 + `log-access.test.js`
+> **63/63（65 → 63）44.4s**（拆分前 155-205s，重复的墙钟用例与夹具生成不再重跑）。
+> 无 dll 口径总数 333 为 abi-info 两个套件级 skip 的既有行为（静态注册总数 340 不变）。
+> 本次只动 MCP 测试布局与本文档，Rust / C# 侧与 `mcp/src/` 零改动。
+>
 > 2026-12-06 **mcp-export-formats**：MCP 全量实测 **308 条，308 通过 / 0 失败 / 0 跳过**
 > （`LOGCAT_LOGCORE_DLL` 指向 worktree 内 `cargo build -p logcore` 自建 debug dll，引擎 e2e 启用）。
 > 无 dll 口径 301 条 / 224 通过 / 77 跳过（引擎 e2e 门控跳过）。较 `mcp-core-alignment` 基点 286 条 +21
