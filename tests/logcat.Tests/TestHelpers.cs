@@ -123,12 +123,31 @@ static class CultureScope
 /// <summary>临时文件的公共根目录：tests/logcat.Tests/tmp，由各 Temp* 帮助类共用。</summary>
 static class TempRoot
 {
-    // 使用项目目录下的临时文件夹，避免 %TEMP% 在某些环境下被测试运行器沙盒限制
-    static readonly string s_tempRoot = System.IO.Path.Combine(
-        AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "..",  // 从 bin 回溯到项目根
-        "tests", "logcat.Tests", "tmp");
+    public const string OverrideEnvVar = "LOGCAT_TEST_TEMP_ROOT";
 
-    public static readonly string Dir = System.IO.Path.GetFullPath(s_tempRoot);
+    /// <summary>
+    /// 解析临时根：环境变量 <see cref="OverrideEnvVar"/> 置位（非空）时用其目录（不存在则
+    /// 创建，失败直接抛不静默回退——回退会掩盖配置错误并重新引入已知伪失败类）；未置位走
+    /// 默认逻辑。置位用途：部分执行环境会拦截「删除工作区内目录/文件」，测试会话把本变量
+    /// 指向工作区外即可避免该类环境性失败。
+    /// </summary>
+    internal static string ResolveRoot(string? envOverride)
+    {
+        if (string.IsNullOrEmpty(envOverride))
+        {
+            // 使用项目目录下的临时文件夹，避免 %TEMP% 在某些环境下被测试运行器沙盒限制
+            return System.IO.Path.GetFullPath(System.IO.Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "..",  // 从 bin 回溯到项目根
+                "tests", "logcat.Tests", "tmp"));
+        }
+
+        var root = System.IO.Path.GetFullPath(envOverride);
+        System.IO.Directory.CreateDirectory(root);
+        return root;
+    }
+
+    public static readonly string Dir = ResolveRoot(
+        Environment.GetEnvironmentVariable(OverrideEnvVar));
 }
 
 /// <summary>

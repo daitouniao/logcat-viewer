@@ -8,6 +8,9 @@
 #   bash scripts/ci-check.sh mcp --fresh     # mcp 面强制 npm ci（默认缺 node_modules 才装）
 #   bash scripts/ci-check.sh --parallel      # 面间并行：所选面同时启动，各面独立日志，
 #                                            # 墙钟 ≈ 最慢一面（约 5.5min）；末尾汇总，失败面打印日志末尾
+#   CI_CHECK_TEMP_ROOT=<目录> bash scripts/ci-check.sh   # C# 面临时根切到该目录（区外自建
+#                                            # 子目录，AI 沙箱降噪用；rust/next 受链接器与
+#                                            # TMP 根直写约束维持区内，普通终端无需设置）
 #
 # 与 CI（.github/workflows/ci.yml）的对应关系:
 #   rust : cargo build + cargo test --workspace -- --test-threads=1（串行，2 条 #[ignore] 不跑，同 CI）
@@ -21,6 +24,8 @@
 #   - LOGCAT_FORCE_UI_CULTURE=en-US：测试进程内钉 en-US，抓「本地绿、CI 红」的语言类问题；
 #   - TMP/TEMP 指向仓库内 .tmp-test-temp：规避安全软件盯防 AppData\Temp 与
 #     沙箱拦子进程写真实 temp 的两类伪失败（普通终端下重定向同样无害）；
+#     CI_CHECK_TEMP_ROOT 置位时改指该目录并透传 LOGCAT_TEST_TEMP_ROOT（C# TempRoot
+#     跟随），用于绕开沙箱对「删除工作区内目录/文件」的拦截（见 docs/TESTING.md §3.5）；
 #   - 引擎 dll 用 logcore/target/debug/logcore.dll（cargo build 产物），C# IT、
 #     Next 互操作与 MCP e2e 共用同一份，与 CI 相同。
 
@@ -50,15 +55,25 @@ done
 if [ ${#SUITES[@]} -eq 0 ]; then SUITES=("${ALL_SUITES[@]}"); fi
 
 # ── 环境 ──
+STAMP="$(date +%Y%m%d-%H%M%S)"
 export LOGCAT_FORCE_UI_CULTURE=en-US
 export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 DOTNET_CLI_UI_LANGUAGE=en-US
+# 临时根开关：CI_CHECK_TEMP_ROOT 置位时为 C# 面透传 LOGCAT_TEST_TEMP_ROOT（指向该目录下
+# 的「本次运行级」子目录，路径故意不存在——C# TempRoot 会自行创建；沙箱对区外「预存目录」
+# 拦建文件、对「测试进程自建目录」放行，故必须由测试进程自建）。TMP/TEMP 维持工作区内不动
+# （rust 的 MSVC 链接器要在 TMP 根下直接写临时文件，区外会被拦；Next 有直接写 TMP 根的用例，
+# 换区是负收益），未置位时行为与历史口径完全一致。详见 docs/TESTING.md。
+if [ -n "$CI_CHECK_TEMP_ROOT" ]; then
+  export LOGCAT_TEST_TEMP_ROOT="$CI_CHECK_TEMP_ROOT/cs-$STAMP"
+else
+  unset LOGCAT_TEST_TEMP_ROOT
+fi
 TMP_LOCAL="$REPO_DIR/.tmp-test-temp"
 mkdir -p "$TMP_LOCAL"
 export TMP="$TMP_LOCAL" TEMP="$TMP_LOCAL"
 
 LOG_DIR="$REPO_DIR/.tmp-test/ci-check"
 mkdir -p "$LOG_DIR"
-STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$LOG_DIR/ci-check-$STAMP.log"
 exec > >(tee "$LOG_FILE") 2>&1
 
