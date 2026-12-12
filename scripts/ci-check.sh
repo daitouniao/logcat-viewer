@@ -6,6 +6,8 @@
 #   bash scripts/ci-check.sh rust mcp        # 只跑指定面（可多个，空格分隔）
 #   bash scripts/ci-check.sh --fail-fast     # 任一面失败即停（默认跑完全部再汇总）
 #   bash scripts/ci-check.sh mcp --fresh     # mcp 面强制 npm ci（默认缺 node_modules 才装）
+#   bash scripts/ci-check.sh --parallel      # 面间并行：所选面同时启动，各面独立日志，
+#                                            # 墙钟 ≈ 最慢一面（约 5.5min）；末尾汇总，失败面打印日志末尾
 #
 # 与 CI（.github/workflows/ci.yml）的对应关系:
 #   rust : cargo build + cargo test --workspace -- --test-threads=1（串行，2 条 #[ignore] 不跑，同 CI）
@@ -33,10 +35,12 @@ ALL_SUITES=(rust cs next mcp)
 SUITES=()
 FAIL_FAST=0
 FRESH=0
+PARALLEL=0
 for arg in "$@"; do
   case "$arg" in
     --fail-fast) FAIL_FAST=1 ;;
     --fresh)     FRESH=1 ;;
+    --parallel)  PARALLEL=1 ;;
     --help|-h)
       sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
     rust|cs|next|mcp) SUITES+=("$arg") ;;
@@ -54,7 +58,8 @@ export TMP="$TMP_LOCAL" TEMP="$TMP_LOCAL"
 
 LOG_DIR="$REPO_DIR/.tmp-test/ci-check"
 mkdir -p "$LOG_DIR"
-LOG_FILE="$LOG_DIR/ci-check-$(date +%Y%m%d-%H%M%S).log"
+STAMP="$(date +%Y%m%d-%H%M%S)"
+LOG_FILE="$LOG_DIR/ci-check-$STAMP.log"
 exec > >(tee "$LOG_FILE") 2>&1
 
 for tool in cargo dotnet node; do
@@ -126,12 +131,62 @@ suite_mcp() {
   LOGCAT_LOGCORE_DLL='' node --test dist/test/log-access.test.js || return 1
 }
 
-for s in "${SUITES[@]}"; do
-  run_suite "$s"
-  if [ "${RESULT[$s]}" = "FAIL" ] && [ "$FAIL_FAST" -eq 1 ]; then
-    echo "（--fail-fast）$s 失败，停止后续面"; break
+run_all_parallel() {
+  # --fail-fast 在并行模式下无意义（各面已是独立进程），忽略
+  if [ "$FAIL_FAST" -eq 1 ]; then
+    echo "（--parallel 下 --fail-fast 不生效，忽略）"
   fi
-done
+  local status_file="$LOG_DIR/ci-check-$STAMP.status"
+  : > "$status_file"
+  echo ""
+  echo "===== 并行模式：${#SUITES[@]} 个面同时启动 ====="
+  local pids=()
+  local s p
+  for s in "${SUITES[@]}"; do
+    echo "[$s] 启动 → ci-check-$STAMP.$s.log"
+    (
+      SECONDS=0
+      if "suite_$s" >"$LOG_DIR/ci-check-$STAMP.$s.log" 2>&1; then
+        echo "$s PASS $SECONDS" >>"$status_file"
+      else
+        echo "$s FAIL $SECONDS" >>"$status_file"
+      fi
+    ) &
+    pids+=("$!")
+  done
+  # 心跳：每 20s 报一次完成进度（读 status 文件，不碰子进程）
+  (
+    while [ "$(wc -l <"$status_file" 2>/dev/null || echo 0)" -lt "${#SUITES[@]}" ]; do
+      sleep 20
+      echo "[心跳 $(date '+%H:%M:%S')] 已完成 $(wc -l <"$status_file" 2>/dev/null || echo 0)/${#SUITES[@]} 面"
+    done
+  ) &
+  local hb=$!
+  for p in "${pids[@]}"; do wait "$p"; done
+  kill "$hb" 2>/dev/null
+  while read -r s st du; do
+    RESULT[$s]="$st"
+    DURATION[$s]="$du"
+  done <"$status_file"
+  for s in "${SUITES[@]}"; do
+    if [ "${RESULT[$s]:-FAIL}" = "FAIL" ]; then
+      echo ""
+      echo "──── [$s] 失败，日志末尾 40 行（完整日志：ci-check-$STAMP.$s.log）────"
+      tail -n 40 "$LOG_DIR/ci-check-$STAMP.$s.log"
+    fi
+  done
+}
+
+if [ "$PARALLEL" -eq 1 ]; then
+  run_all_parallel
+else
+  for s in "${SUITES[@]}"; do
+    run_suite "$s"
+    if [ "${RESULT[$s]}" = "FAIL" ] && [ "$FAIL_FAST" -eq 1 ]; then
+      echo "（--fail-fast）$s 失败，停止后续面"; break
+    fi
+  done
+fi
 
 # ── 汇总 ──
 echo ""

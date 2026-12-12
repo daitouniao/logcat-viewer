@@ -1339,9 +1339,10 @@ MCP 服务端工程 `mcp/`（OpenSpec change mcp-node-shell）是独立的 Node 
 | mcp  | `mcp` 作业   | `npm ci`（缺 node_modules 时）+ `npm run build` + `node --test`（`LOGCAT_LOGCORE_DLL` 指 debug dll，引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree，CI 同款步骤） |
 
 ```bash
-bash scripts/ci-check.sh              # 全量
+bash scripts/ci-check.sh              # 全量（面间串行，默认）
+bash scripts/ci-check.sh --parallel   # 面间并行：所选面同时启动，各面独立日志，墙钟 ≈ 最慢一面
 bash scripts/ci-check.sh rust mcp     # 只跑指定面（可多个）
-bash scripts/ci-check.sh --fail-fast  # 任一面失败即停（默认跑完全部再汇总）
+bash scripts/ci-check.sh --fail-fast  # 任一面失败即停（默认跑完全部再汇总；仅串行模式生效）
 bash scripts/ci-check.sh mcp --fresh  # mcp 面强制 npm ci
 ```
 
@@ -1353,7 +1354,12 @@ bash scripts/ci-check.sh mcp --fresh  # mcp 面强制 npm ci
   `.tmp-test-temp`（对普通终端无害，对沙箱是绕过配方）、`LOGCAT_LOGCORE_DLL`（mcp 面）；
 - **跑完汇总再退出**：任一面失败不中断其余面（除非 `--fail-fast`），末尾打印各面
   PASS/FAIL 与耗时；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
-- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`，失败面可直接翻日志。
+- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`，失败面可直接翻日志；
+- **`--parallel` 模式**（2026-12-12 新增）：所有所选面作为独立子进程同时启动，输出各写
+  `ci-check-<时间戳>.<面>.log`（主日志只有心跳与汇总，失败面自动打印日志末尾 40 行），
+  每 20s 心跳报完成进度。墙钟 ≈ 最慢一面（本机 mcp ~320s，全量约 6.5 分钟，省 0.5–1.5 分钟）。
+  已实测验证面间无互踩：带/不带 mcp 并行跑 rust+cs+next，失败集逐条一致（均为 §3.5
+  已知沙箱伪失败类，见下注）。
 
 与 CI 的唯一差异：CI 的 mcp 用 Node 26/22 双版本矩阵，本地只跑当前 Node 版本
 （跨版本回归历史上只在依赖漂移上出过问题，`--fresh` 可复核锁文件安装）。
@@ -1368,3 +1374,6 @@ TMP/TEMP 重定向生效，此前 §3.5 的「删工作区目录」类伪失败�
 
 > 注意：脚本在本机普通终端跑才是 CI 真口径。AI 工具沙箱里跑会有已知的
 > 「删工作区目录」类伪失败（§3.5），结果不可作为 push 依据。
+> 且该拦截**有间歇性**（2026-12-12 实测：同日同树，上午串行 932/932 全绿，晚间同码
+> 逐条撞上 10 条 C# + 9 条 Next + 1 条 Rust 的 RemoveDirectory 拒绝，失败集与历史
+> 伪失败名单吻合）——沙箱结果要按「失败用例是否属于已知伪失败类」判断，不看总数。
