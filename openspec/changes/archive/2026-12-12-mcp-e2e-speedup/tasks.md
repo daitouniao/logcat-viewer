@@ -23,4 +23,4 @@
 
 ## 5. wt 合入与归档准备
 
-- [ ] 5.1 wt 合入目标分支 `master`（用户明示「可以归档」即构成合入授权，§3.2）；合入后 wt 分支与 worktree 随归档清除。验证：`git log master` 含本 change 合入提交，`git worktree list` 无本 change 条目。
+- [x] 5.1 wt 合入目标分支 `master`（用户明示「可以归档」即构成合入授权，§3.2）；合入后 wt 分支与 worktree 随归档清除。验证：`git log master` 含本 change 合入提交，`git worktree list` 无本 change 条目。→ 已合入：master 6b8bacb（merge ort，无冲突；wt feat c8b425c）。
