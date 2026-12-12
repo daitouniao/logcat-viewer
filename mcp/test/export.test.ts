@@ -655,11 +655,14 @@ function assertSuccess(result: ToolResult): Record<string, unknown> {
   return result.structuredContent;
 }
 
-// e2e 夹具：40 行 logcat 格式（ANR 在 5/12/19/26/33/37）+ 1M 行取消用大样本。
+// e2e 夹具：40 行 logcat 格式（ANR 在 5/12/19/26/33/37）+ 200 万行取消用大样本。
 
 const E2E_ROW_COUNT = 40;
 const E2E_ANR_LINES = [5, 12, 19, 26, 33, 37];
-const CANCEL_LINE_COUNT = 4_000_000;
+// 取消用样本行数（change `ci-precheck-speedup` D4）：实测装载约 12µs/行、
+// 全量导出 200 万行约 0.9s，取消往返以毫秒计——窗口充裕；不再下调，100 万行
+// 曾实测抢在取消前完成（见取消用例内注释）。
+const CANCEL_LINE_COUNT = 2_000_000;
 
 function e2eLine(n: number): string {
   const stamp = `10-08 00:00:${String(Math.floor(n / 10)).padStart(2, '0')}.${String((n % 10) * 111).padStart(3, '0')}`;
@@ -1046,8 +1049,9 @@ describe('export e2e', () => {
 
       const target = path.join(e2eDir, 'cancelled-out.txt');
       server.send(request(3, 'tools/call', { name: 'export', arguments: { path: target } }));
-      // 立即取消：4M 行 ~320MB 写盘以百毫秒计，取消往返以毫秒计（余量 ~50x），
-      // 作业必然被截停——1M 行实测过 NVMe 写太快（<20ms）抢在取消前完成。
+      // 立即取消：200 万行 ~160MB 写盘实测约 0.9s，取消往返以毫秒计（余量约百倍），
+      // 作业必然被截停——100 万行曾实测过 NVMe 写太快（<20ms）抢在取消前完成，
+      // 故样本行数不再下调。
       server.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } });
 
       // 协议规定（SDK 依此实现）：取消的请求不发送响应。

@@ -159,10 +159,12 @@ jobs:
       # 只在本地出现、CI 看不见。此步骤专测该分支：探针确认命中的途径确是
       # 开发树回退，端到端用例据此跑一次真实数据访问。
       #
-      # 既有用例集与通过标准不变，此为新增的独立步骤。
+      # 只用 --test-name-pattern 定点一条用例：回退分支要验的是「dll 能否经
+      # devtree 解析并跑通一次读取」，log-access 文件的其余业务断言在上面 Test
+      # 步骤已用环境变量路径覆盖过；整文件重跑（63 条）只是重复同一份代码路径。
       - name: Verify dll discovery fallback (dev tree)
         env:
           LOGCAT_LOGCORE_DLL: ''
         run: |
           node dev/probe-dll-path.mjs devtree
-          node --test "dist/test/log-access.test.js"
+          node --test --test-name-pattern "打开夹具并返回元信息" dist/test/log-access.test.js

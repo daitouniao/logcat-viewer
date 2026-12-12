@@ -439,12 +439,13 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 | `npm --prefix mcp run harness` | 手工验收台：网页把 stdio 服务端桥成 HTTP（需先 build） |
 
 - **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **340/340 零跳过**；
-  发现链回退 run（清空变量走 devtree，CI 同款步骤）**63/63**。
+  发现链回退 run（清空变量走 devtree，CI 同款步骤）**1/1**——探针断言命中 devtree 后，
+  只跑一条真实数据访问用例（`--test-name-pattern` 定点），其余业务断言由主 run 覆盖。
 - **引擎 e2e 门控**：端到端用例需要真实 dll，找不到时跳过并计数——CI 与 ci-check.sh
   先构建引擎再注入环境变量；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为。
 - **慢用例独立文件**：`log-access-slow.test.ts` 承载两条墙钟用例（大样本打开取消 / 进度通知）
-  与 500 万行夹具；node --test 的并行在文件级、文件内恒串行。发现链回退验证按文件名定点跑
-  `log-access.test.js`，慢用例自然排除（避免回退 run 重复支付最贵的两条）。
+  与 200 万行夹具；node --test 的并行在文件级、文件内恒串行，拆分后它们与 export e2e 重叠。
+  回退 run 只定点一条用例，天然不含这两条（避免回退验证重复支付墙钟用例）。
 - **端到端形态**：子进程拉起服务端，观测真实 stdout / stderr / 退出码，不做进程内替换；
   标准输出逐行断言为合法协议消息。Windows 上父进程无法给子进程投递可被 JS 处理的信号，
   信号类终态只测收尾逻辑 + stdin 断开退出，不留永久跳过项。
@@ -493,11 +494,11 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | rust | `rust` 作业 | `cargo build` + `cargo test --workspace -- --test-threads=1`（串行；2 条 `#[ignore]` 不跑，同 CI） |
 | cs | `test` 作业前半 | `dotnet build/test tests/logcat.Tests`（Release + `LOGCAT_FORCE_UI_CULTURE=en-US`） |
 | next | `test` 作业后半 | `dotnet build/test logcat-next/Next.Tests`（Release） |
-| mcp | `mcp` 作业 | `npm ci`（缺 node_modules 时）+ `npm run build` + `node --test`（`LOGCAT_LOGCORE_DLL` 指 debug dll，引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree，CI 同款步骤） |
+| mcp | `mcp` 作业 | `npm ci`（缺 node_modules 时）+ `npm run build` + 主 run `node --test`（`LOGCAT_LOGCORE_DLL` 指 debug dll，引擎 e2e 启用）+ 发现链回退验证（清空变量走 devtree：探针 + 定点一条真实读取，CI 同款步骤）；主 run 与回退验证在面内并发 |
 
 ```bash
-bash scripts/ci-check.sh              # 全量（面间串行，默认）
-bash scripts/ci-check.sh --parallel   # 面间并行：所选面同时启动，各面独立日志，墙钟 ≈ 最慢一面
+bash scripts/ci-check.sh              # 全量（默认：rust 先独占跑，cs + next + mcp 并发）
+bash scripts/ci-check.sh --serial     # 面间串行（rust→cs→next→mcp），逐面看日志用
 bash scripts/ci-check.sh rust mcp     # 只跑指定面（可多个）
 bash scripts/ci-check.sh --fail-fast  # 任一面失败即停（默认跑完全部再汇总；仅串行模式生效）
 bash scripts/ci-check.sh mcp --fresh  # mcp 面强制 npm ci
@@ -508,25 +509,32 @@ CI_CHECK_TEMP_ROOT="$TEMP/logcat-test-tmp" bash scripts/ci-check.sh   # AI 沙�
 
 - **步骤 0 恒为 `cargo build`**（debug）：C# IT、Next 互操作与 MCP e2e 共用
   `logcore/target/debug/logcore.dll` 与 `logcore-test-proxy.exe`，与 CI 相同；
+- **rust 面先独占跑**：`cargo test` 会重链 target 下的 debug dll，与其它面加载中的
+  dll 相撞报 `LNK1104`（2026-12-12 实测），故默认模式下 rust 收尾后再并发其余三面；
+- **mcp 面内并发**：主 run 与发现链回退验证互不依赖（前者环境变量指 dll、后者置空走
+  devtree，夹具与缓存目录各自隔离），并发执行并各落一份 `<时间戳>.mcp-main.log` /
+  `.mcp-fallback.log`，失败时分别打印尾部；
 - **环境自动设好**：`LOGCAT_FORCE_UI_CULTURE=en-US`、`TMP/TEMP` 指向仓库内
   `.tmp-test-temp`（普通终端无害，沙箱必要）、`LOGCAT_LOGCORE_DLL`（mcp 面）；
-- **跑完汇总再退出**：任一面失败不中断其余面（除非 `--fail-fast`），末尾打印各面
+- **跑完汇总再退出**：任一面失败不中断其余面（除非串行 + `--fail-fast`），末尾打印各面
   PASS/FAIL 与耗时；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
-- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`（`--parallel` 时各面
-  独立 `<时间戳>.<面>.log`，主日志只有心跳与汇总，失败面自动打印日志末尾 40 行）；
-- **`--parallel` 模式**：所有所选面作为独立子进程同时启动，每 20s 心跳报完成进度；
-  墙钟 ≈ 最慢一面（本机 mcp ~320s，为主 run 墙钟用例所钉）。
+- **完整输出落盘**：`.tmp-test/ci-check/ci-check-<时间戳>.log`（默认并行模式下各面还有
+  独立的 `<时间戳>.<面>.log`，主日志只有心跳与汇总，失败面自动打印日志末尾 40 行）；
+- **默认并行**：面关心跳每 20s 报一次进度，墙钟 ≈ rust 面 + 其余面中的最慢者
+  （本机 mcp 面约 1 分钟量级，为主 run 的大样本墙钟用例所钉）。
 
 与 CI 的唯一差异：CI 的 mcp 用 Node 26/22 双版本矩阵，本地只跑当前 Node 版本
 （`--fresh` 可复核锁文件安装）。
 
-**实跑记录**（2026-12-12，本机）：
+**实跑记录**（2026-12-12，本机；沙箱口径，`CI_CHECK_TEMP_ROOT` 置位）：
 
-- 普通终端口径：串行全量 **四面全 PASS，总 7 分 3 秒**——rust 1128 过 / 2 ignored（47s）、
-  cs 932/932（30s，彼时 TempRoot 测试未入）、next 905/905（8s）、mcp 340+65 零跳过（155s）；
-- 沙箱 + `CI_CHECK_TEMP_ROOT`（cs 测试 +3 后）：cs 933/935（余 2 条 §3.5 已知）、
-  next 896/905（9 条已知）、rust cabi 1 条偶发删除、mcp 340+63 全 PASS——失败集全部属于
-  §3.5 已知类，符合修复边界。
+- 默认全量 **四面全 PASS**：rust 60s → 并发 cs 55s / next 31s / mcp 84s，墙钟约 2 分 24 秒
+  （改造前串行约 4 分 50 秒）；
+- `--serial` 全量 **四面全 PASS**：rust 64s、cs 51s、next 22s、mcp 64s，合计约 3 分 21 秒；
+- mcp 面单独跑：主 run **340/340 零跳过**（约 58s）、回退验证 **1/1**（探针 + 定点用例，
+  合计约 1.2s），面总耗时 63s（改造前 186s：主 run 139s + 回退 41s）；
+- 夹具缩容实测：`open progress cancel` 27.5s、`open cancel e2e` 24.8s（原 55s / 79s）；
+  `export` 取消用例 33.6s（原 87s）。
 
 > **push 门禁（AGENTS §一.7）**：脚本在本机**普通终端**跑才是 CI 真口径；沙箱结果不作为
 > push 依据。全绿才可 push；只跑部分面不算验证。

@@ -2,14 +2,16 @@
  * log-access 的墙钟慢用例（大样本打开取消 / 进度通知节流），独立成文件。
  *
  * 拆分原因（change `mcp-e2e-speedup` design D1）：node --test 的并行发生在
- * 文件级、文件内用例恒串行——两条大样本用例（500 万行夹具 + 打开取消 56s 级
- * + 进度 57s 级）留在 log-access 文件内会把该文件钉成主 run 关键路径，且
+ * 文件级、文件内用例恒串行——两条大样本用例（200 万行夹具 + 打开取消 50s 级
+ * + 进度 25s 级）留在 log-access 文件内会把该文件钉成主 run 关键路径，且
  * CI 与 ci-check.sh 的发现链回退验证按文件名定点运行 log-access 测试文件，
- * 会把这两条与回退目的无关的墙钟用例完整重跑。独立成文件后：
+ * 会把这些与回退目的无关的墙钟用例完整重跑。独立成文件后：
  * 主 run 借文件级并行与 export e2e 等重叠，回退 run 自然不含本文件。
  *
- * 大样本夹具（500 万行，约 350MB）仅被本文件用例引用，生成逻辑随用例迁移。
+ * 大样本夹具（200 万行，约 140MB）仅被本文件用例引用，生成逻辑随用例迁移。
  * 断言口径与拆分前完全一致（用例原文迁移，不改变任何验证语义）。
+ * 行数口径（change `ci-precheck-speedup` D4）：实测装载约 12µs/行——200 万行
+ * 仍约 24s，远超 150ms 的进度通知节流窗与毫秒级取消往返，验证窗口不受影响。
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, appendFileSync, rmSync, closeSync, openSync } from 'node:fs';
@@ -46,8 +48,8 @@ const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e r
 
 let fixtureDir: string;
 let bigPath: string;
-/** 大样本行数：装载耗时以秒计，给取消与进度通知留窗口（CI runner 装载实测 ~18s）。 */
-const bigLineCount = 5_000_000;
+/** 大样本行数：装载耗时以秒计（本机实测约 24s，见文件头），给取消与进度通知留窗口。 */
+const bigLineCount = 2_000_000;
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-test-slow-'));

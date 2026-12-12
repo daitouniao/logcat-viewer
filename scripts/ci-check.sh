@@ -2,12 +2,12 @@
 # ci-check.sh — 本地一次跑齐 GitHub CI 的四个作业面（发版 / push 前预检）
 #
 # 用法:
-#   bash scripts/ci-check.sh                 # 全量（rust + cs + next + mcp）
+#   bash scripts/ci-check.sh                 # 全量（rust 先独占跑，cs + next + mcp 并发；默认）
+#   bash scripts/ci-check.sh --serial        # 面间串行（rust→cs→next→mcp），用于逐面看日志
 #   bash scripts/ci-check.sh rust mcp        # 只跑指定面（可多个，空格分隔）
-#   bash scripts/ci-check.sh --fail-fast     # 任一面失败即停（默认跑完全部再汇总）
+#   bash scripts/ci-check.sh --fail-fast     # 任一面失败即停（仅串行模式生效；默认跑完全部再汇总）
 #   bash scripts/ci-check.sh mcp --fresh     # mcp 面强制 npm ci（默认缺 node_modules 才装）
-#   bash scripts/ci-check.sh --parallel      # 面间并行：所选面同时启动，各面独立日志，
-#                                            # 墙钟 ≈ 最慢一面（约 5.5min）；末尾汇总，失败面打印日志末尾
+#   bash scripts/ci-check.sh --parallel      # 兼容写法：显式声明并行（默认即并行）
 #   CI_CHECK_TEMP_ROOT=<目录> bash scripts/ci-check.sh   # C# 面临时根切到该目录（区外自建
 #                                            # 子目录，AI 沙箱降噪用；rust/next 受链接器与
 #                                            # TMP 根直写约束维持区内，普通终端无需设置）
@@ -17,7 +17,8 @@
 #   cs   : dotnet build/test tests/logcat.Tests（Release + en-US，LOGCAT_FORCE_UI_CULTURE 钉语言）
 #   next : dotnet build/test logcat-next/Next.Tests（Release）
 #   mcp  : npm run build + node --test（LOGCAT_LOGCORE_DLL 指 debug dll，引擎 e2e 启用）
-#          + 发现链回退验证（清空环境变量走 devtree，CI 同款步骤）
+#          与发现链回退验证（清空环境变量走 devtree：探针 + 定点一条真实读取，CI 同款步骤）；
+#          两者互不依赖，面内并发执行、各落一份子日志
 # 与 CI 的唯一差异：CI 的 mcp 用 Node 26/22 双版本矩阵，本地只跑当前 Node 版本。
 #
 # 环境处理（对本机终端无害，对沙箱是必要的绕过配方）:
@@ -40,14 +41,15 @@ ALL_SUITES=(rust cs next mcp)
 SUITES=()
 FAIL_FAST=0
 FRESH=0
-PARALLEL=0
+SERIAL=0
 for arg in "$@"; do
   case "$arg" in
     --fail-fast) FAIL_FAST=1 ;;
     --fresh)     FRESH=1 ;;
-    --parallel)  PARALLEL=1 ;;
+    --serial)    SERIAL=1 ;;
+    --parallel)  SERIAL=0 ;;
     --help|-h)
-      sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 0 ;;
+      awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"; exit 0 ;;
     rust|cs|next|mcp) SUITES+=("$arg") ;;
     *) echo "未知参数: $arg（可用面: rust cs next mcp）"; exit 2 ;;
   esac
@@ -138,26 +140,71 @@ suite_mcp() {
   fi
   # 构建与测试分开：编译失败与用例失败在日志里要能区分开（同 CI）
   npm run build || return 1
-  # 引擎 e2e 启用：显式指 debug dll（CI 同款环境变量）
-  export LOGCAT_LOGCORE_DLL="$REPO_DIR/logcore/target/debug/logcore.dll"
-  node --test "dist/test/*.test.js" || return 1
-  # 发现链回退验证（CI 同款步骤）：清空环境变量走 devtree，做一次真实数据访问
-  LOGCAT_LOGCORE_DLL='' node dev/probe-dll-path.mjs devtree || return 1
-  LOGCAT_LOGCORE_DLL='' node --test dist/test/log-access.test.js || return 1
+
+  # 主 run 与发现链回退 run 互不依赖：前者用环境变量指 dll，后者置空走 devtree；
+  # 夹具目录各自 mkdtemp、缓存目录默认隔离。串行排队只是纯等待，故面内并发、
+  # 各落一份子日志，失败时分别打印尾部，便于区分是哪一路挂的。
+  local main_log="$LOG_DIR/ci-check-$STAMP.mcp-main.log"
+  local fallback_log="$LOG_DIR/ci-check-$STAMP.mcp-fallback.log"
+  (
+    # 引擎 e2e 启用：显式指 debug dll（CI 同款环境变量）
+    LOGCAT_LOGCORE_DLL="$REPO_DIR/logcore/target/debug/logcore.dll" \
+      node --test "dist/test/*.test.js"
+  ) >"$main_log" 2>&1 &
+  local main_pid=$!
+  (
+    # 发现链回退验证（CI 同款步骤）：清空环境变量走 devtree。
+    # 主 run 已用环境变量路径覆盖 log-access 的业务断言，这里只需「探针命中
+    # devtree + 一条真实数据访问」，故用 --test-name-pattern 定点（同 ci.yml）。
+    export LOGCAT_LOGCORE_DLL=''
+    node dev/probe-dll-path.mjs devtree &&
+      node --test --test-name-pattern "打开夹具并返回元信息" dist/test/log-access.test.js
+  ) >"$fallback_log" 2>&1 &
+  local fallback_pid=$!
+
+  local rc=0
+  wait "$main_pid" || {
+    echo "mcp 主 run 失败，日志末尾 40 行（$main_log）"
+    tail -n 40 "$main_log"
+    rc=1
+  }
+  wait "$fallback_pid" || {
+    echo "mcp 发现链回退验证失败，日志末尾 40 行（$fallback_log）"
+    tail -n 40 "$fallback_log"
+    rc=1
+  }
+  return "$rc"
 }
 
 run_all_parallel() {
   # --fail-fast 在并行模式下无意义（各面已是独立进程），忽略
   if [ "$FAIL_FAST" -eq 1 ]; then
-    echo "（--parallel 下 --fail-fast 不生效，忽略）"
+    echo "（并行模式下 --fail-fast 不生效，忽略；需要逐面停跑请加 --serial）"
   fi
+
+  # rust 面必须先独占跑完：cargo test 会重链 logcore/target/debug 下的 dll，
+  # 此时若有别的面正加载同一 dll，链接器报 LNK1104（2026-12-12 实测）。
+  # rust 面收尾后其余面只读装载 dll，可安全并发。
+  local parallel_suites=()
+  local s
+  for s in "${SUITES[@]}"; do
+    if [ "$s" = "rust" ]; then
+      run_suite rust
+    else
+      parallel_suites+=("$s")
+    fi
+  done
+  if [ ${#parallel_suites[@]} -eq 0 ]; then
+    return 0
+  fi
+
   local status_file="$LOG_DIR/ci-check-$STAMP.status"
   : > "$status_file"
   echo ""
-  echo "===== 并行模式：${#SUITES[@]} 个面同时启动 ====="
+  echo "===== 并行模式：${#parallel_suites[@]} 个面同时启动 ====="
   local pids=()
-  local s p
-  for s in "${SUITES[@]}"; do
+  local p
+  for s in "${parallel_suites[@]}"; do
     echo "[$s] 启动 → ci-check-$STAMP.$s.log"
     (
       SECONDS=0
@@ -171,9 +218,9 @@ run_all_parallel() {
   done
   # 心跳：每 20s 报一次完成进度（读 status 文件，不碰子进程）
   (
-    while [ "$(wc -l <"$status_file" 2>/dev/null || echo 0)" -lt "${#SUITES[@]}" ]; do
+    while [ "$(wc -l <"$status_file" 2>/dev/null || echo 0)" -lt "${#parallel_suites[@]}" ]; do
       sleep 20
-      echo "[心跳 $(date '+%H:%M:%S')] 已完成 $(wc -l <"$status_file" 2>/dev/null || echo 0)/${#SUITES[@]} 面"
+      echo "[心跳 $(date '+%H:%M:%S')] 已完成 $(wc -l <"$status_file" 2>/dev/null || echo 0)/${#parallel_suites[@]} 面"
     done
   ) &
   local hb=$!
@@ -183,7 +230,7 @@ run_all_parallel() {
     RESULT[$s]="$st"
     DURATION[$s]="$du"
   done <"$status_file"
-  for s in "${SUITES[@]}"; do
+  for s in "${parallel_suites[@]}"; do
     if [ "${RESULT[$s]:-FAIL}" = "FAIL" ]; then
       echo ""
       echo "──── [$s] 失败，日志末尾 40 行（完整日志：ci-check-$STAMP.$s.log）────"
@@ -192,15 +239,15 @@ run_all_parallel() {
   done
 }
 
-if [ "$PARALLEL" -eq 1 ]; then
-  run_all_parallel
-else
+if [ "$SERIAL" -eq 1 ]; then
   for s in "${SUITES[@]}"; do
     run_suite "$s"
     if [ "${RESULT[$s]}" = "FAIL" ] && [ "$FAIL_FAST" -eq 1 ]; then
       echo "（--fail-fast）$s 失败，停止后续面"; break
     fi
   done
+else
+  run_all_parallel
 fi
 
 # ── 汇总 ──
