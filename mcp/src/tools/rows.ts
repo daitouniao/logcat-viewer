@@ -43,7 +43,7 @@ export const rowSchema = z
     exception: z.string().optional(),
     /** 包名；不可得时该字段缺省，不以空值占位。 */
     pkg: z.string().optional(),
-    /** DLT 存储头 ECU；仅 DLT 文档的行携带，缺失为 null。 */
+    /** DLT ECU 列现值（扩展头 WEID 优先，其次存储头 ECU）；仅 DLT 文档的行携带，缺失为 null。 */
     ecu: z.union([z.null(), z.string()]).optional(),
     /** DLT 会话号；仅 DLT 文档的行携带，缺失为 null（0 是有效会话号）。 */
     session: z.union([z.null(), z.number().int()]).optional(),

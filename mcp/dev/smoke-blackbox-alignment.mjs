@@ -133,7 +133,7 @@ try {
   const search = byName.search?.description ?? '';
   check('search 首句前置 msg 只扫消息体', /^Query log rows matching a filter in the open document\. IMPORTANT: "msg" matches the /.test(search));
   check('search 披露 tags 条件与 0 命中后果', /yields 0 hits/.test(search) && /"tags"/.test(search));
-  check('search 披露 ecus 为存储头 ECU 与 apids 语义', /storage-header ECU id/.test(search) && /"apids"/.test(search));
+  check('search 披露 ecus 为 ECU 列现值与 apids 语义', /the ECU id shown in the ECU column/.test(search) && /"apids"/.test(search));
   check('search 披露 tag 列为 APID/CTID 复合', /composite "APID\/CTID"/.test(search));
   check('search 披露 timeRange 无时区换算', /no timezone conversion/.test(search) && /file name's local time/.test(search));
 

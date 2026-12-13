@@ -2,7 +2,7 @@
 
 use super::super::gen;
 use super::{
-    composite_tag, subtype_level, DecodeStats, DiagRecorder, DltDecoder, FailReason,
+    composite_tag, mtin_name, subtype_level, DecodeStats, DiagRecorder, DltDecoder, FailReason,
     MAX_RECORD_BYTES,
 };
 use crate::format::dlt::ctxt::CTXT_CACHE_FILE;
@@ -35,7 +35,7 @@ fn first_detail(diag: &DiagRecorder) -> serde_json::Value {
 fn decode_magic_hit_and_layering() {
     // 一条含 WTMS extra 与 UEH 的完整记录：层序按声明推进，行产出
     let rec = gen::record(1_700_000_000, 999_999, "ECU1", 1, false, None, None, Some(8_192),
-        Some((1 | (0 << 1) | (4 << 5), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+        Some((1 | (0 << 1) | (4 << 4), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
     let (out, stats) = decode_all(&rec, 1024);
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(out.len(), 1);
@@ -64,7 +64,7 @@ fn decode_record_boundary_across_chunks() {
 fn decode_extra_fields_in_bit_order() {
     // WEID + WTMS 按 htyp 位序占 8 字节 extra
     let rec = gen::record(50, 0, "E", 1, false, Some(0x1122_3344), None, Some(500),
-        Some((1 | (4 << 5), 1, "A", "B")), &gen::bool_param(true));
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true));
     let (out, stats) = decode_all(&rec, 64);
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(out[0], "1970-01-01 00:00:50.000000 [E] [-] [1] [1] [A] [B] [log] [info] true");
@@ -75,7 +75,7 @@ fn decode_extra_fields_in_bit_order() {
 fn version_bits_not_validated_produces_row() {
     // 版本位非 1 不校验（dlt-version-align）：真实样本形态 htyp=0x15（版本 0、UEH+WEID+WTMS）按 v1 布局正常解析
     let mut rec = gen::record(50, 0, "MOBI", 1, false, Some(1), None, Some(500),
-        Some((1u8 | (4u8 << 5), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+        Some((1u8 | (4u8 << 4), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
     assert_eq!(rec[16], 0x35, "前置：生成器基线为 v1 + UEH + WEID + WTMS");
     rec[16] = 0x15; // 抹掉版本位（0x35 & 0x1F），布局与其余字节完全不变
     let (out, stats) = decode_all(&rec, 256);
@@ -356,7 +356,7 @@ fn decode_strg_trailing_nul_stripped() {
 #[test]
 fn decode_real_sample_strg_record() {
     // 真实样本首条记录 144 字节快照（testdata/1.dlt，样本不入库）：
-    // 存储头 + 含 WTMS Extra 的标准头（htyp=0x31）+ UEH（MON/CPUS, MTIN=2→error）
+    // 存储头 + 含 WTMS Extra 的标准头（htyp=0x31）+ UEH（MON/CPUS, MTIN=4→info）
     // + 单个 STRG 参数（官方 TypeInfo 0x200，长度 104 含 \n\0 终止符）
     const REC: &[u8] = &[
         0x44, 0x4C, 0x54, 0x01, 0x75, 0xDB, 0x7C, 0x5E,
@@ -382,8 +382,76 @@ fn decode_real_sample_strg_record() {
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(
         out[0],
-        "2020-03-26 16:42:29.483000 [MGUL] [-] [77] [1] [MON] [CPUS] [log] [error] CPU usage in interval : 1.79257% iowait: 0% cpu since boot : 12.8926% Total thread cpu load : 1.09999%\\n"
+        "2020-03-26 16:42:29.483000 [MGUL] [-] [77] [1] [MON] [CPUS] [log] [info] CPU usage in interval : 1.79257% iowait: 0% cpu since boot : 12.8926% Total thread cpu load : 1.09999%\\n"
     );
+}
+
+// ── dlt-msin-bitwidth-ecu-weid：MSIN 官方位宽与 ECU 现值 ──
+
+#[test]
+fn decode_msin_official_bitwidth() {
+    // MSTP bits1–3、MTIN bits4–7：0x51 → log/debug（MTIN=5，官方枚举 3=warn、4=info、5=debug）；
+    // 0x41 → log/info（MTIN=4）。旧口径把 MSTP 读成 8、MTIN 读成 2。
+    let mut bytes = gen::record(0, 1, "ECU1", 1, false, None, None, None,
+        Some((0x51, 1, "A", "B")), &gen::bool_param(true));
+    bytes.extend(gen::record(0, 2, "ECU1", 2, false, None, None, None,
+        Some((0x41, 1, "A", "B")), &gen::bool_param(true)));
+    let (out, stats) = decode_all(&bytes, 128);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000001 [ECU1] [-] [1] [1] [A] [B] [log] [debug] true");
+    assert_eq!(out[1], "1970-01-01 00:00:00.000002 [ECU1] [-] [2] [1] [A] [B] [log] [info] true");
+}
+
+#[test]
+fn decode_reserved_subtype_level_empty() {
+    // MTIN 扩到 4 位后保留值（9）无六级命名：子类型呈现数值，级别为未知（列空）
+    let rec = gen::record(0, 1, "ECU1", 1, false, None, None, None,
+        Some((1 | (9 << 4), 1, "A", "B")), &gen::bool_param(true));
+    let (out, stats) = decode_all(&rec, 64);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000001 [ECU1] [-] [1] [1] [A] [B] [log] [9] true");
+    assert_eq!(subtype_level(&mtin_name(0, 9)), 0, "保留子类型级别为未知（列空）");
+}
+
+#[test]
+fn decode_ecu_current_value_prefers_weid() {
+    // WEID 置位且可打印：ECU 现值取 WEID（NAV），非存储头（MOBI）
+    let rec = gen::record(0, 1, "MOBI", 1, false, Some(0x4E41_5600), None, None,
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true));
+    let (out, stats) = decode_all(&rec, 64);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000001 [NAV] [-] [1] [1] [A] [B] [log] [info] true");
+}
+
+#[test]
+fn decode_ecu_weid_empty_falls_back_to_storage() {
+    // WEID 全零 / 含不可打印字符：回退存储头 ECU
+    let mut bytes = gen::record(0, 1, "MOBI", 1, false, Some(0), None, None,
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true));
+    bytes.extend(gen::record(0, 2, "MOBI", 2, false, Some(0x1122_3344), None, None,
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true)));
+    let (out, stats) = decode_all(&bytes, 128);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out[0], "1970-01-01 00:00:00.000001 [MOBI] [-] [1] [1] [A] [B] [log] [info] true");
+    assert_eq!(out[1], "1970-01-01 00:00:00.000002 [MOBI] [-] [2] [1] [A] [B] [log] [info] true");
+}
+
+#[test]
+fn dlt_ctxt_mapping_key_follows_ecu_current_value() {
+    // 映射键用 ECU 现值：注册帧与使用帧同现值 NAV 命中；仅存储头相同（MOBI）不命中
+    let mut params = gen::str_param("long-name", false);
+    params.extend(gen::str_param("CGMF", false));
+    let mut bytes = gen::record(100, 1, "MOBI", 7, false, Some(0x4E41_5600), None, None,
+        Some((1 | (4 << 4), 2, "SENS", "CTXT")), &params);
+    bytes.extend(gen::record(200, 2, "MOBI", 8, false, Some(0x4E41_5600), None, None,
+        Some((1 | (4 << 4), 1, "SENS", "CGMF")), &gen::str_param("payload", false)));
+    bytes.extend(gen::record(300, 3, "MOBI", 9, false, None, None, None,
+        Some((1 | (4 << 4), 1, "SENS", "CGMF")), &gen::str_param("payload", false)));
+    let (out, stats) = decode_all(&bytes, 192);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 3);
+    assert_eq!(ctid_seg(&out[1]), "long-name", "同 ECU 现值命中替换：{}", out[1]);
+    assert_eq!(ctid_seg(&out[2]), "CGMF", "ECU 现值不同的记录不命中：{}", out[2]);
 }
 
 #[test]
@@ -478,7 +546,7 @@ fn dlt_full_prefix() {
         None,
         Some(1234),
         None,
-        Some((1 | (0 << 1) | (4 << 5), 1, "MON", "CPUS")),
+        Some((1 | (0 << 1) | (4 << 4), 1, "MON", "CPUS")),
         &gen::str_param("hello", false),
     );
     let (out, stats) = decode_all(&rec, 256);
@@ -767,7 +835,7 @@ fn diag_control_len_and_nonverbose_len_reasons() {
     assert_eq!(diag.bucket(FailReason::ControlLen), (1, 0));
     // non-verbose：payload 仅 2 字节（不足 4 字节标识）
     let nv = gen::record(0, 0, "ECU1", 1, false, None, None, None,
-        Some((4u8 << 5, 0, "TAPP", "TCTX")), &[0x01, 0x02]);
+        Some((4u8 << 4, 0, "TAPP", "TCTX")), &[0x01, 0x02]);
     let (_, _, diag) = decode_diag(&nv, 0, 256);
     assert_eq!(diag.bucket(FailReason::NonVerboseLen), (1, 0));
 }
@@ -892,7 +960,7 @@ fn dlt_ctxt_registration_row_untouched() {
     assert_eq!(stats, DecodeStats::default());
     assert_eq!(
         out[0],
-        "2026-12-01 01:52:29.467000 [MOBI] [-] [0] [6] [SENS] [CTXT] [log] [error] \
+        "2026-12-01 01:52:29.467000 [NAV] [-] [0] [6] [SENS] [CTXT] [log] [info] \
          na::base::log::LogContentQueue CGMF 1039 .* 3770892856 08 ef 84 01 10 93 85 01"
     );
 }
@@ -1034,7 +1102,7 @@ fn dlt_ctxcache_load_corrupt_empty() {
 fn dlt_ctxcache_hit_replaces_before_registration() {
     // task 3.3 端到端：预置缓存文件 → 使用帧先于注册帧 → 首行 CTID 即长名
     let dir = temp_dir("dlt-ctxcache-hit");
-    seed_ctxt_cache(&dir, "MOBI", "SENS", "CGMF", "na::base::log::LogContentQueue");
+    seed_ctxt_cache(&dir, "NAV", "SENS", "CGMF", "na::base::log::LogContentQueue");
     let mut dec = DltDecoder::new();
     dec.set_cache_dir(&dir);
     let mut bytes = REC_USE.to_vec();
@@ -1063,12 +1131,12 @@ fn dlt_ctxcache_merge_writeback_on_success() {
     decode_into(&mut dec, &bytes);
     assert_eq!(dec.ctxt_pending_len(), 1);
     dec.persist_ctxt_cache();
-    // 新会话加载命中（使用帧与注册同 ECU=MOBI）
-    let use_mobi = gen::record(200, 2, "MOBI", 8, false, None, None, None,
-        Some((1 | (4 << 5), 1, "SENS", "CGMF")), &gen::str_param("payload", false));
+    // 新会话加载命中（使用帧与注册同 ECU 现值 NAV，WEID 携带）
+    let use_nav = gen::record(200, 2, "MOBI", 8, false, Some(0x4E41_5600), None, None,
+        Some((1 | (4 << 4), 1, "SENS", "CGMF")), &gen::str_param("payload", false));
     let mut dec2 = DltDecoder::new();
     dec2.set_cache_dir(&dir);
-    let out = decode_into(&mut dec2, &use_mobi);
+    let out = decode_into(&mut dec2, &use_nav);
     assert_eq!(ctid_seg(&out[0]), "na::base::log::LogContentQueue");
     assert_eq!(
         dec2.ctxt_pending_len(),

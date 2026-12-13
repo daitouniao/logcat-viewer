@@ -9,7 +9,7 @@
 | 面 | 命令 | 用例数 | 前置与备注 |
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内 933/935（余 2 条为沙箱伪失败类，见 §3.5/§3.7） |
-| rust | `cargo test --workspace -- --test-threads=1` | **core 1082 + cabi 70 = 1152 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
+| rust | `cargo test --workspace -- --test-threads=1` | **core 1087 + cabi 70 = 1157 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
 | next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **905** | 前置同上（装载层探测 debug dll）；沙箱内 896/905（9 条沙箱伪失败类） |
 | mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **357**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
@@ -533,6 +533,11 @@ CI_CHECK_TEMP_ROOT="$TEMP/logcat-test-tmp" bash scripts/ci-check.sh   # AI 沙�
   PASS/FAIL、耗时与总墙钟；有失败即退出码 1，并提示 AGENTS.md §一.7 的 push 门禁；
 - **完整输出落盘**：`.tmp-test/ci-check/ci-check-<运行戳>.log`（并行模式下各面还有
   独立的 `<运行戳>.<面>.log`，主日志只有准备段、心跳与汇总，失败面自动打印日志末尾 40 行）；
+- **结构化结果 JSON**：跑完写 `.tmp-test/ci-check/latest-result.json`（固定路径，另存带运行戳
+  副本 `ci-check-<运行戳>.result.json`），内容为各面 `status`（PASS / FAIL / TIMEOUT / NOT_RUN）、
+  `duration_s`、独立日志路径、总墙钟与退出码——agent / 外部工具直接读它取结果，不必解析文本；
+  提前退出（缺命令 / cargo build 失败）同样落 JSON（未跑面记 NOT_RUN），锁被拒时不写
+  （避免覆盖并发运行的最新结果）；`latest.log` 为主日志的固定路径副本；
 - **默认并行**：面关心跳每 20s 报一次进度，墙钟 ≈ 准备段（约 6s）+ 四面中的最慢者
   （本机 mcp 面约 73s，由单文件的两条 25s 级大样本用例钉住）。
 

@@ -459,7 +459,7 @@ fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Resul
     let msbf = htyp & 0x02 != 0;
     let seconds = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
     let micros = i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-    let ecu = trim_name(&rec[12..16]);
+    let ecu_storage = trim_name(&rec[12..16]);
     let mcnt = rec[17];
 
     let extra_start = STORAGE_HEADER_BYTES + STD_HEADER_BYTES;
@@ -471,11 +471,26 @@ fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Resul
             reason: FailReason::Layer,
             declared_len: Some(len),
             htyp: Some(htyp),
-            ecu: Some(ecu.clone()),
+            ecu: Some(ecu_storage.clone()),
             mcnt: Some(mcnt),
             payload_hex: None,
         });
     }
+    // ECU 现值（design D2）：扩展头含 WEID（htyp bit2）且取值非空且可打印时取 WEID，
+    // 为空、含不可打印字符或未置 WEID 位时取存储头；诊断事件的 ecu 字段仍取存储头（design D6）。
+    let ecu = if htyp & 0x04 != 0 {
+        let weid = rec
+            .get(extra_start..extra_start + 4)
+            .map(trim_name)
+            .unwrap_or_default();
+        if weid.is_empty() || !weid.chars().all(|c| c.is_ascii_graphic()) {
+            ecu_storage.clone()
+        } else {
+            weid
+        }
+    } else {
+        ecu_storage.clone()
+    };
     // Session（SEID）取 WSID extra：WEID 存在时后移 4 字节；extra 字段为大端。
     let session = if htyp & 0x08 != 0 {
         let off = extra_start + if htyp & 0x04 != 0 { 4 } else { 0 };
@@ -497,8 +512,8 @@ fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Resul
         let ctid = trim_name(&rec[pos + 6..pos + 10]);
         (
             msin & 0x01 != 0,
-            (msin >> 1) & 0x0F,
-            msin >> 5,
+            (msin >> 1) & 0x07,
+            (msin >> 4) & 0x0F,
             noar,
             apid,
             ctid,
@@ -511,7 +526,7 @@ fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Resul
         reason,
         declared_len: Some(len),
         htyp: Some(htyp),
-        ecu: Some(ecu.clone()),
+        ecu: Some(ecu_storage.clone()),
         mcnt: Some(mcnt),
         payload_hex: payload_snapshot(rec, ueh_end, snap),
     };

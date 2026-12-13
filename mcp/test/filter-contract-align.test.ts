@@ -208,8 +208,12 @@ describe('描述披露：取值域与文档标识语义', () => {
     assert.match(searchToolDescription, /"tags"[\s\S]*?instead\./);
   });
 
-  it('search 披露 ecus 为存储头 ECU、tag 列为 APID/CTID 复合（ecus 与 apids 语义区分）', () => {
-    assert.match(searchToolDescription, /storage-header ECU id/);
+  it('search 披露 ecus 为 ECU 列现值（WEID 优先）、tag 列为 APID/CTID 复合（ecus 与 apids 语义区分）', () => {
+    assert.match(searchToolDescription, /the ECU id shown in the ECU column/);
+    assert.match(
+      searchToolDescription,
+      /extended-header WEID takes precedence over the storage-header ECU id/,
+    );
     assert.match(searchToolDescription, /"apids"\/"ctids"/);
     assert.match(searchToolDescription, /composite "APID\/CTID"/);
   });

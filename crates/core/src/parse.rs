@@ -16,7 +16,7 @@ const LVL_UNKNOWN: u8 = 0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DltLineMeta {
-    /// 存储头 ECU；缺失为空串。
+    /// ECU 现值（扩展头 WEID 优先，其次存储头）；缺失为空串。
     pub ecu: String,
     /// 扩展头会话标识（SEID）；缺失为 None。
     pub session: Option<u32>,

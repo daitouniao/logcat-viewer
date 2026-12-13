@@ -40,7 +40,7 @@ public class DltFileLoadIT
     static byte[] LogRecord(uint seconds, byte mcnt, byte mtin, string message)
     {
         var payload = StrParam(message);
-        byte msin = (byte)(1 | (0 << 1) | (mtin << 5));   // verbose=1, mstp=0(log)
+        byte msin = (byte)(1 | (0 << 1) | (mtin << 4));   // verbose=1, mstp=0(log), mtin 取 bits4–7
         var len = 4 + 10 + payload.Length;                 // std head + UEH(10) + payload
         var v = new List<byte>();
         v.AddRange(Storage(seconds, 0));

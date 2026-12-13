@@ -36,7 +36,7 @@ export interface DecodedRow {
   exception: string | null;
   /** 进程名；引擎未承载时为 null。 */
   pkg: string | null;
-  /** DLT 存储头 ECU；非 DLT 行或缺失为 null。 */
+  /** DLT ECU 列现值（扩展头 WEID 优先，其次存储头）；非 DLT 行或缺失为 null。 */
   ecu: string | null;
   /** DLT 应用标识；非 DLT 行或缺失为 null。 */
   apid: string | null;

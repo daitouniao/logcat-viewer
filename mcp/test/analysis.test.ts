@@ -83,7 +83,7 @@ function dltRecord(options: {
   ctid: string;
   payload: Buffer;
 }): Buffer {
-  const msin = (options.mstp << 1) | (options.mtin << 5); // VERB=0（非 verbose）
+  const msin = (options.mstp << 1) | (options.mtin << 4); // VERB=0（非 verbose）；MSTP bits1–3、MTIN bits4–7
   const ueh = Buffer.from([
     msin,
     0,
@@ -481,7 +481,7 @@ describe('统计分布聚合（引擎端到端）', () => {
           item['missing'] === true,
         ]);
 
-      // ecu：全部行取存储头 ECU「MOBI」。
+      // ecu：全部行取 ECU 现值「MOBI」（夹具未置 WEID 位，回退存储头 ECU）。
       assert.deepEqual(valuesOf(ecu.structuredContent), [['MOBI', 4, false]]);
       // apid：SENS 3 行 + OTHER 1 行，无缺失。
       assert.deepEqual(valuesOf(apid.structuredContent), [

@@ -61,7 +61,7 @@ export const summarizeInputSchema = z
       .enum(AGGREGATE_DIMENSIONS)
       .describe(
         '聚合维度（必填）：level 级别 / tag 标签 / pid 进程标识 / minute 分钟（小时内分钟 0–59）；' +
-          'ecu 来源标识（存储头 ECU）/ apid 应用标识 / type 消息类型（仅 DLT 文档有值，其余文档归缺失项）',
+          'ecu ECU 列现值（扩展头 WEID 优先，其次存储头 ECU）/ apid 应用标识 / type 消息类型（仅 DLT 文档有值，其余文档归缺失项）',
       ),
     /** 取值上限；缺省 100，上限 1000，超限按参数错误拒绝。 */
     topN: z
@@ -90,7 +90,8 @@ export const summarizeToolDescription =
   'Summarize the open document by one dimension — "what the distribution is". ' +
   'Returns the row counts per value of the requested dimension ("groupBy": ' +
   '"level", "tag", "pid", "minute" (minute within the hour, 0–59), or, for DLT ' +
-  'documents, "ecu" (storage-header ECU id), "apid" (application id) or "type" ' +
+  'documents, "ecu" (the ECU column value; extended-header WEID takes precedence ' +
+  'over the storage-header ECU id), "apid" (application id) or "type" ' +
   '(message type)), sorted by count descending, together with "totalDistinct" (the ' +
   'number of distinct values before truncation), a "truncated" flag, the ' +
   'number of rows covered ("hitCount") and the elapsed time. Rows whose ' +

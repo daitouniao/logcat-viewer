@@ -74,7 +74,9 @@ export const searchToolDescription =
   '2 (ANR), 3 (Tombstone) and matches only rows carrying one of those crash categories ' +
   '(an empty array is treated as absent); DLT dimensions: "ecus"/"types"/"subtypes"/' +
   '"apids"/"ctids" — same shape as "tags" ("match":"exact"|"substring"). Note that for ' +
-  'DLT rows the "ecus" dimension is the storage-header ECU id (often one constant value ' +
+  'DLT rows the "ecus" dimension is the ECU id shown in the ECU column ' +
+  '(the extended-header WEID takes precedence over the storage-header ECU id, ' +
+  'often one constant value ' +
   'per file), while the application/context ids that look like tag names live in ' +
   '"apids"/"ctids" — filter by "apids" for those; the tag column of a DLT row is the ' +
   'composite "APID/CTID" string; "sessions"/' +

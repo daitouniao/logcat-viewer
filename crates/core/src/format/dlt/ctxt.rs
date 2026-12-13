@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// 映射键：(存储头 ECU, APID, 短名)（design D3，含 ECU 隔离不同设备短名撞车）。
+/// 映射键：(ECU 现值, APID, 短名)（design D3，含 ECU 隔离不同设备短名撞车）。
 pub type CtxtKey = (String, String, String);
 
 /// 持久映射文件固定名（宿主缓存目录下，design D4/D8）。

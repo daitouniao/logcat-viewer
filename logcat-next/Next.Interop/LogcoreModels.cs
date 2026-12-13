@@ -282,7 +282,7 @@ public sealed class LogcorePageRow
     public string Message { get; init; } = "";
     public bool IsMarked { get; init; }
 
-    /// <summary>DLT 存储头 ECU 名；非 DLT 行或缺失为 null。</summary>
+    /// <summary>DLT ECU 列现值（扩展头 WEID 优先，其次存储头）；非 DLT 行或缺失为 null。</summary>
     public string? Ecu { get; init; }
 
     /// <summary>DLT 应用标识；非 DLT 行或缺失为 null。</summary>

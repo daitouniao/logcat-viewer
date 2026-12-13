@@ -276,19 +276,19 @@ pub fn log_record_ex(
     params: &[u8],
     noar: u8,
 ) -> Vec<u8> {
-    let msin = (verbose as u8) | (mstp << 1) | (mtin << 5);
+    let msin = (verbose as u8) | (mstp << 1) | (mtin << 4);
     record(seconds, micros, "ECU1", mcnt, msbf, None, None, None, Some((msin, noar, apid, ctid)), params)
 }
 
 /// 控制记录便捷构造。
 pub fn control_record(seconds: u32, mcnt: u8, payload: &[u8]) -> Vec<u8> {
-    let msin = (3u8 << 1) | (0u8 << 5); // MSTP=control, MTIN=request, VERB=0
+    let msin = (3u8 << 1) | (0u8 << 4); // MSTP=control, MTIN=request, VERB=0
     record(seconds, 0, "ECU1", mcnt, false, None, None, None, Some((msin, 0, "CM", "TST")), payload)
 }
 
 /// non-verbose 记录便捷构造（与 dlt-viewer 实测形态对齐：log + info 子类型）。
 pub fn nonverbose_record(seconds: u32, mcnt: u8, id: u32, data: &[u8]) -> Vec<u8> {
-    let msin = (0u8 << 1) | (4u8 << 5); // MSTP=log, MTIN=info, VERB=0
+    let msin = (0u8 << 1) | (4u8 << 4); // MSTP=log, MTIN=info, VERB=0
     let mut payload = id.to_le_bytes().to_vec();
     payload.extend_from_slice(data);
     record(seconds, 0, "ECU1", mcnt, false, None, None, None, Some((msin, 0, "TAPP", "TCTX")), &payload)
@@ -325,8 +325,8 @@ mod tests {
         assert_eq!(rec[17], 7);
         let len = ((rec[18] as usize) << 8) | rec[19] as usize;
         assert_eq!(len, rec.len() - 16);
-        // 无 Extra：UEH 从 rec[20] 起。msin = VERB|MSTP<<1|MTIN<<5 = 1|0|4<<5
-        assert_eq!(rec[20], 1 | (4 << 5));
+        // 无 Extra：UEH 从 rec[20] 起。msin = VERB|MSTP<<1|MTIN<<4 = 1|0|4<<4
+        assert_eq!(rec[20], 1 | (4 << 4));
         assert_eq!(rec[21], 1); // noar
         assert_eq!(&rec[22..26], b"AP\0\0");
         assert_eq!(&rec[26..30], b"CT\0\0");
