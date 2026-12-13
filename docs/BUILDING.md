@@ -347,3 +347,21 @@ node --test "dist/test/*.test.js"
 - [ ] 未知键被拒：调用带未知入参的工具返回 `TOOL_FAILED`
 - [ ] 引擎产物与 JS 产物同代：**跑一次真实数据访问**（打开一个日志文件并取行）成功——
       这一项只能靠真实数据访问验证，前几项全绿仍可能是不同代
+
+## 六、Next 客户端本地可执行构建
+
+仅用于本机运行 / 联调，不进入发布包（发布包仍是第五节的两条命令）。
+
+```powershell
+dotnet publish logcat-next\Next.App\Next.App.csproj -c Release -r win-x64 `
+  --self-contained false `
+  -p:PublishDir=<仓库根>\publish\Release\next\ `
+  -p:DebugType=none
+Copy-Item <仓库根>\logcore\target\release\logcore.dll `
+  <仓库根>\publish\Release\next\logcore.dll -Force
+```
+
+- 产物目录 `publish/Release/next/`：`Next.App.exe` + 依赖 dll + `logcore.dll` + `Strings\Strings.en.json` / `Strings.zh-CN.json`。
+- **`logcore.dll` 要手工复制**：csproj 的 `CopyLogcoreDll` 只挂 `AfterTargets="Build"`，`dotnet publish` 不会把它带进发布目录（构建输出 `bin\Release\net10.0\win-x64\` 里有）。
+- 目标机需 **.NET 10 Runtime**（框架依赖）；自包含口径未验证，不要照搬第五节的自包含参数。
+- 冒烟：直接双击 `Next.App.exe` 能出主窗口；输出目录内 `logcore.dll` 与 `logcore/target/release/logcore.dll` 哈希一致。
