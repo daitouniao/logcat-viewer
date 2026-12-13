@@ -12,6 +12,13 @@
 #                                            # 子目录，AI 沙箱降噪用；rust/next 受链接器与
 #                                            # TMP 根直写约束维持区内，普通终端无需设置）
 #
+# 结果产出（agent / 外部工具消费）:
+#   .tmp-test/ci-check/latest-result.json — 固定路径结果 JSON（各面 status/duration/log、
+#     总墙钟、退出码），agent 直接读它取结果，无需解析文本输出；另存带运行戳副本
+#     ci-check-<运行戳>.result.json。提前退出（缺命令 / cargo build 失败）同样落 JSON
+#     （未跑面 status=NOT_RUN）；锁被拒时不写（不覆盖并发运行的最新结果）。
+#   .tmp-test/ci-check/latest.log — 主日志的固定路径副本。
+#
 # 与 CI（.github/workflows/ci.yml）的对应关系:
 #   rust : cargo build + cargo test --workspace -- --test-threads=1（串行，2 条 #[ignore] 不跑，同 CI）
 #   cs   : dotnet build/test tests/logcat.Tests（Release + en-US，LOGCAT_FORCE_UI_CULTURE 钉语言）
@@ -171,9 +178,44 @@ fi
 LOG_FILE="$LOG_DIR/ci-check-$STAMP.log"
 exec > >(tee "$LOG_FILE") 2>&1
 
+# ── 结果 JSON（固定路径，agent / 外部工具直接读取，无需解析文本输出）──
+write_result_json() {
+  local exit_code="$1"
+  local items="" s st du face_log first=1
+  for s in "${SUITES[@]}"; do
+    st="${RESULT[$s]:-NOT_RUN}"
+    du="${DURATION[$s]:-}"
+    case "$du" in "" | "-") du="-1" ;; esac
+    face_log=".tmp-test/ci-check/ci-check-$STAMP.log"
+    if [ -f "$LOG_DIR/ci-check-$STAMP.$s.log" ]; then
+      face_log=".tmp-test/ci-check/ci-check-$STAMP.$s.log"
+    fi
+    [ "$first" -eq 1 ] || items="$items,"
+    first=0
+    items="$items{\"name\":\"$s\",\"status\":\"$st\",\"duration_s\":$du,\"log\":\"$face_log\"}"
+  done
+  cat >"$LOG_DIR/ci-check-$STAMP.result.json" <<EOF
+{
+  "stamp": "$STAMP",
+  "finished_at": "$(date '+%Y-%m-%d %H:%M:%S')",
+  "wall_s": $((SECONDS - T0)),
+  "exit_code": $exit_code,
+  "main_log": ".tmp-test/ci-check/ci-check-$STAMP.log",
+  "suites": [$items]
+}
+EOF
+  cp -f "$LOG_DIR/ci-check-$STAMP.result.json" "$LOG_DIR/latest-result.json"
+  cp -f "$LOG_FILE" "$LOG_DIR/latest.log"
+}
+
+declare -A RESULT DURATION
+T0=$SECONDS
+
 for tool in cargo dotnet node; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "缺少命令: $tool — 无法预检"; exit 2
+    echo "缺少命令: $tool — 无法预检"
+    write_result_json 2
+    exit 2
   fi
 done
 
@@ -182,16 +224,12 @@ if [ "$FACE_TIMEOUT" -gt 0 ] && ! command -v timeout >/dev/null 2>&1; then
   FACE_TIMEOUT=0
 fi
 
-T0=$SECONDS
-
 echo "=== CI 本地预检 ==="
 echo "面: ${SUITES[*]}"
 echo "区域: en-US（进程内钉住）  TMP/TEMP: $REPO_DIR/.tmp-test-temp"
 echo "超时: ${FACE_TIMEOUT}s/面（CI_CHECK_TIMEOUT 可覆盖，0 = 不超时）"
 echo "日志: $LOG_FILE"
 echo ""
-
-declare -A RESULT DURATION
 
 # ── 步骤 0：引擎构建 + 原生库快照 ──
 echo "=== [build] cargo build（debug dll，供 IT / e2e）==="
@@ -200,6 +238,7 @@ if ! cargo build; then
   echo "提示：报「failed to remove ... logcore-test-proxy.exe / 拒绝访问」时，"
   echo "通常是残留的 logcore-test-proxy.exe 进程锁住了 exe（上一轮测试未收尾），"
   echo "先 taskkill 掉这些进程再重跑：tasklist | findstr logcore-test-proxy"
+  write_result_json 1
   exit 1
 fi
 
@@ -375,8 +414,11 @@ done
 echo "总墙钟: $((SECONDS - T0))s"
 echo "====================================="
 echo "完整日志: $LOG_FILE"
+echo "结果 JSON: $LOG_DIR/latest-result.json"
 if [ "$FAILED" -eq 1 ]; then
   echo "存在失败面 — 与 CI 同口径验证未全绿，不得 push / 发版（AGENTS.md §一.7）"
+  write_result_json 1
   exit 1
 fi
 echo "全绿 ✔ 本地已按 CI 口径验证通过（push 前置条件满足；发版仍需用户当轮指令）"
+write_result_json 0
