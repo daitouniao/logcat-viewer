@@ -169,17 +169,18 @@ describe('list 源描述元信息（mcp-core-alignment design D4）', () => {
     { id: 'message', labelKey: 'ColMessage', width: 420 },
   ];
   const DLT_COLUMNS = [
-    { id: 'time', labelKey: 'ColTime', width: 130 },
-    { id: 'ecu', labelKey: 'ColEcu', width: 80 },
-    { id: 'session', labelKey: 'ColSession', width: 60 },
-    { id: 'mcnt', labelKey: 'ColMcnt', width: 50 },
-    { id: 'noar', labelKey: 'ColNoar', width: 50 },
-    { id: 'type', labelKey: 'ColType', width: 60 },
-    { id: 'subtype', labelKey: 'ColSubtype', width: 60 },
-    { id: 'apid', labelKey: 'ColApid', width: 70 },
-    { id: 'ctid', labelKey: 'ColCtid', width: 70 },
-    { id: 'level', labelKey: 'ColLevel', width: 40 },
-    { id: 'message', labelKey: 'ColMessage', width: 420 },
+    { id: 'time', labelKey: 'ColTime', width: 130, defaultVisible: true },
+    { id: 'timestamp', labelKey: 'ColTimestamp', width: 140, defaultVisible: true },
+    { id: 'ecu', labelKey: 'ColEcu', width: 80, defaultVisible: true },
+    { id: 'session', labelKey: 'ColSession', width: 60, defaultVisible: false },
+    { id: 'mcnt', labelKey: 'ColMcnt', width: 50, defaultVisible: false },
+    { id: 'noar', labelKey: 'ColNoar', width: 50, defaultVisible: false },
+    { id: 'type', labelKey: 'ColType', width: 60, defaultVisible: true },
+    { id: 'subtype', labelKey: 'ColSubtype', width: 60, defaultVisible: true },
+    { id: 'apid', labelKey: 'ColApid', width: 70, defaultVisible: true },
+    { id: 'ctid', labelKey: 'ColCtid', width: 70, defaultVisible: true },
+    { id: 'level', labelKey: 'ColLevel', width: 40, defaultVisible: false },
+    { id: 'message', labelKey: 'ColPayload', width: 600, defaultVisible: true },
   ];
 
   function makeMetaTool(engine: FakeEngine, descriptors: Record<string, unknown>) {
@@ -212,7 +213,7 @@ describe('list 源描述元信息（mcp-core-alignment design D4）', () => {
     assert.equal(doc.sourcePath, fixturePath);
   });
 
-  it('DLT 文档元信息含十一列', async () => {
+  it('DLT 文档元信息含十二列（列池）', async () => {
     const engine = new FakeEngine();
     engine.on('encodingOverrideCapability', () => 'supported');
     engine.on('plan', () => ({ slot: 1, planJson: {} }));
@@ -229,10 +230,10 @@ describe('list 源描述元信息（mcp-core-alignment design D4）', () => {
     );
     const doc = output.docs[0]!;
     assert.equal(doc.format, 'Dlt');
-    assert.equal(doc.columns.length, 11, 'DLT 十一列');
+    assert.equal(doc.columns.length, 12, 'DLT 列池十二列');
     assert.deepEqual(
       doc.columns.map((column) => column.id),
-      ['time', 'ecu', 'session', 'mcnt', 'noar', 'type', 'subtype', 'apid', 'ctid', 'level', 'message'],
+      ['time', 'timestamp', 'ecu', 'session', 'mcnt', 'noar', 'type', 'subtype', 'apid', 'ctid', 'level', 'message'],
     );
     assert.equal(doc.loadMode, 'Progressive');
   });

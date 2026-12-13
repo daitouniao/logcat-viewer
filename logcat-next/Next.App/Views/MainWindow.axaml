@@ -101,6 +101,16 @@
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Settings}">
         <MenuItem Header="{loc:Loc Key=Menu.FileProxy}" Click="OnFileProxySettingsClick" />
+        <MenuItem Header="{loc:Loc Key=Menu.DltTypes}" SubmenuOpened="OnDltTypesMenuOpened">
+          <MenuItem x:Name="DltTypeLogItem" Header="{loc:Loc Key=Dlt.Type.Log}"
+                    Tag="Log" ToggleType="CheckBox" Click="OnDltTypeClick" />
+          <MenuItem x:Name="DltTypeAppTraceItem" Header="{loc:Loc Key=Dlt.Type.AppTrace}"
+                    Tag="AppTrace" ToggleType="CheckBox" Click="OnDltTypeClick" />
+          <MenuItem x:Name="DltTypeNwTraceItem" Header="{loc:Loc Key=Dlt.Type.NwTrace}"
+                    Tag="NwTrace" ToggleType="CheckBox" Click="OnDltTypeClick" />
+          <MenuItem x:Name="DltTypeControlItem" Header="{loc:Loc Key=Dlt.Type.Control}"
+                    Tag="Control" ToggleType="CheckBox" Click="OnDltTypeClick" />
+        </MenuItem>
       </MenuItem>
     </Menu>
 

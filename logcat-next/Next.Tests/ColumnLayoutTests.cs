@@ -100,13 +100,16 @@ public class ColumnLayoutTests
         return layout.Widths[index];
     }
 
-    /// <summary>已保存的旧列宽值不迁移，仍按用户记录使用（design D2）。</summary>
+    /// <summary>已保存的旧列宽值不迁移，仍按用户记录使用（design D2）；记录按列标识取值。</summary>
     [Fact]
     public void StoredWidthNotMigrated()
     {
         var layout = new ColumnLayout(
             ColumnLayout.LogcatDataColumns,
-            new double[] { 72, 128, 68, 68, 30, 200 });
+            new Dictionary<string, double>
+            {
+                ["row"] = 72, ["time"] = 128, ["pid"] = 68, ["tid"] = 68, ["level"] = 30, ["tag"] = 200,
+            });
         Assert.Equal(72, layout.Widths[0]);
     }
 
@@ -116,7 +119,10 @@ public class ColumnLayoutTests
     {
         var layout = new ColumnLayout(
             ColumnLayout.LogcatDataColumns,
-            new double[] { 10, 128, 68, 68, 30, 200 });
+            new Dictionary<string, double>
+            {
+                ["row"] = 10, ["time"] = 128, ["pid"] = 68, ["tid"] = 68, ["level"] = 30, ["tag"] = 200,
+            });
 
         Assert.Equal(ColumnLayout.RowColumnMinWidth, layout.Widths[0]);
     }
@@ -189,34 +195,66 @@ public class ColumnLayoutTests
     [Fact]
     public void PositiveWidthsBelowMaxAreKept()
     {
-        var normalized = ColumnLayout.NormalizeStored(new double[] { 1, 1, 1, 1, 1, 1 }, 6);
+        var layout = new ColumnLayout(
+            ColumnLayout.LogcatDataColumns,
+            new Dictionary<string, double>
+            {
+                ["row"] = 1, ["time"] = 1, ["pid"] = 1, ["tid"] = 1, ["level"] = 1, ["tag"] = 1,
+            });
 
-        Assert.NotNull(normalized);
-        Assert.Equal(new double[] { 1, 1, 1, 1, 1, 1 }, normalized!);
+        Assert.Equal(new double[] { 68, 80, 48, 48, 24, 60 }, layout.Widths);
     }
 
+    /// <summary>非数值 / 非正值的列按默认宽处理，其余列照常恢复（spec 容错读取）。</summary>
     [Fact]
-    public void NormalizeStoredRejectsShapeMismatch()
+    public void InvalidStoredEntriesFallBackPerColumn()
     {
-        Assert.Null(ColumnLayout.NormalizeStored(null, 6));
-        Assert.Null(ColumnLayout.NormalizeStored(new double[] { 62, 128, 68 }, 6));
-        Assert.Null(ColumnLayout.NormalizeStored(new double[] { 62, 128, 68, 68, 30, 0 }, 6));
-        Assert.Null(ColumnLayout.NormalizeStored(new double[] { 62, 128, 68, 68, 30, -5 }, 6));
-        Assert.Null(ColumnLayout.NormalizeStored(new double[] { 62, 128, 68, 68, 30, double.NaN }, 6));
+        var layout = new ColumnLayout(
+            ColumnLayout.LogcatDataColumns,
+            new Dictionary<string, double>
+            {
+                ["row"] = 0, ["time"] = 200, ["pid"] = -5, ["tid"] = double.NaN, ["level"] = 40,
+            });
+
+        var defaults = ColumnLayout.LogcatDefault().Widths;
+        Assert.Equal(defaults[0], layout.Widths[0]);
+        Assert.Equal(200, layout.Widths[1]);
+        Assert.Equal(defaults[2], layout.Widths[2]);
+        Assert.Equal(defaults[3], layout.Widths[3]);
+        Assert.Equal(40, layout.Widths[4]);
+        Assert.Equal(defaults[5], layout.Widths[5]);
     }
 
     [Fact]
-    public void InvalidStoredWidthsFallBackToDefaults()
+    public void MissingStoredWidthsFallBackToDefaults()
     {
         var expected = ColumnLayout.LogcatDefault().Widths;
         Assert.Equal(expected, new ColumnLayout(ColumnLayout.LogcatDataColumns, null).Widths);
-        Assert.Equal(expected, new ColumnLayout(ColumnLayout.LogcatDataColumns, new double[] { 62, 128, 68 }).Widths);
-        Assert.Equal(expected, new ColumnLayout(ColumnLayout.LogcatDataColumns, new double[] { 62, 128, 68, 68, 30, 0 }).Widths);
+        Assert.Equal(expected, new ColumnLayout(
+            ColumnLayout.LogcatDataColumns,
+            new Dictionary<string, double>()).Widths);
     }
 
+    /// <summary>DLT 时间戳列按参数表取默认宽 140、最小宽 100（本 change 任务 2.1）。</summary>
     [Fact]
-    public void EmptyDataColumnsAreRejected()
+    public void DltColumnLayout_timestamp_default_width()
     {
-        Assert.Throws<ArgumentException>(() => new ColumnLayout([]));
+        var layout = new ColumnLayout(ColumnLayout.DltDataColumns);
+
+        Assert.Equal(140, layout.Widths[layout.IndexOf("timestamp")]);
+        layout.SetWidth(layout.IndexOf("timestamp"), 1, 4000);
+        Assert.Equal(100, layout.Widths[layout.IndexOf("timestamp")]);
+    }
+
+    /// <summary>全部数据列隐藏时只呈现序号列，不抛错（spec 全部数据列隐藏）。</summary>
+    [Fact]
+    public void EmptyDataColumnsYieldRowColumnOnly()
+    {
+        var layout = new ColumnLayout([], includeMessage: false);
+
+        Assert.Equal(1, layout.FixedColumnCount);
+        Assert.Equal(1, layout.ColumnCount);
+        Assert.False(layout.HasMessage);
+        Assert.Equal([ColumnLayout.RowColumnId], layout.ColumnIds);
     }
 }

@@ -180,7 +180,7 @@ public class TableCopyBuilderTests
     {
         var text = TableCopyBuilder.Build(
             [Row(4, message: "a\tb")],
-            ["time", "pid", "tid", "level", "tag"],
+            ["time", "pid", "tid", "level", "tag", "message"],
             dltLayout: false);
         // 行号 = Ord + 1（纯数字）；单元格不转义：正文中的制表符原样保留
         Assert.Equal("5\t12-06 09:00:00.000\t100\t200\tI\tActivity\ta\tb", text);
@@ -191,7 +191,7 @@ public class TableCopyBuilderTests
     {
         var text = TableCopyBuilder.Build(
             [Row(0), Row(1)],
-            ["pid"],
+            ["pid", "message"],
             dltLayout: false);
         Assert.Equal("1\t100\thello\n2\t100\thello", text);
     }
@@ -202,7 +202,7 @@ public class TableCopyBuilderTests
         var raw = System.Text.Encoding.UTF8.GetBytes("12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original");
         var text = TableCopyBuilder.Build(
             [Row(9, level: 5, message: "FATAL EXCEPTION: summary", raw: raw, crashKind: 0)],
-            ["level"],
+            ["level", "message"],
             dltLayout: false);
         Assert.Equal("10\tE\t12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original", text);
     }
@@ -220,7 +220,7 @@ public class TableCopyBuilderTests
             Message = "msg",
             Raw = System.Text.Encoding.UTF8.GetBytes("raw"),
         };
-        var text = TableCopyBuilder.Build([row], ["time", "ecu", "apid"], dltLayout: true);
+        var text = TableCopyBuilder.Build([row], ["time", "ecu", "apid", "message"], dltLayout: true);
         // DLT 级别码 0：级别留空；不出现 logcat 专有列
         Assert.DoesNotContain("V\t", text);
         Assert.Equal("3\t12-06 09:00:00.000\tMGUL\tAPP\tmsg", text);

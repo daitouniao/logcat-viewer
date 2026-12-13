@@ -21,9 +21,18 @@ public sealed class NextSettings
     public double[]? ColumnWidths { get; set; }
 
     /// <summary>
-    /// 按源格式各成一套的列宽记录（键 = 描述符格式轴取值）；缺失键按该格式默认宽度处理。
+    /// 按源格式各成一套的列宽记录（键 = 描述符格式轴取值，值 = 列标识 → 宽度）；
+    /// 缺失键按该格式默认宽度处理（本 change D8）。
     /// </summary>
-    public Dictionary<string, double[]>? ColumnWidthsByFormat { get; set; }
+    public Dictionary<string, Dictionary<string, double>>? ColumnWidthsByFormat { get; set; }
+
+    /// <summary>
+    /// 按源格式记录的被隐藏列标识集合（本 change D7）；缺该格式键时取描述符缺省可见列。
+    /// </summary>
+    public Dictionary<string, List<string>>? HiddenColumnsByFormat { get; set; }
+
+    /// <summary>DLT 消息类型四类显示勾选（本 change D9）；缺失按四类全勾选。</summary>
+    public DltTypeSettings? DltTypes { get; set; }
 
     /// <summary>文件代理配置（本 change）；缺失或损坏按关闭处理。</summary>
     public FileProxySettings? FileProxy { get; set; }
@@ -39,6 +48,15 @@ public sealed class FavoriteSettings
     public List<string>? Message { get; set; }
     public List<string>? Apid { get; set; }
     public List<string>? Ctid { get; set; }
+}
+
+/// <summary>DLT 消息类型显示勾选：四类各一个布尔开关，缺失按全勾选。</summary>
+public sealed class DltTypeSettings
+{
+    public bool Log { get; set; } = true;
+    public bool AppTrace { get; set; } = true;
+    public bool NwTrace { get; set; } = true;
+    public bool Control { get; set; } = true;
 }
 
 /// <summary>文件代理设置节：模式原样持久化，取值语义由文件代理契约解析。</summary>
@@ -69,6 +87,8 @@ sealed class SettingsFile
     public List<string>? RecentFiles { get; set; }
     public JsonElement? ColumnWidths { get; set; }
     public JsonElement? ColumnWidthsByFormat { get; set; }
+    public JsonElement? HiddenColumnsByFormat { get; set; }
+    public JsonElement? DltTypes { get; set; }
     public JsonElement? FileProxy { get; set; }
 
     /// <summary>收藏节按原始 JSON 读：逐维度逐条校验，坏条目只丢自身（design D3）。</summary>
@@ -121,6 +141,8 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 RecentFiles = RecentFilesList.Normalize(file.RecentFiles),
                 ColumnWidths = ReadColumnWidths(file.ColumnWidths),
                 ColumnWidthsByFormat = ReadColumnWidthsByFormat(file.ColumnWidthsByFormat),
+                HiddenColumnsByFormat = ReadHiddenColumnsByFormat(file.HiddenColumnsByFormat),
+                DltTypes = ReadDltTypes(file.DltTypes),
                 FileProxy = ReadFileProxy(file.FileProxy),
                 Favorites = ReadFavorites(file.Favorites),
             };
@@ -153,9 +175,25 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
         {
             toWrite["ColumnWidthsByFormat"] = byFormat.ToDictionary(
                 pair => pair.Key,
-                pair => pair.Value
-                    .Select(w => (int)Math.Round(w, MidpointRounding.AwayFromZero))
-                    .ToArray());
+                pair => pair.Value.ToDictionary(
+                    width => width.Key,
+                    width => (object)(int)Math.Round(width.Value, MidpointRounding.AwayFromZero)));
+        }
+        if (settings.HiddenColumnsByFormat is { Count: > 0 } hidden)
+        {
+            toWrite["HiddenColumnsByFormat"] = hidden.ToDictionary(
+                pair => pair.Key,
+                pair => (object)pair.Value.ToArray());
+        }
+        if (settings.DltTypes is { } types)
+        {
+            toWrite["DltTypes"] = new Dictionary<string, object?>
+            {
+                ["Log"] = types.Log,
+                ["AppTrace"] = types.AppTrace,
+                ["NwTrace"] = types.NwTrace,
+                ["Control"] = types.Control,
+            };
         }
         var temp = _path + ".tmp";
         try
@@ -198,26 +236,146 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
     }
 
     /// <summary>
-    /// 按源格式分套的列宽读：整体形状不符（非对象 / 键值非数组）整组作废；
-    /// 单套记录损坏只丢弃该套，其余格式保留（spec：某格式记录损坏不影响其他格式）。
+    /// 按源格式分套的列宽读：映射形态按列标识读；按位置存放的旧数组按其格式既有列序
+    /// 映射为列标识（本 change D8），长度不符视为不可用。单套记录损坏只丢弃该套。
     /// </summary>
-    static Dictionary<string, double[]>? ReadColumnWidthsByFormat(JsonElement? raw)
+    static Dictionary<string, Dictionary<string, double>>? ReadColumnWidthsByFormat(JsonElement? raw)
     {
         if (raw is not { ValueKind: JsonValueKind.Object } obj)
         {
             return null;
         }
 
-        var result = new Dictionary<string, double[]>(StringComparer.Ordinal);
+        var result = new Dictionary<string, Dictionary<string, double>>(StringComparer.Ordinal);
         foreach (var pair in obj.EnumerateObject())
         {
-            var widths = ReadColumnWidths(pair.Value);
+            var widths = ReadWidthRecord(pair.Value, pair.Name);
             if (widths is not null)
             {
                 result[pair.Name] = widths;
             }
         }
         return result;
+    }
+
+    /// <summary>旧版按位置列宽数组的列序（含序号列，本 change D8 迁移口径）。</summary>
+    static readonly string[] LegacyLogcatWidthOrder = ["row", "time", "pid", "tid", "level", "tag"];
+    static readonly string[] LegacyDltWidthOrder =
+        ["row", "time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level"];
+
+    /// <summary>某源格式的旧列宽列序；未知格式无旧列序（旧数组记录不可用）。</summary>
+    public static string[]? LegacyWidthOrder(string format) =>
+        string.Equals(format, "Logcat", StringComparison.OrdinalIgnoreCase)
+            ? LegacyLogcatWidthOrder
+            : string.Equals(format, "Dlt", StringComparison.OrdinalIgnoreCase)
+                ? LegacyDltWidthOrder
+                : null;
+
+    /// <summary>单套列宽读：映射形态逐列校验，数组形态按旧列序映射。</summary>
+    static Dictionary<string, double>? ReadWidthRecord(JsonElement raw, string format)
+    {
+        if (raw.ValueKind == JsonValueKind.Object)
+        {
+            var map = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var pair in raw.EnumerateObject())
+            {
+                if (pair.Value.ValueKind == JsonValueKind.Number
+                    && pair.Value.TryGetDouble(out var width)
+                    && width > 0)
+                {
+                    map[pair.Name] = width;
+                }
+            }
+            return map.Count > 0 ? map : null;
+        }
+        if (raw.ValueKind != JsonValueKind.Array || LegacyWidthOrder(format) is not { } order)
+        {
+            return null;
+        }
+
+        var values = new List<double>();
+        foreach (var item in raw.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Number
+                || !item.TryGetDouble(out var width)
+                || width <= 0)
+            {
+                return null;   // 旧数组只要有一项不可用就整条作废（沿用旧版口径）
+            }
+            values.Add(width);
+        }
+        if (values.Count != order.Length)
+        {
+            return null;
+        }
+        var legacy = new Dictionary<string, double>(StringComparer.Ordinal);
+        for (var i = 0; i < order.Length; i++)
+        {
+            legacy[order[i]] = values[i];
+        }
+        return legacy;
+    }
+
+    /// <summary>
+    /// 列显隐读：整节非对象作废；单套非数组只丢该套；数组内非文本与空白条目丢弃
+    /// （spec：某格式记录损坏不影响其他格式）。
+    /// </summary>
+    static Dictionary<string, List<string>>? ReadHiddenColumnsByFormat(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var pair in obj.EnumerateObject())
+        {
+            if (pair.Value.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+            var hidden = new List<string>();
+            foreach (var item in pair.Value.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } id)
+                {
+                    hidden.Add(id);
+                }
+            }
+            result[pair.Name] = hidden;
+        }
+        return result;
+    }
+
+    /// <summary>DLT 消息类型勾选读：非对象整节作废（四类全勾选）；单个字段非布尔按勾选处理。</summary>
+    static DltTypeSettings? ReadDltTypes(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        bool ReadFlag(string name)
+        {
+            if (!obj.TryGetProperty(name, out var value))
+            {
+                return true;
+            }
+            return value.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => true,
+            };
+        }
+
+        return new DltTypeSettings
+        {
+            Log = ReadFlag("Log"),
+            AppTrace = ReadFlag("AppTrace"),
+            NwTrace = ReadFlag("NwTrace"),
+            Control = ReadFlag("Control"),
+        };
     }
 
     /// <summary>文件代理节按字段容错读取：节形状不符整节作废，单字段类型不符只丢该字段。</summary>

@@ -81,7 +81,8 @@ public partial class ExportOptionsWindow : Window
         {
             var check = new CheckBox
             {
-                Content = _loc[$"column.{column.Id}"],
+                // 列文案取声明（DLT 正文列声明为 column.payload），旧引擎缺文案键时回退既有键
+                Content = _loc[string.IsNullOrEmpty(column.LabelKey) ? $"column.{column.Id}" : column.LabelKey],
                 IsChecked = true,
             };
             _columnChecks[column.Id] = check;

@@ -137,6 +137,12 @@ public sealed class FilterController
     /// <summary>TID 排除开关（design D12）。</summary>
     public bool TidExclude { get; set; }
 
+    /// <summary>当前被列显隐设置隐藏的数据列 id（本 change D7）：这些维度的条件不参与生效。</summary>
+    public IReadOnlyList<string> HiddenColumns { get; set; } = [];
+
+    /// <summary>DLT 消息类型显示筛选中未勾选的类型名（本 change D9）：以排除语义并入生效条件。</summary>
+    public IReadOnlyList<string> ExcludedTypes { get; set; } = [];
+
     /// <summary>已生效的正文选项（视觉态用；未生效时为缺省）。</summary>
     public FilterTextOptions AppliedMessageOptions => _appliedConditions?.MessageOpts ?? FilterTextOptions.Default;
 
@@ -210,17 +216,18 @@ public sealed class FilterController
         {
             return FilterAction.Busy;
         }
-        var parsed = FilterConditions.Parse(new FilterInputs(
+        var inputs = FilterConditions.DropHiddenDimensions(new FilterInputs(
             Input, PidInput, TidInput, TagInput, MinuteInput, LevelMask, MarkedOnly,
             EcuInput, SessionInput, McntInput, NoarInput, TypeInput, SubtypeInput, ApidInput, CtidInput,
             MessageOptions, TagOptions, PidExclude, TidExclude,
-            TimeFromInput, TimeToInput, CrashKinds));
+            TimeFromInput, TimeToInput, CrashKinds), HiddenColumns);
+        var parsed = FilterConditions.Parse(inputs);
         if (parsed.ErrorKey is not null)
         {
             SetError(parsed.ErrorKey, parsed.ErrorField);
             return FilterAction.Unchanged;
         }
-        var conditions = parsed.Conditions!;
+        var conditions = FilterConditions.ApplyTypeVisibility(parsed.Conditions!, ExcludedTypes);
         if (conditions.IsEmpty)
         {
             // 全集与空集等价于未启用；保留面板上的全选勾选状态（design D1），只清视图。

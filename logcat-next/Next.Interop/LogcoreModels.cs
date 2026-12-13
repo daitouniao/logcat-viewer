@@ -15,7 +15,7 @@ public sealed record LogcoreCompressedPlan(string Kind, string Listing, IReadOnl
 public sealed record LogcoreEntryInfo(string Name, ulong Size, bool Encrypted, bool Supported);
 
 /// <summary>源格式声明的数据列（引擎契约：id 跨版本稳定，宿主按 id 取值）。</summary>
-public sealed record LogcoreColumnDef(string Id, string LabelKey, uint Width);
+public sealed record LogcoreColumnDef(string Id, string LabelKey, uint Width, bool DefaultVisible = true);
 
 /// <summary>解码警告计数（引擎契约：`{ code, count }`，非解码型源恒空）。</summary>
 public sealed record LogcoreWarning(string Code, ulong Count);
@@ -77,7 +77,10 @@ public sealed class LogcoreDescriptor
                     : "",
                 item.TryGetProperty("width", out var width) && width.ValueKind == JsonValueKind.Number
                     ? width.GetUInt32()
-                    : 0u));
+                    : 0u,
+                // 旧引擎缺该字段：按缺省可见处理，避免把列全藏起来
+                !item.TryGetProperty("defaultVisible", out var visible)
+                || visible.ValueKind != JsonValueKind.False));
         }
         return columns;
     }
@@ -269,7 +272,7 @@ public readonly record struct LogcorePage(LogcorePageRow[] Rows, uint FirstOrd)
     public static readonly LogcorePage Empty = new([], 0);
 }
 
-/// <summary>页行（布局 v2）：原文与按字节区间切片后的时间 / 消息，以及 DLT 头部字段。</summary>
+/// <summary>页行（布局 v3）：原文与按字节区间切片后的时间 / 消息，以及 DLT 头部字段。</summary>
 public sealed class LogcorePageRow
 {
     public uint Ord { get; init; }
@@ -305,6 +308,9 @@ public sealed class LogcorePageRow
 
     /// <summary>DLT 无 AR 标志；非 DLT 行为 0。</summary>
     public byte Noar { get; init; }
+
+    /// <summary>DLT 时间戳 `秒.微秒`（微秒六位零填充）；非 DLT 行或缺失为 null。</summary>
+    public string? Timestamp { get; init; }
 
     /// <summary>崩溃类别（core 取值 0=Java、1=原生、2=ANR、3=Tombstone）；非崩溃为 null。</summary>
     public byte? CrashKind { get; init; }

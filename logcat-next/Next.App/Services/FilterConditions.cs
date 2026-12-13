@@ -91,7 +91,8 @@ public sealed record FilterConditionSet(
     bool TidExclude = false,
     string? TimeFrom = null,
     string? TimeTo = null,
-    IReadOnlyList<int>? CrashKinds = null)
+    IReadOnlyList<int>? CrashKinds = null,
+    bool TypesExclude = false)
 {
     /// <summary>正文选项（null 视为缺省）。</summary>
     public FilterTextOptions MessageOpts => MessageOptions ?? FilterTextOptions.Default;
@@ -160,7 +161,7 @@ public sealed record FilterConditionSet(
         }
         if (Types.Count > 0)
         {
-            root["types"] = TagObject(Types);
+            root["types"] = TagObject(Types, TypesExclude ? new FilterTextOptions(Exclude: true) : null);
         }
         if (Subtypes.Count > 0)
         {
@@ -243,7 +244,8 @@ public sealed record FilterConditionSet(
             return false;
         }
         if (MessageOpts != other.MessageOpts || TagOpts != other.TagOpts
-            || PidExclude != other.PidExclude || TidExclude != other.TidExclude)
+            || PidExclude != other.PidExclude || TidExclude != other.TidExclude
+            || TypesExclude != other.TypesExclude)
         {
             return false;
         }
@@ -508,6 +510,62 @@ public static class FilterConditions
             return [];
         }
         return kinds.Where(kind => kind is >= 0 and <= 3).Distinct().Order().ToArray();
+    }
+
+    /// <summary>
+    /// 列显隐对条件输入的作用（本 change D7）：被隐藏维度清空，已生效条件即不含该维度；
+    /// 级别筛选恒在，不在本表内。
+    /// </summary>
+    public static FilterInputs DropHiddenDimensions(FilterInputs inputs, IReadOnlyCollection<string> hidden)
+    {
+        if (hidden.Count == 0)
+        {
+            return inputs;
+        }
+        var set = hidden as ISet<string> ?? hidden.ToHashSet(StringComparer.Ordinal);
+        string Keep(string columnId, string value) => set.Contains(columnId) ? "" : value;
+        return inputs with
+        {
+            Message = Keep(ColumnLayout.MessageColumnId, inputs.Message),
+            Pid = Keep("pid", inputs.Pid),
+            Tid = Keep("tid", inputs.Tid),
+            Tag = Keep("tag", inputs.Tag),
+            Minute = Keep("time", inputs.Minute),
+            Ecu = Keep("ecu", inputs.Ecu),
+            Session = Keep("session", inputs.Session),
+            Mcnt = Keep("mcnt", inputs.Mcnt),
+            Noar = Keep("noar", inputs.Noar),
+            Type = Keep("type", inputs.Type),
+            Subtype = Keep("subtype", inputs.Subtype),
+            Apid = Keep("apid", inputs.Apid),
+            Ctid = Keep("ctid", inputs.Ctid),
+        };
+    }
+
+    /// <summary>
+    /// DLT 消息类型显示筛选与用户条件取交集（本 change D9/D10）：未勾选类型以排除语义下发；
+    /// 用户已设类型条件时按类型名固定集合求交，交集为空则以「排除全部已知类型」表达
+    /// （无类型信息的行由引擎既有语义保留）。
+    /// </summary>
+    public static FilterConditionSet ApplyTypeVisibility(
+        FilterConditionSet conditions, IReadOnlyList<string> uncheckedTypes)
+    {
+        if (uncheckedTypes.Count == 0)
+        {
+            return conditions;
+        }
+        if (conditions.Types.Count == 0)
+        {
+            return conditions with { Types = uncheckedTypes, TypesExclude = true };
+        }
+        var excluded = uncheckedTypes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var allowed = DltMessageTypes.Names
+            .Where(name => !excluded.Contains(name)
+                && conditions.Types.Any(value => name.Contains(value, StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+        return allowed.Length == 0
+            ? conditions with { Types = DltMessageTypes.Names, TypesExclude = true }
+            : conditions with { Types = allowed, TypesExclude = false };
     }
 
     /// <summary>字符串维度归一化：空白分隔多值、任一命中；失败给该字段的解析错误。</summary>

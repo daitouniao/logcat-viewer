@@ -1,8 +1,8 @@
 /**
- * 引擎页缓冲（布局 v2）解码。
+ * 引擎页缓冲（布局 v3）解码。
  *
  * `logcore_page` / `logcore_query_page` 产出的不是 JSON，而是引擎分配的
- * 二进制缓冲：56 字节头 + 每行 80 字节记录 + 八段字符串表 + 文本块。
+ * 二进制缓冲：56 字节头 + 每行 96 字节记录 + 八段字符串表 + 文本块。
  * 布局由 `crates/core/src/page.rs` 定义，本文件是对应的宿主侧解码。
  *
  * 行记录里的 `textOff` 指向末尾文本块中该行的原始行内容（从源文件按装载
@@ -10,9 +10,9 @@
  */
 
 export const MAGIC = 0x4741504c; // "LPAG" 小端
-export const VERSION = 2;
+export const VERSION = 3;
 export const HEADER_BYTES = 56;
-export const ROW_RECORD_BYTES = 80;
+export const ROW_RECORD_BYTES = 96;
 
 /** 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。 */
 const FLAG_CRASH = 0x01;
@@ -52,6 +52,12 @@ export interface DecodedRow {
   mcnt: number;
   /** DLT Noar；非 DLT 行为 0。 */
   noar: number;
+  /** DLT 时间戳的整数秒（自 UTC 纪元的秒）；非 DLT 行或缺失为 0。 */
+  tsSecs: number;
+  /** DLT 时间戳的微秒部分；非 DLT 行或缺失为 0。 */
+  tsMicros: number;
+  /** `秒.微秒` 形态的时间戳（微秒零填充六位）；两字段皆为 0 视为无值，取 null。 */
+  timestamp: string | null;
   /** 该行原始文本（整行，不含行尾符）。 */
   text: string;
 }
@@ -106,6 +112,17 @@ function readI32(bytes: Uint8Array, offset: number): number {
 }
 
 /**
+ * 由引擎下发的整数秒 / 微秒派生时间戳文本（design D3/D5）。
+ *
+ * 形态 `秒.微秒`，微秒零填充六位、不做时区换算；两字段皆为 0 表示该行无
+ * 时间戳（非 DLT 源或缺失），派生为 null，由调用方决定不下发。
+ */
+function deriveTimestamp(secs: number, micros: number): string | null {
+  if (secs === 0 && micros === 0) return null;
+  return `${secs}.${String(micros).padStart(6, '0')}`;
+}
+
+/**
  * 解码字符串表：紧挨的若干条 {len u32, bytes}，无表级计数前缀——条数在
  * 页头（tagCount / excCount / pkgCount），由调用方传入。
  */
@@ -134,7 +151,7 @@ function decodeStringTable(
  */
 export function decodePage(bytes: Uint8Array): DecodedRow[] {
   if (bytes.length < HEADER_BYTES) {
-    throw new PageLayoutError('Page buffer shorter than layout v2 header');
+    throw new PageLayoutError('Page buffer shorter than layout v3 header');
   }
   if (readU32(bytes, 0) !== MAGIC) {
     throw new PageLayoutError('Page buffer magic mismatch');
@@ -203,6 +220,8 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
     const typeRef = readU32(bytes, base + 64);
     const subtypeRef = readU32(bytes, base + 68);
     const sessionValue = readU32(bytes, base + 72);
+    const tsSecs = readU64(bytes, base + 80);
+    const tsMicros = readU32(bytes, base + 88);
     const textStartAt = textStart + Number(textOff);
     rows.push({
       engineRow: docRow,
@@ -222,6 +241,9 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
       session: (flags & FLAG_SESSION) !== 0 ? sessionValue : null,
       mcnt: bytes[base + 76]!,
       noar: bytes[base + 77]!,
+      tsSecs,
+      tsMicros,
+      timestamp: deriveTimestamp(tsSecs, tsMicros),
       text: decoder.decode(bytes.subarray(textStartAt, textStartAt + textLen)),
     });
   }

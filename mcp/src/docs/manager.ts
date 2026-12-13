@@ -51,7 +51,7 @@ export interface DocMeta {
   elapsedMs: number;
   /** 源格式标识（descriptor.format，原样透出；缺失为空字符串）。 */
   format: string;
-  /** 声明列集（descriptor.columns，每项含 id/labelKey/width；缺失为空数组）。 */
+  /** 声明列集（descriptor.columns，每项含 id/labelKey/width/defaultVisible；缺失为空数组）。 */
   columns: Array<Record<string, unknown>>;
   /** 装载模式（descriptor.loadMode：OneShot/Progressive；缺失为空字符串）。 */
   loadMode: string;
@@ -64,6 +64,8 @@ export interface DocColumn {
   id: string;
   labelKey: string;
   width: number;
+  /** 该列在该源格式下是否缺省呈现（缺省标记缺失时视为可见）。 */
+  defaultVisible: boolean;
 }
 
 interface ResidentDoc {
@@ -74,7 +76,7 @@ interface ResidentDoc {
   encoding: string;
   /** 打开时显式指定的编码；`undefined` 表示自动判定。重建时沿用该值。 */
   encodingOverride?: ExplicitEncoding;
-  /** 源格式（descriptor.format）：决定行记录对外形状（DLT 平铺十一列语义）。 */
+  /** 源格式（descriptor.format）：决定行记录对外形状（DLT 平铺列池十二列语义）。 */
   format: string;
   /** 声明列集（descriptor.columns 原样驻留；缺失为空数组）。 */
   columns: Array<Record<string, unknown>>;
@@ -1275,8 +1277,9 @@ export function descriptorColumns(descriptor: Record<string, unknown>): Array<Re
  * 引擎行记录 → 对外行记录（design D12）：行号 1 基；按源格式给形状。
  *
  * - logcat：保持既有形状（line / level / pid / tid / tag / text + 崩溃字段）。
- * - DLT：十一个展示列语义——省略 pid / tid / tag，平铺八个 DLT 字段
- *   （缺失为 null，mcnt / noar 为 0；session 0 是有效值）。
+ * - DLT：列池十二列语义——省略 pid / tid / tag，平铺八个 DLT 字段
+ *   （缺失为 null，mcnt / noar 为 0；session 0 是有效值）与 `timestamp`
+ *   （`秒.微秒`，无时间可用时缺省不下发）。字段恒下发，不因宿主列显隐变化。
  */
 export function presentRow(
   row: Record<string, unknown>,
@@ -1296,6 +1299,8 @@ export function presentRow(
     presented['subtype'] = row['subtype'] ?? null;
     presented['apid'] = row['apid'] ?? null;
     presented['ctid'] = row['ctid'] ?? null;
+    // 时间戳缺失（无可用的整数秒与微秒）时缺省不下发，与其余 DLT 字段口径一致。
+    if (typeof row['timestamp'] === 'string') presented['timestamp'] = row['timestamp'];
   } else {
     presented['pid'] = row['pid'];
     presented['tid'] = row['tid'];

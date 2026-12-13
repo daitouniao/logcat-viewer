@@ -42,6 +42,9 @@ pub struct Segment {
     pub has_session: Vec<bool>,
     pub mcnts: Vec<u8>,
     pub noars: Vec<u8>,
+    /// 数值时间戳（秒, 微秒）：DLT 行由解析层算出，非 DLT 行为零。
+    pub ts_secs: Vec<u64>,
+    pub ts_micros: Vec<u32>,
 }
 
 /// 小字典：值表 + 反查（DLT 头部字段共用）。
@@ -211,6 +214,8 @@ impl Store {
                 self.current.has_session.push(dlt.session.is_some());
                 self.current.mcnts.push(dlt.mcnt);
                 self.current.noars.push(dlt.noar);
+                self.current.ts_secs.push(dlt.ts_secs);
+                self.current.ts_micros.push(dlt.ts_micros);
             }
             None => {
                 self.current.ecu_ids.push(-1);
@@ -222,6 +227,8 @@ impl Store {
                 self.current.has_session.push(false);
                 self.current.mcnts.push(0);
                 self.current.noars.push(0);
+                self.current.ts_secs.push(0);
+                self.current.ts_micros.push(0);
             }
         }
         self.rows += 1;
@@ -285,6 +292,8 @@ impl Store {
             dlt.has_session.extend_from_slice(&s.has_session);
             dlt.mcnts.extend_from_slice(&s.mcnts);
             dlt.noars.extend_from_slice(&s.noars);
+            dlt.ts_secs.extend_from_slice(&s.ts_secs);
+            dlt.ts_micros.extend_from_slice(&s.ts_micros);
         }
         if self.has_dlt {
             dlt.ecus = self.ecus.strings();
@@ -996,6 +1005,24 @@ mod tests {
         assert_eq!(meta.has_session, vec![true, false]);
         assert_eq!(meta.mcnts, vec![77, 78]);
         assert_eq!(meta.noars, vec![1, 0]);
+    }
+
+    #[test]
+    fn payload_dlt_timestamp_columns() {
+        let dlt = push_all(&[
+            b"2026-10-13 08:00:00.000000 [MGUL] [7] [77] [1] [MON] [CPUS] [log] [error] body",
+            b"2026-10-13 08:00:01.250000 [MGUL] [-] [78] [0] [-] [-] [-] [-] raw",
+        ]);
+        let meta = dlt.dlt.expect("DLT 源应带时间戳列");
+        let secs = crate::source::days_from_civil(2026, 10, 13) * 86_400 + 8 * 3600;
+        assert_eq!(meta.ts_secs, vec![secs as u64, secs as u64 + 1]);
+        assert_eq!(meta.ts_micros, vec![0, 250_000]);
+    }
+
+    #[test]
+    fn payload_dlt_absent_for_logcat() {
+        let plain = push_all(&[b"11-14 12:00:01.123  1  2 I Tag: hello"]);
+        assert!(plain.dlt.is_none(), "非 DLT 源不产生时间戳列");
     }
 
     // UTF-16 字节字面量（不经编码器生成，避免同库自证）。

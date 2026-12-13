@@ -79,6 +79,9 @@ public partial class MainWindow : Window
     /// <summary>日志区上下文菜单实例：只建一次，打开时重建全部项（design D1）。</summary>
     ContextMenu? _logMenu;
 
+    /// <summary>表头列选择菜单实例（仅 DLT 源可用，本 change D7）。</summary>
+    ContextMenu? _headerMenu;
+
     int _dragColumn = -1;
     double _dragStartX;
     double _dragStartWidth;
@@ -137,6 +140,8 @@ public partial class MainWindow : Window
         _vm.ConfirmHugeFile = ConfirmHugeFileAsync;
         _vm.SetEntrySelector(ShowEntrySelectAsync);
         BuildLogContextMenu();
+        BuildHeaderContextMenu();
+        _vm.ColumnVisibilityChanged += OnColumnVisibilityChanged;
         _vm.ColumnSetApplied += OnColumnSetApplied;
         DataContext = _vm;
         Scroller.ScrollChanged += OnScrollChanged;
@@ -199,9 +204,10 @@ public partial class MainWindow : Window
     /// </summary>
     void OnColumnSetApplied(string format, IReadOnlyList<string> dataColumnIds)
     {
-        var layout = AppStorage.Settings.LayoutFor(format, dataColumnIds);
+        var layout = AppStorage.Settings.LayoutFor(format, dataColumnIds, _vm.MessageColumnVisible);
         if (ReferenceEquals(layout, _layout))
         {
+            LayoutHeader();
             return;
         }
         var old = _layout;
@@ -212,29 +218,40 @@ public partial class MainWindow : Window
             old.Changed -= OnLayoutWidthChanged;
         }
         _layout.Changed += OnLayoutWidthChanged;
+        ApplyHeaderLabels();
         RebuildSeparators();
         LayoutHeader();
     }
 
-    /// <summary>表头文案按本地化资源刷新（语言切换后同批更新，spec 列集与列序随源格式）。</summary>
+    /// <summary>表头文案按列声明的文案键刷新（语言切换后同批更新，spec 列集与列序随源格式）。</summary>
     void RefreshHeaderTexts()
     {
+        ApplyHeaderLabels();
+        ApplyMessageHeader();
+    }
+
+    /// <summary>固定列表头文案：取描述符列声明的文案键，未声明回退 `column.{id}`。</summary>
+    void ApplyHeaderLabels()
+    {
         var loc = LocalizationService.Instance;
-        HeaderNum.Text = "#";
-        HeaderTime.Text = loc["column.time"];
-        HeaderPid.Text = loc["column.pid"];
-        HeaderTid.Text = loc["column.tid"];
-        HeaderLevel.Text = loc["column.level"];
-        HeaderTag.Text = loc["column.tag"];
-        HeaderEcu.Text = loc["column.ecu"];
-        HeaderSession.Text = loc["column.session"];
-        HeaderMcnt.Text = loc["column.mcnt"];
-        HeaderNoar.Text = loc["column.noar"];
-        HeaderType.Text = loc["column.type"];
-        HeaderSubtype.Text = loc["column.subtype"];
-        HeaderApid.Text = loc["column.apid"];
-        HeaderCtid.Text = loc["column.ctid"];
-        HeaderMessage.Text = loc["column.message"];
+        foreach (var pair in _headerLabels)
+        {
+            pair.Value.Text = pair.Key == ColumnLayout.RowColumnId
+                ? "#"
+                : loc[LabelKeyFor(pair.Key)];
+        }
+        ApplyMessageHeader();
+    }
+
+    /// <summary>正文列表头文案（DLT 用 `column.payload`，logcat 用 `column.message`）。</summary>
+    void ApplyMessageHeader() =>
+        HeaderMessage.Text = LocalizationService.Instance[LabelKeyFor(ColumnLayout.MessageColumnId)];
+
+    /// <summary>某列的文案键：优先取描述符声明，未声明或旧引擎缺文案键时回退 `column.{id}`。</summary>
+    string LabelKeyFor(string columnId)
+    {
+        var declared = _vm.ColumnLabelKey(columnId);
+        return string.IsNullOrEmpty(declared) ? $"column.{columnId}" : declared;
     }
 
     void OnLayoutWidthChanged(object? sender, EventArgs e) => LayoutHeader();
@@ -256,6 +273,7 @@ public partial class MainWindow : Window
             Avalonia.Controls.Canvas.SetLeft(pair.Value, inset + _layout.Start(index));
         }
         var messageIndex = _layout.ColumnCount - 1;
+        HeaderMessage.IsVisible = _layout.HasMessage;
         Avalonia.Controls.Canvas.SetLeft(
             HeaderMessage, LogCanvas.TextPadding + _layout.Start(messageIndex));
         for (var i = 0; i < _separators.Count; i++)
@@ -281,12 +299,15 @@ public partial class MainWindow : Window
         FilterStartPanel.Width = startPanelWidth;
         FilterStartPanel.MaxWidth = startPanelWidth;
         FilterStartPanel.ClipToBounds = true;
-        MarkedOnlyCheck.MaxWidth = Math.Max(0, startPanelWidth - StartPanelSpacing - OverlayButtonWidth);
+        // 级别入口移入行首区时（级别列隐藏）再让出一份按钮宽度，避免压住「仅看标记」（本 change D12）
+        var levelInStart = LevelEntryPlacement.Resolve(_layout) == LevelEntryHost.StartPanel;
+        var reserved = StartPanelSpacing + OverlayButtonWidth + (levelInStart ? LevelButtonWidth + StartPanelSpacing : 0);
+        MarkedOnlyCheck.MaxWidth = Math.Max(0, startPanelWidth - reserved);
 
         PlaceDimensionBox(MinuteBox, "time");
         PlaceWithOverlayButton(PidBox, PidExcludeButton, "pid");
         PlaceWithOverlayButton(TidBox, TidExcludeButton, "tid");
-        PlaceDimensionBox(LevelButton, "level");
+        PlaceLevelEntry();
         PlaceWithOverlayButton(TagBox, TagOptionsButton, "tag");
         PlaceDimensionBox(EcuBox, "ecu");
         PlaceDimensionBox(SessionBox, "session");
@@ -300,9 +321,10 @@ public partial class MainWindow : Window
         // 正文选项钮（design D12）：内嵌输入框右缘（方案甲），输入框占满正文列；窄窗钳制保持右侧裁剪
         var messageWidth = Math.Max(0, _layout.MessageWidth(available));
         var messageLeft = _layout.Start(messageIndex);
-        var messageBtnVisible = messageWidth >= OverlayButtonWidth;
-        MessageOptionsButton.IsVisible = messageBtnVisible;
-        if (messageBtnVisible)
+        var messageVisible = _layout.HasMessage && messageWidth >= OverlayButtonWidth;
+        FilterBox.IsVisible = messageVisible;
+        MessageOptionsButton.IsVisible = messageVisible;
+        if (messageVisible)
         {
             Avalonia.Controls.Canvas.SetLeft(FilterBox, messageLeft);
             Avalonia.Controls.Canvas.SetTop(FilterBox, 0);
@@ -312,11 +334,45 @@ public partial class MainWindow : Window
         UpdateFilterOptionVisuals();
     }
 
+    /// <summary>
+    /// 级别多选入口定位（本 change D12）：级别列可见时落在该列，隐藏时移到过滤行行首区
+    /// （与「仅看标记」同区），两处不并存。
+    /// </summary>
+    void PlaceLevelEntry()
+    {
+        var placement = FilterRowLayout.PlaceFor(_layout, "level");
+        if (placement.Visible)
+        {
+            MoveChild(LevelButton, FilterRow, 1);
+            LevelButton.Width = placement.Width;
+            Avalonia.Controls.Canvas.SetLeft(LevelButton, placement.Left);
+            Avalonia.Controls.Canvas.SetTop(LevelButton, 0);
+            return;
+        }
+        MoveChild(LevelButton, FilterStartPanel, 1);
+        LevelButton.Width = LevelButtonWidth;
+    }
+
+    /// <summary>把控件移到目标面板的指定位置（已在目标面板时只调整次序之外的属性）。</summary>
+    static void MoveChild(Control child, Panel target, int index)
+    {
+        if (ReferenceEquals(child.Parent, target))
+        {
+            return;
+        }
+        (child.Parent as Panel)?.Children.Remove(child);
+        var position = Math.Clamp(index, 0, target.Children.Count);
+        target.Children.Insert(position, child);
+    }
+
     /// <summary>内嵌钮宽（过滤行 overlay 钮统一 18 DIP，悬浮于输入框右缘）。</summary>
     const double OverlayButtonWidth = 18;
 
     /// <summary>行首区「仅看标记」与高级条件入口的间距（与 FilterStartPanel 的 Spacing 一致）。</summary>
     const double StartPanelSpacing = 4;
+
+    /// <summary>级别多选入口在行首区时的宽度（与级别列窄宽一致）。</summary>
+    const double LevelButtonWidth = 26;
 
     /// <summary>内嵌钮定位（方案甲）：右缘对齐 boxRight，纵向与输入框居中。</summary>
     void PlaceOverlayButton(Button button, double boxRight)
@@ -1221,7 +1277,7 @@ public partial class MainWindow : Window
         SetSeparatorActive(_separators[column].Hit, false);
         if (changed)
         {
-            AppStorage.Settings.SetColumnWidths(_vm.SourceFormat, _layout.Widths);
+            AppStorage.Settings.SetColumnWidths(_vm.SourceFormat, _layout.WidthMap());
         }
         Scroller.Focus();
     }
@@ -1589,8 +1645,7 @@ public partial class MainWindow : Window
             }
             Func<IReadOnlyList<LogcorePageRow>, string>? compose = asTable
                 ? rows => TableCopyBuilder.Build(rows, CopyDataColumns(), LogCanvas.IsDltLayout(_layout))
-                : null;
-            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
+                : null;            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
             switch (result.Outcome)
             {
                 case CopyOutcome.Success:
@@ -1610,8 +1665,16 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>表格复制的数据列 id 序列（界面列序，不含行号列与正文列）。</summary>
-    string[] CopyDataColumns() => _layout.ColumnIds.Skip(1).ToArray();
+    /// <summary>表格复制的列 id 序列（界面列序，不含行号列；正文列可见时含在末尾）。</summary>
+    string[] CopyDataColumns()
+    {
+        var columns = _layout.ColumnIds.Skip(1).ToList();
+        if (_layout.HasMessage)
+        {
+            columns.Add(ColumnLayout.MessageColumnId);
+        }
+        return columns.ToArray();
+    }
 
     /// <summary>
     /// 日志区上下文菜单（design D1）：菜单实例只建一次，每次打开时按目标行、门控与选中行数重建全部项，
@@ -1626,6 +1689,100 @@ public partial class MainWindow : Window
         _logMenu = menu;
         Scroller.ContextMenu = menu;
     }
+
+    /// <summary>
+    /// 表头列选择菜单（本 change D7）：仅 DLT 源提供，按列池顺序列出数据列与勾选态，
+    /// 文案取列声明；序号列不在可勾选项中。logcat 源打开右键时不出现菜单。
+    /// </summary>
+    void BuildHeaderContextMenu()
+    {
+        var menu = new ContextMenu();
+        menu.Opening += OnHeaderMenuOpening;
+        _headerMenu = menu;
+        HeaderCanvas.ContextMenu = menu;
+    }
+
+    void OnHeaderMenuOpening(object? sender, CancelEventArgs e)
+    {
+        if (_headerMenu is not { } menu)
+        {
+            return;
+        }
+        menu.Items.Clear();
+        var items = ColumnMenuModel.Build(
+            _vm.ColumnVisibilitySupported, _vm.DeclaredColumns, _vm.IsColumnVisible, LabelKeyFor);
+        if (items.Count == 0)
+        {
+            e.Cancel = true;   // logcat 源不提供列选择菜单
+            return;
+        }
+        foreach (var item in items)
+        {
+            var menuItem = new MenuItem
+            {
+                Header = LocalizationService.Instance[item.LabelKey],
+                ToggleType = MenuItemToggleType.CheckBox,
+                IsChecked = item.Visible,
+            };
+            var columnId = item.ColumnId;
+            menuItem.Click += (_, _) => ToggleColumnVisibility(columnId);
+            menu.Items.Add(menuItem);
+        }
+    }
+
+    /// <summary>切换列显隐：即时重排列集并落盘；隐藏列时其已生效条件随之剔除并重建结果集。</summary>
+    void ToggleColumnVisibility(string columnId)
+    {
+        var wasVisible = _vm.IsColumnVisible(columnId);
+        _vm.SetColumnVisible(columnId, !wasVisible);
+        if (!wasVisible)
+        {
+            return;   // 显示隐藏列不剔除维度，结果集不变
+        }
+        _ = ApplyFilterFromInputAsync(auto: true);
+    }
+
+    /// <summary>列显隐 / 消息类型勾选变化后的界面收敛：重排列集与类型勾选态。</summary>
+    void OnColumnVisibilityChanged()
+    {
+        LayoutHeader();
+        SyncDltTypeChecks();
+    }
+
+    /// <summary>DLT 消息类型四勾选（本 change D9）：打开设置子菜单时按设置刷新勾选态。</summary>
+    void OnDltTypesMenuOpened(object? sender, RoutedEventArgs e) => SyncDltTypeChecks();
+
+    void OnDltTypeClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { Tag: string name }
+            || !Enum.TryParse<DltMessageType>(name, out var type))
+        {
+            return;
+        }
+        _vm.SetDltTypeEnabled(type, !_vm.IsDltTypeEnabled(type));
+        SyncDltTypeChecks();
+        _ = ApplyFilterFromInputAsync(auto: true);   // 即时重建结果集，不重新装载
+    }
+
+    void SyncDltTypeChecks()
+    {
+        foreach (var item in DltTypeMenuItems())
+        {
+            if (item.Item.Tag is string name && Enum.TryParse<DltMessageType>(name, out var type))
+            {
+                item.Item.IsChecked = _vm.IsDltTypeEnabled(type);
+            }
+        }
+    }
+
+    IEnumerable<(MenuItem Item, string Name)> DltTypeMenuItems() =>
+        new[]
+        {
+            (DltTypeLogItem, nameof(DltMessageType.Log)),
+            (DltTypeAppTraceItem, nameof(DltMessageType.AppTrace)),
+            (DltTypeNwTraceItem, nameof(DltMessageType.NwTrace)),
+            (DltTypeControlItem, nameof(DltMessageType.Control)),
+        };
 
     void OnLogMenuOpening(object? sender, System.ComponentModel.CancelEventArgs e)
     {

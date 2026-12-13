@@ -1,17 +1,17 @@
 # 单元测试与覆盖率实操指南
 
-> 最后更新：2026-12-12
+> 最后更新：2026-12-13
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**，只写当前口径。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 
-## 0. 当前基线（2026-12-12）
+## 0. 当前基线（2026-12-13）
 
 | 面 | 命令 | 用例数 | 前置与备注 |
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内 933/935（余 2 条为沙箱伪失败类，见 §3.5/§3.7） |
-| rust | `cargo test --workspace -- --test-threads=1` | **core 1087 + cabi 70 = 1157 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **905** | 前置同上（装载层探测 debug dll）；沙箱内 896/905（9 条沙箱伪失败类） |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **357**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
+| rust | `cargo test --workspace -- --test-threads=1` | **core 1098 + cabi 70 = 1168 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **953** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **378**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 
@@ -441,7 +441,7 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 | `npm --prefix mcp run test:coverage` | 同上并输出 Node 内置覆盖率 |
 | `npm --prefix mcp run harness` | 手工验收台：网页把 stdio 服务端桥成 HTTP（需先 build） |
 
-- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **357/357 零跳过**；
+- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **378/378 零跳过**；
   发现链回退 run（清空变量走 devtree，CI 同款步骤）**1/1**——探针断言命中 devtree 后，
   只跑一条真实数据访问用例（`--test-name-pattern` 定点），其余业务断言由主 run 覆盖。
 - **引擎 e2e 门控**：端到端用例需要真实 dll，找不到时跳过并计数——CI 与 ci-check.sh
@@ -467,7 +467,7 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | --- | --- |
 | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj` | 互操作绑定（页布局解码/查询句柄/标记/导出作业/能力自省）、真实 core 端到端、视口与选择集、命中视图供给、过滤状态与高级条件、采集控制器与跟随、装载进度与状态栏、文件代理、存储根、最近文件、双语目录键与占位符、语义 token、输入法护栏、源码接线守卫 |
 
-- **当前基线**：**905**（2026-12-12）。
+- **当前基线**：**953**（2026-12-13）。
 - **前置**：同样要求先 `cargo build`（装载层按旧查看器同一探测顺序回退到
   `logcore/target/debug/logcore.dll`，另支持 `LOGCORE_DLL` 与应用目录显式定位）。
 - 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia

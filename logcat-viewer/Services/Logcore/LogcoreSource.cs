@@ -187,7 +187,8 @@ public sealed class LogcoreSource : IDisposable
     }
 
     const int PageHeaderBytes = 56;
-    const int PageRowBytes = 80;
+    // 页布局 v3：行记录 96 字节（尾部追加数值时间戳，既有偏移不变）
+    const int PageRowBytes = 96;
     const uint NoRef = uint.MaxValue;
 
     internal static IReadOnlyList<LogcorePageRow> ParsePage(IntPtr buffer, UIntPtr length)

@@ -240,9 +240,12 @@ public class SettingsStoreTests
             Lang = "zh-CN",
             Theme = "dark",
             RecentFiles = [@"C:\logs\a.log"],
-            ColumnWidthsByFormat = new Dictionary<string, double[]>(StringComparer.Ordinal)
+            ColumnWidthsByFormat = new Dictionary<string, Dictionary<string, double>>(StringComparer.Ordinal)
             {
-                ["Logcat"] = [62, 128, 68, 68, 30, 200],
+                ["Logcat"] = new Dictionary<string, double>
+                {
+                    ["row"] = 62, ["time"] = 128, ["pid"] = 68, ["tid"] = 68, ["level"] = 30, ["tag"] = 200,
+                },
             },
         });
         var loaded = store.Load();
@@ -250,7 +253,10 @@ public class SettingsStoreTests
         Assert.Equal("zh-CN", loaded!.Lang);
         Assert.Equal("dark", loaded.Theme);
         Assert.Equal<IEnumerable<string>>([@"C:\logs\a.log"], loaded.RecentFiles!);
-        Assert.Equal(new double[] { 62, 128, 68, 68, 30, 200 }, loaded.ColumnWidthsByFormat!["Logcat"]);
+        var widths = loaded.ColumnWidthsByFormat!["Logcat"];
+        Assert.Equal(62, widths["row"]);
+        Assert.Equal(200, widths["tag"]);
+        Assert.Equal(6, widths.Count);
     }
 
     [Fact]
@@ -331,7 +337,10 @@ public class SettingsStoreTests
         var path = Path.Combine(TempDirectory(), "next-settings.json");
         var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-        service.SetColumnWidths("Logcat", [80, 140, 70, 70, 30, 220]);
+        service.SetColumnWidths("Logcat", new Dictionary<string, double>
+        {
+            ["row"] = 80, ["time"] = 140, ["pid"] = 70, ["tid"] = 70, ["level"] = 30, ["tag"] = 220,
+        });
 
         var reloaded = new NextSettingsService(new JsonNextSettingsStore(path));
         Assert.Equal(new double[] { 80, 140, 70, 70, 30, 220 },
@@ -396,7 +405,10 @@ public class SettingsStoreTests
         service.SetLanguage("en");
         service.SetTheme("dark");
         service.AddRecentFile(@"C:\logs\a.log");
-        service.SetColumnWidths("Logcat", [70, 128, 68, 68, 30, 200]);
+        service.SetColumnWidths("Logcat", new Dictionary<string, double>
+        {
+            ["row"] = 70, ["time"] = 128, ["pid"] = 68, ["tid"] = 68, ["level"] = 30, ["tag"] = 200,
+        });
 
         service.SetFileProxy(new FileProxySettings
         {
@@ -425,7 +437,10 @@ public class SettingsStoreTests
         service.SetTheme("dark");
         Assert.DoesNotContain("ColumnWidths", File.ReadAllText(path));
 
-        service.SetColumnWidths("Logcat", [70, 130, 70, 70, 30, 200]);
+        service.SetColumnWidths("Logcat", new Dictionary<string, double>
+        {
+            ["row"] = 70, ["time"] = 130, ["pid"] = 70, ["tid"] = 70, ["level"] = 30, ["tag"] = 200,
+        });
         Assert.Contains("ColumnWidthsByFormat", File.ReadAllText(path));
         // 旧版全局列宽键不再回写（只读迁移源，本 change D2）
         Assert.DoesNotContain("\"ColumnWidths\":", File.ReadAllText(path));

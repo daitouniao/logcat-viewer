@@ -278,7 +278,10 @@ public class LogCanvas : Control
                 DrawCell(context, layout, column, y,
                     CellText(row, layout.ColumnIds[column], dltLayout), levelBrush);
             }
-            DrawCell(context, layout, messageIndex, y, row.Message, levelBrush);
+            if (layout.HasMessage)
+            {
+                DrawCell(context, layout, messageIndex, y, row.Message, levelBrush);
+            }
         }
     }
 
@@ -335,6 +338,7 @@ public class LogCanvas : Control
     public static string CellText(LogcorePageRow row, string columnId, bool dltLayout) => columnId switch
     {
         "time" => row.Time,
+        "timestamp" => row.Timestamp ?? "",
         "level" => dltLayout && row.Level == 0 ? "" : LevelLetter(row.Level),
         "pid" => row.Pid.ToString(),
         "tid" => row.Tid.ToString(),

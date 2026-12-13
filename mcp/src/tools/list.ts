@@ -22,12 +22,14 @@ export const listOutputSchema = z.object({
       identity: z.union([z.null(), z.record(z.string(), z.unknown())]),
       /** 源格式标识（引擎描述符 format，如 "Logcat" / "Dlt"）。 */
       format: z.string(),
-      /** 声明列集（有序，每项含 id/labelKey/width），供调用方按列标识构造查询与导出。 */
+      /** 声明列集（有序，每项含 id/labelKey/width/defaultVisible），供调用方按列标识构造查询与导出。 */
       columns: z.array(
         z.object({
           id: z.string(),
           labelKey: z.string(),
           width: z.number(),
+          /** 该列在该源格式下是否缺省呈现（列池可能大于缺省可见列）。 */
+          defaultVisible: z.boolean(),
         }),
       ),
       /** 装载模式："OneShot"（一次性装载）或 "Progressive"（渐进装载）。 */
@@ -92,8 +94,11 @@ export const listToolDescription =
   'TOOL_FORMAT_UNSUPPORTED; omitting "path" with no open document fails with ' +
   'TOOL_DOC_NOT_FOUND. The "format" ' +
   'field identifies the source format ("Logcat", "Dlt", ...) and "columns" is the ordered ' +
-  'declared column set (each entry carries "id", "labelKey" and "width") — use the column ' +
-  'ids to build query and export conditions; "loadMode" is "OneShot" or "Progressive", and ' +
+  'declared column pool (each entry carries "id", "labelKey", "width" and "defaultVisible") — ' +
+  'use the column ids to build query and export conditions; "defaultVisible" tells whether ' +
+  'that column is shown by default in the source format, so the pool can be larger than the ' +
+  'default visible set. Column visibility is a host concern and does not change this ' +
+  'metadata; "loadMode" is "OneShot" or "Progressive", and ' +
   '"sourcePath" is the path the engine actually reads (it can differ from the requested ' +
   'path, e.g. a decoded artifact). These fields come from the engine descriptor unchanged; ' +
   'a descriptor that lacks one of them yields an empty string, an empty array or null ' +
@@ -109,12 +114,19 @@ export const listToolDescription =
   'document. Opening a large file may take a while (progress is reported when supported); ' +
   'cancellation is honored.';
 
-/** 列集条目整形：描述符条目原样取值，形状不符按空值兜底（不使 list 失败）。 */
-function toColumnEntry(entry: Record<string, unknown>): { id: string; labelKey: string; width: number } {
+/** 列集条目整形：描述符条目原样取值，形状不符按空值兜底（不使 list 失败）。
+ *  `defaultVisible` 缺失视为可见（spec：缺省视为可见）。 */
+function toColumnEntry(entry: Record<string, unknown>): {
+  id: string;
+  labelKey: string;
+  width: number;
+  defaultVisible: boolean;
+} {
   return {
     id: typeof entry['id'] === 'string' ? entry['id'] : '',
     labelKey: typeof entry['labelKey'] === 'string' ? entry['labelKey'] : '',
     width: typeof entry['width'] === 'number' ? entry['width'] : 0,
+    defaultVisible: typeof entry['defaultVisible'] === 'boolean' ? entry['defaultVisible'] : true,
   };
 }
 

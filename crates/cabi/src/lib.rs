@@ -1726,7 +1726,7 @@ mod tests {
 
     fn doc_row_at(ptr: *const u8, len: usize, record: usize) -> u32 {
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let at = 56 + record * 80;
+        let at = 56 + record * 96;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
     }
 

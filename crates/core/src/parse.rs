@@ -30,6 +30,9 @@ pub struct DltLineMeta {
     pub mstp_name: String,
     /// 消息子类型名；无扩展头为空串。
     pub mtin_name: String,
+    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；行首不可识别时为零。
+    pub ts_secs: u64,
+    pub ts_micros: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,6 +447,7 @@ fn parse_dlt_canonical_rest(line: &[u8], mut i: usize, minute: u8) -> Option<Lin
         }
         mo
     };
+    let (ts_secs, ts_micros) = head_timestamp_numeric(line).unwrap_or((0, 0));
     meta.dlt = Some(DltLineMeta {
         ecu: optional(0).unwrap_or_default(),
         session,
@@ -453,6 +457,8 @@ fn parse_dlt_canonical_rest(line: &[u8], mut i: usize, minute: u8) -> Option<Lin
         ctid,
         mstp_name,
         mtin_name,
+        ts_secs,
+        ts_micros,
     });
     Some(meta)
 }
@@ -582,6 +588,7 @@ fn parse_dlt_export(line: &[u8]) -> Option<LineMeta> {
         mo += 1;
     }
     meta.msg_offset = mo;
+    let (ts_secs, ts_micros) = head_timestamp_numeric(line).unwrap_or((0, 0));
     meta.dlt = Some(DltLineMeta {
         ecu: optional(2).unwrap_or_default(),
         session: parse_u32_field(t(5)),
@@ -591,6 +598,8 @@ fn parse_dlt_export(line: &[u8]) -> Option<LineMeta> {
         ctid,
         mstp_name,
         mtin_name,
+        ts_secs,
+        ts_micros,
     });
     Some(meta)
 }
@@ -679,6 +688,73 @@ pub fn time_fields(line: &[u8]) -> Option<(u8, u8, u8, u8, u8)> {
     }
     let span = line.get(start as usize..(start as usize).checked_add(len as usize)?)?;
     parse_timestamp_fields(span)
+}
+
+/// 行首时间戳的数值形态 `(整数秒, 微秒)`：秒为自 UTC 纪元起算、不做时区换算；
+/// 微秒取小数秒前六位（不足补零、超出截断）。只认行首语法（[`timestamp_span`]），
+/// 无年份形态或行首不可识别时返回 None。
+fn head_timestamp_numeric(line: &[u8]) -> Option<(u64, u32)> {
+    let (start, end) = timestamp_span(line)?;
+    let span = line.get(start..end)?;
+    if span.len() < 19 || !span[0..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let sep = span[4];
+    if sep != b'-' && sep != b'/' {
+        return None;
+    }
+    let year = parse_uint(&span[0..4])? as i64;
+    let (month, p) = two_digits(span, 5)?;
+    if span.get(p)? != &sep {
+        return None;
+    }
+    let (day, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b' ' {
+        return None;
+    }
+    let (hour, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b':' {
+        return None;
+    }
+    let (minute, p) = two_digits(span, p + 1)?;
+    if span.get(p)? != &b':' {
+        return None;
+    }
+    let (second, p) = two_digits(span, p + 1)?;
+    if !timestamp_fields_valid(
+        month as i32,
+        day as i32,
+        hour as i32,
+        minute as i32,
+        second as i32,
+    ) {
+        return None;
+    }
+    let micros = match span.get(p) {
+        Some(b'.') | Some(b',') => {
+            if digits_until(span, p + 1) == p + 1 {
+                return None;
+            }
+            let mut value: u32 = 0;
+            for i in 0..6 {
+                let digit = span.get(p + 1 + i).copied().unwrap_or(b'0');
+                if !digit.is_ascii_digit() {
+                    return None;
+                }
+                value = value * 10 + u32::from(digit - b'0');
+            }
+            value
+        }
+        _ => 0,
+    };
+    let days = crate::source::days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64, micros))
 }
 
 /// 时间区间端点 `MM-DD HH:MM:SS` 的字段解析：各字段恰两位、范围与解析层一致；
@@ -1541,5 +1617,56 @@ mod tests {
         let line2 = b"2026-10-13 08:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
         let (s, l) = time_range(line2);
         assert_eq!((s, l), (0, 26));
+    }
+
+    #[test]
+    fn dlt_canonical_timestamp_numeric() {
+        let line = b"2026-10-13 08:00:00.476917 [ECU1] [-] [1] [1] [TAPP] [TCTX] [log] [info] x";
+        let dlt = parse_line(line).dlt.unwrap();
+        let secs = crate::source::days_from_civil(2026, 10, 13) * 86_400 + 8 * 3600;
+        assert_eq!(dlt.ts_secs, secs as u64);
+        assert_eq!(dlt.ts_micros, 476_917);
+        // 往返一致：数值时间戳回到同一天同一秒
+        assert_eq!(
+            crate::source::civil_from_days((dlt.ts_secs / 86_400) as i64),
+            (2026, 10, 13)
+        );
+    }
+
+    #[test]
+    fn dlt_export_timestamp_numeric() {
+        let line = b"2 2026/10/13 08:00:02.000222 3.0000 2 TEST TAPP TCTX 1 log info non-verbose 0 msg";
+        let dlt = parse_line(line).dlt.unwrap();
+        let secs = crate::source::days_from_civil(2026, 10, 13) * 86_400 + 8 * 3600 + 2;
+        assert_eq!(dlt.ts_secs, secs as u64);
+        assert_eq!(dlt.ts_micros, 222);
+        // 无索引形态同样识别
+        let line = b"2026/10/13 08:00:02.000222 3.0000 2 TEST TAPP TCTX 1 log info non-verbose 0 msg";
+        assert_eq!(parse_line(line).dlt.unwrap().ts_secs, secs as u64);
+    }
+
+    #[test]
+    fn dlt_timestamp_micros_zero_padding() {
+        let line = b"2026-10-13 08:00:00.000007 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
+        let dlt = parse_line(line).dlt.unwrap();
+        assert_eq!(dlt.ts_micros, 7, "微秒按数值存放，展示侧补零");
+        // 微秒为零仍是有效时间戳（不整行判为无时间戳）
+        let line = b"2026-10-13 08:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
+        let dlt = parse_line(line).dlt.unwrap();
+        assert!(dlt.ts_secs > 0);
+        assert_eq!(dlt.ts_micros, 0);
+    }
+
+    #[test]
+    fn dlt_timestamp_invalid_head_no_numeric() {
+        // 非法日期：行首时间不成立，原解析结果不变（不产 DLT 元数据、不产数值时间戳）
+        let line = b"2026-13-45 08:00:00.000000 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
+        assert!(parse_line(line).dlt.is_none());
+        assert_eq!(head_timestamp_numeric(line), None);
+        // 无年份形态：字段段照常解析，但不给数值时间戳
+        let line = b"11-14 12:00:01.123 [ECU1] [-] [1] [1] [A] [B] [log] [info] x";
+        let dlt = parse_line(line).dlt.unwrap();
+        assert_eq!((dlt.ts_secs, dlt.ts_micros), (0, 0));
+        assert_eq!(head_timestamp_numeric(line), None);
     }
 }

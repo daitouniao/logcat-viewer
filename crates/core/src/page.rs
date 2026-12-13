@@ -15,9 +15,10 @@ use crate::segment::{LiveMeta, Segment};
 use crate::sidecar::{CrashEntry, Payload};
 
 pub const MAGIC: [u8; 4] = *b"LPAG";
-pub const VERSION: u32 = 2;
+/// 布局版本（design D5）：v3 在行记录尾部追加数值时间戳两字段。
+pub const VERSION: u32 = 3;
 pub const HEADER_BYTES: usize = 56;
-pub const ROW_RECORD_BYTES: usize = 80;
+pub const ROW_RECORD_BYTES: usize = 96;
 pub const MAX_PAGE_ROWS: usize = 4096;
 const NO_REF: u32 = u32::MAX;
 /// 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。
@@ -46,6 +47,9 @@ pub struct PageRow {
     pub session: Option<u32>,
     pub message_counter: u8,
     pub noar: u8,
+    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；非 DLT 行为零（design D5）。
+    pub ts_secs: u64,
+    pub ts_micros: u32,
 }
 
 impl PageRow {
@@ -80,6 +84,8 @@ impl PageRow {
             session: None,
             message_counter: 0,
             noar: 0,
+            ts_secs: 0,
+            ts_micros: 0,
         }
     }
 }
@@ -401,6 +407,8 @@ fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload, marks: Option<&Marks>)
                 row.session = dlt.has_session.get(i).copied().unwrap_or(false).then(|| dlt.sessions[i]);
                 row.message_counter = dlt.mcnts.get(i).copied().unwrap_or(0);
                 row.noar = dlt.noars.get(i).copied().unwrap_or(0);
+                row.ts_secs = dlt.ts_secs.get(i).copied().unwrap_or(0);
+                row.ts_micros = dlt.ts_micros.get(i).copied().unwrap_or(0);
             }
             row
         })
@@ -446,9 +454,10 @@ impl PageRow {
     }
 }
 
-/// 编码布局 v2（小端）；空页只含 56 字节头部。
+/// 编码布局 v3（小端）；空页只含 56 字节头部。
 /// 页头第 4 字段写本页首行 `ord`；空页写 0，维持既有字节行为。
 /// 字符串表顺序：tags、exceptions、packages、ecus、apids、ctids、types、subtypes，其后为文本块。
+/// 行记录 96 字节：既有字段偏移不变，尾部追加数值时间戳两字段（design D5）。
 pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
     let mut tags = StringTable::default();
     let mut excs = StringTable::default();
@@ -522,6 +531,10 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
         out.push(entry.row.message_counter);
         out.push(entry.row.noar);
         out.extend_from_slice(&[0u8; 2]); // 补齐到 80
+        // v3 追加：数值时间戳（秒 + 微秒）+ 4 字节填充，既有偏移不变
+        put_u64(&mut out, entry.row.ts_secs);
+        put_u32(&mut out, entry.row.ts_micros);
+        out.extend_from_slice(&[0u8; 4]); // 补齐到 96
         text_off += entry.text.len() as u64;
     }
     tags.write(&mut out);
@@ -796,7 +809,7 @@ mod tests {
         let buf = encode_page(&[], 0);
         let expected: [u8; HEADER_BYTES] = [
             b'L', b'P', b'A', b'G', // magic
-            2, 0, 0, 0, // version
+            3, 0, 0, 0, // version
             0, 0, 0, 0, // rows
             0, 0, 0, 0, // startOrd
             0, 0, 0, 0, // tagCount
@@ -860,6 +873,9 @@ mod tests {
             0, // messageCounter
             0, // noar
             0, 0, // pad
+            0, 0, 0, 0, 0, 0, 0, 0, // tsSecs
+            0, 0, 0, 0, // tsMicros
+            0, 0, 0, 0, // pad
         ];
         assert_eq!(&buf[HEADER_BYTES..HEADER_BYTES + ROW_RECORD_BYTES], expected);
         let tail = HEADER_BYTES + ROW_RECORD_BYTES;
@@ -1173,19 +1189,63 @@ mod tests {
     }
 
     #[test]
-    fn page_v2_empty() {
+    fn page_v3_empty() {
         let buf = encode_page(&[], 0);
         assert_eq!(buf.len(), 56);
         assert_eq!(HEADER_BYTES, 56);
-        assert_eq!(ROW_RECORD_BYTES, 80);
+        assert_eq!(ROW_RECORD_BYTES, 96, "v3 行记录 96 字节");
         assert_eq!(u32_at(&buf, 8), 0, "空页行数 0");
     }
 
     #[test]
-    fn page_v2_version() {
+    fn page_v3_version() {
         let buf = encode_page(&[], 0);
-        assert_eq!(u32_at(&buf, 4), 2, "布局版本升为 2");
-        assert_eq!(VERSION, 2);
+        assert_eq!(u32_at(&buf, 4), 3, "布局版本升为 3");
+        assert_eq!(VERSION, 3);
+    }
+
+    #[test]
+    fn page_v3_roundtrip_timestamp() {
+        // 规范 DLT 行：行首时间直接反映存储头 seconds + micros
+        let data = b"2026-12-13 08:00:00.476917 [MOBI] [1234] [7] [1] [APID] [CTID] [log] [info] body\n";
+        let payload = parse_bytes(data);
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let rows = page_rows_for(&set, &payload, None, 0, 1);
+        let secs = crate::source::days_from_civil(2026, 12, 13) * 86_400 + 8 * 3600;
+        assert_eq!(rows[0].ts_secs, secs as u64);
+        assert_eq!(rows[0].ts_micros, 476_917);
+        // 与时间列为同一时刻（不做时区换算）
+        assert_eq!(
+            crate::source::civil_from_days((rows[0].ts_secs / 86_400) as i64),
+            (2026, 12, 13)
+        );
+        let entries = bind(&payload, rows, data);
+        let buf = encode_page(&entries, 0);
+        let rec = HEADER_BYTES;
+        assert_eq!(
+            u64::from_le_bytes(buf[rec + 80..rec + 88].try_into().unwrap()),
+            secs as u64,
+            "偏移 80 为整数秒"
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[rec + 88..rec + 92].try_into().unwrap()),
+            476_917,
+            "偏移 88 为微秒"
+        );
+        assert_eq!(&buf[rec + 92..rec + 96], &[0u8; 4], "尾部对齐填充");
+    }
+
+    #[test]
+    fn page_v3_non_dlt_timestamp_zero() {
+        let data = b"11-14 12:00:00.000  1  2 I Tag: x\n";
+        let payload = parse_bytes(data);
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let rows = page_rows_for(&set, &payload, None, 0, 1);
+        assert_eq!((rows[0].ts_secs, rows[0].ts_micros), (0, 0));
+        let entries = bind(&payload, rows, data);
+        let buf = encode_page(&entries, 0);
+        let rec = HEADER_BYTES;
+        assert_eq!(&buf[rec + 80..rec + 96], &[0u8; 16], "非 DLT 源两字段为零");
     }
 
     #[test]

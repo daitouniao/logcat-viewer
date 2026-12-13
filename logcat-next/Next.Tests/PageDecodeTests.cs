@@ -152,15 +152,16 @@ public class PageDecodeTests
         Assert.Equal((byte?)9, rows[0].CrashKind);
     }
 
-    /// <summary>v2 完整 DLT 行：八个字段与会话存在位一起解码。</summary>
+    /// <summary>v3 完整 DLT 行：八个字段、会话存在位与时间戳一起解码。</summary>
     [Fact]
-    public void DecodePage_v2_full_dlt_row()
+    public void DecodePage_v3_full_dlt_row()
     {
         var page = LogcorePageDecoder.DecodePage(BuildPage(
             rowCount: 1, firstOrd: 5, dltRow: 0,
             ecu: "MGUL", apid: "MON", ctid: "CPUS",
             typeName: "dlt", subtypeName: "log",
-            session: 0x12345678, messageCounter: 77, noar: 1));
+            session: 0x12345678, messageCounter: 77, noar: 1,
+            tsSecs: 1700000000, tsMicros: 123456));
 
         var row = page.Rows[0];
         Assert.Equal(5u, page.FirstOrd);
@@ -172,13 +173,14 @@ public class PageDecodeTests
         Assert.Equal(0x12345678u, row.Session);
         Assert.Equal((byte)77, row.MessageCounter);
         Assert.Equal((byte)1, row.Noar);
+        Assert.Equal("1700000000.123456", row.Timestamp);
         Assert.Equal("12:00:01.123", row.Time);
         Assert.Equal("msg-0", row.Message);
     }
 
-    /// <summary>v2 非 DLT 行：DLT 字段为空、无会话、消息计数与 Noar 为零。</summary>
+    /// <summary>v3 非 DLT 行：DLT 字段为空、无会话、消息计数与 Noar 为零、无时间戳。</summary>
     [Fact]
-    public void DecodePage_v2_non_dlt_defaults()
+    public void DecodePage_v3_non_dlt_defaults()
     {
         var row = LogcorePageDecoder.DecodePage(BuildPage(rowCount: 1)).Rows[0];
 
@@ -190,28 +192,40 @@ public class PageDecodeTests
         Assert.Null(row.Session);
         Assert.Equal((byte)0, row.MessageCounter);
         Assert.Equal((byte)0, row.Noar);
+        Assert.Null(row.Timestamp);
     }
 
-    /// <summary>未知页布局版本被显式拒绝，不按 v2 误读。</summary>
+    /// <summary>时间戳微秒按六位零填充（本 change 任务 2.1）。</summary>
+    [Fact]
+    public void DecodePage_timestamp_zero_padded_micros()
+    {
+        var row = LogcorePageDecoder.DecodePage(BuildPage(
+            rowCount: 1, dltRow: 0, tsSecs: 42, tsMicros: 7)).Rows[0];
+
+        Assert.Equal("42.000007", row.Timestamp);
+    }
+
+    /// <summary>非 v3 页布局版本被显式拒绝，不按 v3 误读。</summary>
     [Fact]
     public void DecodePage_rejects_unknown_version()
     {
         var data = BuildPage(rowCount: 1);
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 3);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 2);
         Assert.ThrowsAny<ArgumentException>(() => LogcorePageDecoder.DecodePage(data));
     }
 
     /// <summary>
-    /// 手工构造布局 v2 页缓冲（手写期望，不用实现回填）：头 56 + 行 80×n +
+    /// 手工构造布局 v3 页缓冲（手写期望，不用实现回填）：头 56 + 行 96×n +
     /// tag / 异常 / 包名 / ECU / APID / CTID / Type / Subtype 八张字符串表（可选）+ 正文 blob。
     /// 行文本 = 时间 + 空格 + 消息。
     /// </summary>
+    /// <summary>v3 页缓冲：版本号 3，行记录 96 字节；行的 DLT 时间戳由偏移 80 / 88 解出。</summary>
     public static byte[] BuildPage(
         int rowCount, bool noTag = false, uint firstOrd = 0,
         int crashRow = -1, byte crashKind = 0, string? exception = null, string? package = null,
         int dltRow = -1, string? ecu = null, string? apid = null, string? ctid = null,
         string? typeName = null, string? subtypeName = null, uint? session = null,
-        byte messageCounter = 0, byte noar = 0)
+        byte messageCounter = 0, byte noar = 0, ulong tsSecs = 0, uint tsMicros = 0)
     {
         string[] tags = ["Alpha", "Beta"];
         var lines = new string[rowCount];
@@ -231,7 +245,7 @@ public class PageDecodeTests
         var textBytes = lineBytes.Sum(l => l.Length);
 
         var header = 56;
-        var rowsArea = rowCount * 80;
+        var rowsArea = rowCount * 96;
         byte[][][] tables =
         [
             tagBytes, excBytes, pkgBytes, ecuBytes, apidBytes, ctidBytes, typeBytes, subtypeBytes,
@@ -239,7 +253,7 @@ public class PageDecodeTests
         var tableArea = tables.Sum(t => t.Sum(b => 4 + b.Length));
         var data = new byte[header + rowsArea + tableArea + textBytes];
 
-        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 3);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), (uint)rowCount);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), firstOrd);
         BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(16), (uint)tagBytes.Length);
@@ -267,7 +281,7 @@ public class PageDecodeTests
 
         for (var i = 0; i < rowCount; i++)
         {
-            var rec = data.AsSpan(header + i * 80, 80);
+            var rec = data.AsSpan(header + i * 96, 96);
             var line = lineBytes[i];
             const int timeLen = 12;   // "12:00:01.123" 定长
             var msgOff = timeLen + 1; // 空格之后
@@ -307,6 +321,8 @@ public class PageDecodeTests
                 isDlt ? session ?? 0u : 0u);
             rec[76] = isDlt ? messageCounter : (byte)0;
             rec[77] = isDlt ? noar : (byte)0;
+            BinaryPrimitives.WriteUInt64LittleEndian(rec[80..], isDlt ? tsSecs : 0ul);   // tsSecs
+            BinaryPrimitives.WriteUInt32LittleEndian(rec[88..], isDlt ? tsMicros : 0u);  // tsMicros
             line.CopyTo(data, blobStart + lineBytes.Take(i).Sum(l => l.Length));
         }
         return data;

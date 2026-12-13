@@ -7258,7 +7258,7 @@ fn dlt_plan_commit_decode_full_flow() {
     // 身份取源 .dlt 文件（受理骨架即给全）
     assert_eq!(desc["identity"]["size"].as_u64(), Some(bytes.len() as u64));
     assert_eq!(desc["warnings"].as_array().unwrap().len(), 0, "无损坏为空集合");
-    // 列集为 DLT 4 列
+    // 列池为 DLT 12 列
     let cols: Vec<&str> = desc["columns"]
         .as_array()
         .unwrap()
@@ -7267,7 +7267,7 @@ fn dlt_plan_commit_decode_full_flow() {
         .collect();
     assert_eq!(
         cols,
-        ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+        ["time", "timestamp", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
     );
 
     assert_eq!(h.row_count().unwrap(), 3);
@@ -7418,7 +7418,7 @@ fn dlt_export_text_direct_read() {
         .collect();
     assert_eq!(
         cols,
-        ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
+        ["time", "timestamp", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"]
     );
     assert_eq!(h.row_count().unwrap(), 2);
     let texts = page_texts(&h.page(0, 2).unwrap());

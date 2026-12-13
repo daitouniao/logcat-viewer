@@ -66,7 +66,11 @@ export const contextToolDescription =
   'crash fields "crash" / "crashKind" / "exception" / "pkg" appear on crash rows only, ' +
   'and a field that is not available is absent rather than null; DLT documents omit ' +
   '"pid"/"tid"/"tag" and carry "ecu" / "session" / "mcnt" / "noar" / "type" / "subtype" / ' +
-  '"apid" / "ctid" instead (null / 0 when a segment is missing); message ' +
+  '"apid" / "ctid" instead (null / 0 when a segment is missing), plus "timestamp" — the row ' +
+  'time as "seconds.microseconds" (integer seconds since the UTC epoch, microseconds ' +
+  'zero-padded to six digits, no timezone conversion; absent when the time is unavailable). ' +
+  'Column visibility is a host concern, so every DLT field is always returned no matter ' +
+  'which columns the user interface hides; message ' +
   'text longer than the server limit is truncated and flagged) plus "anchor", the actual ' +
   '"windowStart"/"windowEnd" after ' +
   'clipping, and timing. Prefer this tool over paging with "rows" when you need the lines ' +

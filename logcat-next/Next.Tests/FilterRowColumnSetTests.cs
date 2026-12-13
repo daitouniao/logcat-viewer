@@ -23,14 +23,16 @@ public class FilterRowColumnSetTests
         Assert.False(Place(layout, "tid").Visible);
         Assert.False(Place(layout, "tag").Visible);
         Assert.True(Place(layout, "time").Visible);
-        Assert.True(Place(layout, "level").Visible);
-        foreach (var id in new[] { "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid" })
+        Assert.True(Place(layout, "timestamp").Visible);
+        // 级别列缺省隐藏：级别入口移到过滤行行首区（本 change D12）
+        Assert.False(Place(layout, "level").Visible);
+        foreach (var id in new[] { "ecu", "type", "subtype", "apid", "ctid" })
         {
             Assert.True(Place(layout, id).Visible, id);
         }
     }
 
-    /// <summary>DLT 下八个新控件与时间/级别控件都按各自列起点（列边界）对齐（不错位）。</summary>
+    /// <summary>DLT 下各控件都按各自列起点（列边界）对齐（不错位）。</summary>
     [Fact]
     public void FilterRow_dlt_controls_aligned()
     {
@@ -43,6 +45,22 @@ public class FilterRowColumnSetTests
             Assert.Equal(layout.Start(layout.IndexOf(id)), placement.Left);
             Assert.Equal(layout.Widths[layout.IndexOf(id)], placement.Width);
         }
+    }
+
+    /// <summary>隐藏列从布局中消失：对应控件不呈现，其余列起点整体左移（spec 隐藏列控件消失并重排）。</summary>
+    [Fact]
+    public void HiddenColumnsRemoveControlsAndReflow()
+    {
+        var full = new ColumnLayout(ColumnLayout.DltDataColumns);
+        var reduced = new ColumnLayout(["time", "ecu", "type"]);
+        var before = Place(full, "type");
+
+        Assert.False(Place(reduced, "ctid").Visible);
+        Assert.False(Place(reduced, "apid").Visible);
+        var after = Place(reduced, "type");
+        Assert.True(after.Visible);
+        Assert.True(after.Left < before.Left);
+        Assert.Equal(reduced.Start(reduced.IndexOf("type")), after.Left);
     }
 
     /// <summary>各格式只呈现自身声明维度：DLT 无 pid/tid/tag，logcat 无 DLT 八维。</summary>

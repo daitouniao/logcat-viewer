@@ -5,8 +5,8 @@ using Next.App.Storage;
 namespace Next.Tests;
 
 /// <summary>
-/// 列宽按源格式分套持久化（本 change 任务 2.2）：旧版全局记录只读迁移、按格式读写互不覆盖、
-/// 损坏套丢弃不影响其他格式、保存不再回写旧键（spec app-storage 容错读取）。
+/// 列宽按源格式分套持久化（本 change 任务 2.2/D8）：旧版全局记录只读迁移、按格式读写互不覆盖、
+/// 损坏套丢弃不影响其他格式、保存不再回写旧键、记录按列标识存放。
 /// </summary>
 public class ColumnWidthFormatKeysTests
 {
@@ -41,6 +41,7 @@ public class ColumnWidthFormatKeysTests
             var layout = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
 
             Assert.Equal(72, layout.Widths[0]);
+            Assert.Equal(128, layout.Widths[layout.IndexOf("time")]);
         }
         finally
         {
@@ -58,19 +59,22 @@ public class ColumnWidthFormatKeysTests
                 {
                   "SchemaVersion": 1,
                   "ColumnWidthsByFormat": {
-                    "Logcat": [90, 130, 70, 70, 40, 210],
-                    "Dlt": [80, 120, 190, 260]
+                    "Logcat": { "row": 90, "time": 130, "pid": 70, "tid": 70, "level": 40, "tag": 210 },
+                    "Dlt": { "row": 80, "time": 120, "timestamp": 190 }
                   }
                 }
                 """);
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
             var logcat = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
-            var dlt = service.LayoutFor("Dlt", ["time", "level", "tag"]);
+            var dlt = service.LayoutFor("Dlt", ColumnLayout.DltDataColumns);
 
             Assert.Equal(90, logcat.Widths[0]);
             Assert.Equal(80, dlt.Widths[0]);
             Assert.Equal(120, dlt.Widths[dlt.IndexOf("time")]);
+            Assert.Equal(190, dlt.Widths[dlt.IndexOf("timestamp")]);
+            // 该格式记录未提及的列取默认宽（spec 容错读取）
+            Assert.Equal(70, dlt.Widths[dlt.IndexOf("ecu")]);
         }
         finally
         {
@@ -89,7 +93,7 @@ public class ColumnWidthFormatKeysTests
                 {
                   "SchemaVersion": 1,
                   "ColumnWidthsByFormat": {
-                    "Logcat": [90, 130, 70, 70, 40, 210],
+                    "Logcat": { "row": 90, "time": 130, "pid": 70, "tid": 70, "level": 40, "tag": 210 },
                     "Dlt": "broken"
                   }
                 }
@@ -97,7 +101,7 @@ public class ColumnWidthFormatKeysTests
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
             var logcat = service.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
-            var dlt = service.LayoutFor("Dlt", ["time", "level", "tag"]);
+            var dlt = service.LayoutFor("Dlt", ColumnLayout.DltDataColumns);
 
             Assert.Equal(90, logcat.Widths[0]);
             Assert.Equal(78, dlt.Widths[0]);   // DLT 套损坏 → 默认宽度
@@ -108,7 +112,7 @@ public class ColumnWidthFormatKeysTests
         }
     }
 
-    /// <summary>保存写入按格式分套记录，旧版全局键不再回写（spec app-storage 迁移场景）。</summary>
+    /// <summary>保存写入按格式分套的列标识映射记录，旧版全局键不再回写（spec 迁移场景）。</summary>
     [Fact]
     public void SaveWritesByFormatAndDropsLegacyKey()
     {
@@ -122,7 +126,10 @@ public class ColumnWidthFormatKeysTests
                 }
                 """);
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
-            service.SetColumnWidths("Dlt", [80, 120, 190, 260]);
+            service.SetColumnWidths("Dlt", new Dictionary<string, double>
+            {
+                ["row"] = 80, ["time"] = 120, ["timestamp"] = 190,
+            });
 
             var reloaded = new NextSettingsService(new JsonNextSettingsStore(path));
 
@@ -130,8 +137,9 @@ public class ColumnWidthFormatKeysTests
             var text = File.ReadAllText(path);
             Assert.DoesNotContain("\"ColumnWidths\":", text);
             Assert.Contains("\"ColumnWidthsByFormat\"", text);
-            var dlt = reloaded.LayoutFor("Dlt", ["time", "level", "tag"]);
+            var dlt = reloaded.LayoutFor("Dlt", ColumnLayout.DltDataColumns);
             Assert.Equal(80, dlt.Widths[0]);
+            Assert.Equal(190, dlt.Widths[dlt.IndexOf("timestamp")]);
             // 迁移出的 Logcat 套仍在
             var logcat = reloaded.LayoutFor("Logcat", ColumnLayout.LogcatDataColumns);
             Assert.Equal(72, logcat.Widths[0]);
@@ -142,9 +150,9 @@ public class ColumnWidthFormatKeysTests
         }
     }
 
-    /// <summary>列集变化的格式（数量不符记录）回退默认，不影响语言主题等其他设置。</summary>
+    /// <summary>记录中的非数值条目只丢该列，语言主题等其他设置不受影响。</summary>
     [Fact]
-    public void MismatchedCountFallsBackToDefaults()
+    public void NonNumericEntryFallsBackToDefaults()
     {
         var path = TempSettingsPath();
         try
@@ -155,15 +163,16 @@ public class ColumnWidthFormatKeysTests
                   "Lang": "zh-CN",
                   "Theme": "dark",
                   "ColumnWidthsByFormat": {
-                    "Dlt": [80, 120, 190, 260, 999]
+                    "Dlt": { "row": "wide", "time": 190 }
                   }
                 }
                 """);
             var service = new NextSettingsService(new JsonNextSettingsStore(path));
 
-            var dlt = service.LayoutFor("Dlt", ["time", "level", "tag"]);
+            var dlt = service.LayoutFor("Dlt", ColumnLayout.DltDataColumns);
 
             Assert.Equal(78, dlt.Widths[0]);
+            Assert.Equal(190, dlt.Widths[dlt.IndexOf("time")]);
             Assert.Equal("zh-CN", service.Lang);
             Assert.Equal("dark", service.Theme);
         }
@@ -180,7 +189,7 @@ public class ColumnWidthFormatKeysTests
 
         var layout = service.LayoutFor("Future", ["time", "custom"]);
 
-        Assert.Equal(4, layout.ColumnCount);   // row + time + custom
+        Assert.Equal(4, layout.ColumnCount);   // row + time + custom + message
         Assert.Equal(-1, layout.IndexOf("pid"));
     }
 }

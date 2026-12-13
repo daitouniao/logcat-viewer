@@ -79,8 +79,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>当前文档源格式（描述符格式轴取值；未打开 / 采集 / 描述符缺省为 logcat）。</summary>
     public string SourceFormat => _sourceFormat;
 
-    /// <summary>当前源格式数据列 id 序列（描述符列集去正文列；描述符缺列集回退 logcat）。</summary>
+    /// <summary>当前源格式数据列 id 序列（可见数据列，正文列除外；描述符缺列集回退 logcat）。</summary>
     IReadOnlyList<string> _dataColumnIds = ColumnLayout.LogcatDataColumns;
+
+    /// <summary>当前描述符声明的列（含文案键与缺省可见标记；列选择菜单与文案取用）。</summary>
+    IReadOnlyList<LogcoreColumnDef> _columnDefs = [];
+
+    /// <summary>当前被列显隐设置隐藏的数据列 id（含正文列；按源格式记录）。</summary>
+    IReadOnlyList<string> _hiddenColumnIds = [];
 
     /// <summary>解码警告快照（装载收敛时从描述符带出；非空才提示）。</summary>
     IReadOnlyList<LogcoreWarning> _decodeWarnings = [];
@@ -93,6 +99,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// （正文列除外）。窗口据此换列布局、重建表头与过滤行。
     /// </summary>
     public event Action<string, IReadOnlyList<string>>? ColumnSetApplied;
+
+    /// <summary>列显隐或消息类型勾选变化（窗口据此刷新菜单勾选态并重建过滤输入）。</summary>
+    public event Action? ColumnVisibilityChanged;
 
     /// <summary>
     /// 本地化服务可注入（design D10）；过滤查询开启可注入假实现（测试 seam），
@@ -1134,46 +1143,143 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>
     /// 按描述符落定源格式与数据列集：呈现顺序沿用界面既有列序（已知列），未知列 id 按
     /// 声明序追加其后；缺列集或形状不符回退 logcat（spec 列集随源格式）。
+    /// DLT 源按列显隐设置（缺失时取描述符缺省可见列）决定可见数据列（本 change D7）。
     /// </summary>
     void ApplyColumnSet(LogcoreDescriptor descriptor)
     {
         var format = string.IsNullOrWhiteSpace(descriptor.Format)
             ? NextSettingsService.LogcatFormat
             : descriptor.Format;
-        IReadOnlyList<string> dataColumns;
+        IReadOnlyList<LogcoreColumnDef> declared;
         try
         {
-            var declared = descriptor.Columns
-                .Select(c => c.Id)
-                .Where(id => id != ColumnLayout.MessageColumnId && id != ColumnLayout.RowColumnId)
-                .ToArray();
-            if (ColumnLayout.IsDltFormat(format))
-            {
-                // DLT 列序取引擎声明序（design D4）：与 dlt-viewer 主表一致，未知 id 原地保留。
-                dataColumns = declared;
-            }
-            else
-            {
-                var declaredSet = declared.ToHashSet(StringComparer.Ordinal);
-                var ordered = ColumnLayout.KnownColumnOrder
-                    .Where(declaredSet.Contains)
-                    .ToList();
-                ordered.AddRange(declared.Where(id => !ColumnLayout.KnownColumnOrder.Contains(id)));
-                dataColumns = ordered;
-            }
+            declared = descriptor.Columns;
         }
         catch (Exception)
         {
-            dataColumns = [];
+            declared = [];
         }
-        if (dataColumns.Count == 0)
+        var declaredDataIds = declared
+            .Select(c => c.Id)
+            .Where(id => id != ColumnLayout.MessageColumnId && id != ColumnLayout.RowColumnId)
+            .ToArray();
+        if (declaredDataIds.Length == 0)
         {
             format = NextSettingsService.LogcatFormat;
-            dataColumns = ColumnLayout.LogcatDataColumns;
+            declared = [];
         }
+
         _sourceFormat = format;
-        _dataColumnIds = dataColumns;
-        ColumnSetApplied?.Invoke(format, dataColumns);
+        _columnDefs = declared;
+        _hiddenColumnIds = ResolveHiddenColumns(format, declared);
+        _dataColumnIds = ResolveVisibleColumns(format, declared);
+        _filter.HiddenColumns = _hiddenColumnIds;
+        ApplyDltTypeFilter();
+        ColumnSetApplied?.Invoke(format, _dataColumnIds);
+    }
+
+    /// <summary>logcat 数据列按宿主既有界面序；DLT 按声明序剔除被隐藏列（本 change D7）。</summary>
+    IReadOnlyList<string> ResolveVisibleColumns(string format, IReadOnlyList<LogcoreColumnDef> declared)
+    {
+        var ids = declared
+            .Select(c => c.Id)
+            .Where(id => id != ColumnLayout.MessageColumnId && id != ColumnLayout.RowColumnId)
+            .ToArray();
+        if (ids.Length == 0)
+        {
+            return ColumnLayout.LogcatDataColumns;
+        }
+        if (ColumnLayout.IsDltFormat(format))
+        {
+            var hidden = _hiddenColumnIds.ToHashSet(StringComparer.Ordinal);
+            return ids.Where(id => !hidden.Contains(id)).ToArray();
+        }
+        var declaredSet = ids.ToHashSet(StringComparer.Ordinal);
+        var ordered = ColumnLayout.KnownColumnOrder
+            .Where(declaredSet.Contains)
+            .ToList();
+        ordered.AddRange(ids.Where(id => !ColumnLayout.KnownColumnOrder.Contains(id)));
+        return ordered;
+    }
+
+    /// <summary>当前生效的隐藏列集合：DLT 有记录以记录为准，无记录取描述符缺省不可见列。</summary>
+    IReadOnlyList<string> ResolveHiddenColumns(string format, IReadOnlyList<LogcoreColumnDef> declared)
+    {
+        if (!ColumnLayout.IsDltFormat(format) || declared.Count == 0)
+        {
+            return [];
+        }
+        if (AppStorage.Current is { } settings && settings.HasHiddenColumns(format))
+        {
+            return settings.HiddenColumnsFor(format);
+        }
+        return declared.Where(c => !c.DefaultVisible).Select(c => c.Id).ToArray();
+    }
+
+    /// <summary>消息类型显示筛选只对 DLT 源生效（logcat 源结果集不受影响，本 change D9）。</summary>
+    void ApplyDltTypeFilter()
+    {
+        _filter.ExcludedTypes = ColumnLayout.IsDltFormat(_sourceFormat) && AppStorage.Current is { } settings
+            ? DltMessageTypes.UncheckedNames(settings.DltTypes)
+            : [];
+    }
+
+    /// <summary>当前描述符声明的列（列选择菜单按列池顺序取用）。</summary>
+    public IReadOnlyList<LogcoreColumnDef> DeclaredColumns => _columnDefs;
+
+    /// <summary>列显隐是否可用：仅 DLT 源且描述符已声明列（logcat 不提供列选择，本 change D7）。</summary>
+    public bool ColumnVisibilitySupported =>
+        ColumnLayout.IsDltFormat(_sourceFormat) && _columnDefs.Count > 0;
+
+    /// <summary>某列当前是否可见（含正文列）。</summary>
+    public bool IsColumnVisible(string columnId) =>
+        !_hiddenColumnIds.Contains(columnId, StringComparer.Ordinal);
+
+    /// <summary>正文列是否呈现（列显隐设置可隐藏末列）。</summary>
+    public bool MessageColumnVisible =>
+        ColumnVisibilitySupported ? IsColumnVisible(ColumnLayout.MessageColumnId) : true;
+
+    /// <summary>某列的文案键（描述符声明值；未声明为空串，调用方回退缺省键）。</summary>
+    public string ColumnLabelKey(string columnId) =>
+        _columnDefs.FirstOrDefault(c => c.Id == columnId)?.LabelKey ?? "";
+
+    /// <summary>消息类型某类是否勾选显示（设置缺失按全勾选）。</summary>
+    public bool IsDltTypeEnabled(DltMessageType type) =>
+        AppStorage.Current?.DltTypes.IsEnabled(type) ?? true;
+
+    /// <summary>
+    /// 切换某数据列的显隐（本 change D7）：按源格式落盘、即时重排列集，
+    /// 不重新装载文档；已生效条件中该维度随之剔除。
+    /// </summary>
+    public void SetColumnVisible(string columnId, bool visible)
+    {
+        if (!ColumnVisibilitySupported)
+        {
+            return;
+        }
+        var hidden = _hiddenColumnIds.ToList();
+        if (visible)
+        {
+            hidden.RemoveAll(id => id == columnId);
+        }
+        else if (!hidden.Contains(columnId))
+        {
+            hidden.Add(columnId);
+        }
+        AppStorage.Current?.SetHiddenColumns(_sourceFormat, hidden);
+        _hiddenColumnIds = hidden;
+        _dataColumnIds = ResolveVisibleColumns(_sourceFormat, _columnDefs);
+        _filter.HiddenColumns = hidden;
+        ColumnSetApplied?.Invoke(_sourceFormat, _dataColumnIds);
+        ColumnVisibilityChanged?.Invoke();
+    }
+
+    /// <summary>切换某类 DLT 消息类型的显示勾选并落盘（本 change D9）：不重新装载文档。</summary>
+    public void SetDltTypeEnabled(DltMessageType type, bool enabled)
+    {
+        AppStorage.Current?.SetDltType(type, enabled);
+        ApplyDltTypeFilter();
+        ColumnVisibilityChanged?.Invoke();
     }
 
     /// <summary>测试 seam：当前源格式（列集落定断言）。</summary>

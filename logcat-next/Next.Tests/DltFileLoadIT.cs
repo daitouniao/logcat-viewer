@@ -170,15 +170,22 @@ public class DltFileLoadIT
     // ── 断言 ──
 
     [Fact]
-    public async Task DescriptorDeclaresDltWithElevenDataColumns()
+    public async Task DescriptorDeclaresDltWithTwelveColumnPool()
     {
         using var ctx = await LoadAsync(WriteSample());
         var descriptor = ctx.Source.GetDescriptor();
 
         Assert.Equal("Dlt", descriptor.Format);
         Assert.Equal(
-            ["time", "ecu", "session", "mcnt", "noar", "type", "subtype", "apid", "ctid", "level", "message"],
+            ["time", "timestamp", "ecu", "session", "mcnt", "noar",
+                "type", "subtype", "apid", "ctid", "level", "message"],
             descriptor.Columns.Select(c => c.Id).ToArray());
+        // 缺省可见八列：session / mcnt / noar / level 缺省隐藏（本 change D7）
+        Assert.Equal(
+            ["time", "timestamp", "ecu", "type", "subtype", "apid", "ctid", "message"],
+            descriptor.Columns.Where(c => c.DefaultVisible).Select(c => c.Id).ToArray());
+        Assert.Equal("column.payload", descriptor.Columns.Single(c => c.Id == "message").LabelKey);
+        Assert.Equal(140u, descriptor.Columns.Single(c => c.Id == "timestamp").Width);
         Assert.Equal(3ul, ctx.Source.RowCount());
     }
 
@@ -205,6 +212,8 @@ public class DltFileLoadIT
         Assert.StartsWith("2023-11-14", rows[0].Time);
         Assert.Equal("engine ready", rows[0].Message);
         Assert.Equal("ECU1", rows[0].Ecu);
+        // DLT 时间戳为 `秒.微秒`（微秒六位零填充，本 change D11）
+        Assert.Matches(@"^\d+\.\d{6}$", rows[0].Timestamp);
         Assert.Null(rows[0].Session);
         Assert.Equal((byte)14, rows[0].MessageCounter);
         Assert.Equal((byte)1, rows[0].Noar);

@@ -1,5 +1,5 @@
 /**
- * 页布局 v2 解码测试。
+ * 页布局 v3 解码测试。
  *
  * 直接按 `crates/core/src/page.rs` 的编码逻辑合成缓冲，验证解码器与引擎
  * 布局的逐字段对齐；幻数不符、版本不符、缓冲截断、表计数不一致均须抛布局错误。
@@ -37,6 +37,10 @@ interface EncodedRow {
   session?: number | null;
   mcnt?: number;
   noar?: number;
+  /** DLT 时间戳整数秒（自 UTC 纪元）；非 DLT 行缺省。 */
+  tsSecs?: number;
+  /** DLT 时间戳微秒；非 DLT 行缺省。 */
+  tsMicros?: number;
 }
 
 const NO_REF = 0xffff_ffff;
@@ -58,7 +62,7 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
   const header = new Uint8Array(HEADER_BYTES);
   const view = new DataView(header.buffer);
   header.set(MAGIC_LE, 0);
-  view.setUint32(4, 2, true); // version
+  view.setUint32(4, VERSION, true); // version
   view.setUint32(8, rows.length, true);
   view.setUint32(12, rows.length > 0 ? 0 : 0, true); // ordStart
   view.setUint32(16, tagTable.length, true);
@@ -100,6 +104,9 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
     recordView.setUint32(base + 72, row.session ?? 0, true);
     records[base + 76] = row.mcnt ?? 0;
     records[base + 77] = row.noar ?? 0;
+    recordView.setBigUint64(base + 80, BigInt(row.tsSecs ?? 0), true);
+    recordView.setUint32(base + 88, row.tsMicros ?? 0, true);
+    // 92–95 为对齐填充，records 初始化为 0。
     textOff += texts[index]!.length;
   });
 
@@ -150,7 +157,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-describe('页布局 v2 解码', () => {
+describe('页布局 v3 解码', () => {
   it('逐字段解码引擎编码的一页', () => {
     const page = encodePage([
       {
@@ -208,9 +215,12 @@ describe('页布局 v2 解码', () => {
     assert.equal(rows[0]?.session, null);
     assert.equal(rows[0]?.mcnt, 0);
     assert.equal(rows[0]?.noar, 0);
+    assert.equal(rows[0]?.tsSecs, 0);
+    assert.equal(rows[0]?.tsMicros, 0);
+    assert.equal(rows[0]?.timestamp, null, '非 DLT 行无时间戳');
   });
 
-  it('decodePage v2 full DLT row', () => {
+  it('decodePage v3 DLT row', () => {
     const rows = decodePage(encodePage([
       {
         docRow: 7,
@@ -231,6 +241,8 @@ describe('页布局 v2 解码', () => {
         session: 100,
         mcnt: 77,
         noar: 1,
+        tsSecs: 1_311_688_847,
+        tsMicros: 476_917,
       },
     ]));
 
@@ -243,10 +255,13 @@ describe('页布局 v2 解码', () => {
     assert.equal(row?.session, 100);
     assert.equal(row?.mcnt, 77);
     assert.equal(row?.noar, 1);
+    assert.equal(row?.tsSecs, 1_311_688_847);
+    assert.equal(row?.tsMicros, 476_917);
+    assert.equal(row?.timestamp, '1311688847.476917');
     assert.match(row?.text ?? '', /\[MGUL\] \[100\]/);
   });
 
-  it('decodePage v2 non-DLT defaults', () => {
+  it('decodePage v3 non-DLT defaults', () => {
     const rows = decodePage(encodePage([
       {
         docRow: 0,
@@ -270,6 +285,9 @@ describe('页布局 v2 解码', () => {
     assert.equal(rows[0]?.session, null);
     assert.equal(rows[0]?.mcnt, 0);
     assert.equal(rows[0]?.noar, 0);
+    assert.equal(rows[0]?.tsSecs, 0);
+    assert.equal(rows[0]?.tsMicros, 0);
+    assert.equal(rows[0]?.timestamp, null);
   });
 
   it('decodePage rejects unknown version', () => {
@@ -305,7 +323,7 @@ describe('页布局 v2 解码', () => {
       assert.fail('应当抛出版本不符的失败');
     } catch (error) {
       assert.ok(error instanceof PageLayoutVersionError);
-      assert.match(error.message, /v2/);
+      assert.match(error.message, /v3/);
       assert.match(error.message, /v1/);
     }
   });

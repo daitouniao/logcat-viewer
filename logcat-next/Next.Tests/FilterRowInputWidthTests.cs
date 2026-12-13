@@ -42,7 +42,11 @@ public class FilterRowInputWidthTests
     public void NarrowStoredColumnWidthsAreAppliedAsIs()
     {
         var layout = new Next.App.Services.ColumnLayout(
-            Next.App.Services.ColumnLayout.LogcatDataColumns, [53, 80, 48, 48, 24, 60]);
+            Next.App.Services.ColumnLayout.LogcatDataColumns,
+            new Dictionary<string, double>
+            {
+                ["row"] = 53, ["time"] = 80, ["pid"] = 48, ["tid"] = 48, ["level"] = 24, ["tag"] = 60,
+            });
 
         Assert.Equal(48, layout.Widths[layout.IndexOf("pid")]);
         Assert.Equal(48, layout.Widths[layout.IndexOf("tid")]);

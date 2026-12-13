@@ -28,13 +28,23 @@ public sealed class NextSettingsService : ISettingsService
         _store = store;
         Value = store.Load() ?? new NextSettings { SchemaVersion = JsonNextSettingsStore.CurrentSchemaVersion };
         Value.RecentFiles ??= new List<string>();
-        Value.ColumnWidthsByFormat ??= new Dictionary<string, double[]>(StringComparer.Ordinal);
+        Value.ColumnWidthsByFormat ??= new Dictionary<string, Dictionary<string, double>>(StringComparer.Ordinal);
+        Value.HiddenColumnsByFormat ??= new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        Value.DltTypes ??= new DltTypeSettings();
         Value.Favorites ??= new FavoriteSettings();
         // 旧版全局列宽只读迁移：仅当按格式记录尚无 Logcat 套时作为初值（spec 迁移场景）
         if (Value.ColumnWidths is { Length: > 0 } legacy
-            && !Value.ColumnWidthsByFormat.ContainsKey(LogcatFormat))
+            && legacy.All(width => width > 0)
+            && !Value.ColumnWidthsByFormat.ContainsKey(LogcatFormat)
+            && JsonNextSettingsStore.LegacyWidthOrder(LogcatFormat) is { } order
+            && order.Length == legacy.Length)
         {
-            Value.ColumnWidthsByFormat[LogcatFormat] = legacy;
+            var migrated = new Dictionary<string, double>(StringComparer.Ordinal);
+            for (var i = 0; i < order.Length; i++)
+            {
+                migrated[order[i]] = legacy[i];
+            }
+            Value.ColumnWidthsByFormat[LogcatFormat] = migrated;
         }
     }
 
@@ -122,22 +132,73 @@ public sealed class NextSettingsService : ISettingsService
     /// 取某源格式的列宽布局：按该格式持久化记录建（不可用回退该格式默认宽）；
     /// 数据列 id 序列由调用方按描述符列集给出（正文列除外）。
     /// </summary>
-    public ColumnLayout LayoutFor(string format, IReadOnlyList<string> dataColumnIds)
+    public ColumnLayout LayoutFor(string format, IReadOnlyList<string> dataColumnIds, bool includeMessage = true)
     {
         ArgumentNullException.ThrowIfNull(dataColumnIds);
         var key = string.IsNullOrWhiteSpace(format) ? LogcatFormat : format;
-        double[]? stored = null;
+        Dictionary<string, double>? stored = null;
         Value.ColumnWidthsByFormat?.TryGetValue(key, out stored);
-        var normalized = ColumnLayout.NormalizeStored(stored, dataColumnIds.Count + 1);
-        var layout = new ColumnLayout(dataColumnIds, normalized);
         // 布局实例按列集缓存：同格式的拖拽宽度在会话内延续，落盘交给 SetColumnWidths
-        if (_layouts.TryGetValue(key, out var existing) && SameColumns(existing, dataColumnIds))
+        if (_layouts.TryGetValue(key, out var existing)
+            && existing.HasMessage == includeMessage
+            && SameColumns(existing, dataColumnIds))
         {
             return existing;
         }
+        var layout = new ColumnLayout(dataColumnIds, stored, includeMessage);
         _layouts[key] = layout;
         return layout;
     }
+
+    /// <summary>某源格式的被隐藏列标识（无记录时为空：调用方按描述符缺省可见列决定）。</summary>
+    public IReadOnlyList<string> HiddenColumnsFor(string format) =>
+        Value.HiddenColumnsByFormat is { } map
+        && map.TryGetValue(Key(format), out var hidden)
+            ? hidden
+            : [];
+
+    /// <summary>该源格式是否已有显隐记录（有记录时以记录为准，不再取缺省可见列）。</summary>
+    public bool HasHiddenColumns(string format) =>
+        Value.HiddenColumnsByFormat?.ContainsKey(Key(format)) == true;
+
+    /// <summary>记录某源格式的隐藏列集合并落盘（显隐变化即时持久化）。</summary>
+    public void SetHiddenColumns(string format, IEnumerable<string> hidden)
+    {
+        Value.HiddenColumnsByFormat![Key(format)] = hidden
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        Persist();
+    }
+
+    /// <summary>DLT 消息类型勾选（缺失按全勾选）。</summary>
+    public DltTypeSettings DltTypes => Value.DltTypes ??= new DltTypeSettings();
+
+    /// <summary>切换某一类消息类型的显示勾选并落盘。</summary>
+    public void SetDltType(DltMessageType type, bool enabled)
+    {
+        var settings = DltTypes;
+        switch (type)
+        {
+            case DltMessageType.Log:
+                settings.Log = enabled;
+                break;
+            case DltMessageType.AppTrace:
+                settings.AppTrace = enabled;
+                break;
+            case DltMessageType.NwTrace:
+                settings.NwTrace = enabled;
+                break;
+            default:
+                settings.Control = enabled;
+                break;
+        }
+        Persist();
+    }
+
+    /// <summary>某类消息类型当前是否勾选显示。</summary>
+    public bool IsDltTypeEnabled(DltMessageType type) => DltTypes.IsEnabled(type);
+
+    static string Key(string format) => string.IsNullOrWhiteSpace(format) ? LogcatFormat : format;
 
     static bool SameColumns(ColumnLayout layout, IReadOnlyList<string> dataColumnIds)
     {
@@ -157,13 +218,14 @@ public sealed class NextSettingsService : ISettingsService
 
     /// <summary>
     /// 记录某源格式一次列宽调整并落盘（拖拽结束 / 捕获丢失时调用，拖动过程不写盘）。
+    /// 按列标识写入（本 change D8）。
     /// </summary>
-    public void SetColumnWidths(string format, IReadOnlyList<double> widths)
+    public void SetColumnWidths(string format, IReadOnlyDictionary<string, double> widths)
     {
-        var key = string.IsNullOrWhiteSpace(format) ? LogcatFormat : format;
-        Value.ColumnWidthsByFormat?[key] = widths
-            .Select(w => Math.Round(w, MidpointRounding.AwayFromZero))
-            .ToArray();
+        Value.ColumnWidthsByFormat![Key(format)] = widths.ToDictionary(
+            pair => pair.Key,
+            pair => Math.Round(pair.Value, MidpointRounding.AwayFromZero),
+            StringComparer.Ordinal);
         Persist();
     }
 
@@ -237,6 +299,8 @@ public sealed class NextSettingsService : ISettingsService
         Theme = Value.Theme,
         RecentFiles = Value.RecentFiles,
         ColumnWidthsByFormat = Value.ColumnWidthsByFormat,
+        HiddenColumnsByFormat = Value.HiddenColumnsByFormat,
+        DltTypes = Value.DltTypes,
         FileProxy = Value.FileProxy,
         Favorites = Value.Favorites,
     });

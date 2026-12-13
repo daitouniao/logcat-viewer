@@ -59,6 +59,8 @@ export const rowSchema = z
     apid: z.union([z.null(), z.string()]).optional(),
     /** DLT 上下文标识；仅 DLT 文档的行携带，缺失为 null；上下文注册映射命中时为映射长名。 */
     ctid: z.union([z.null(), z.string()]).optional(),
+    /** DLT 时间戳（`秒.微秒`，微秒零填充六位、不做时区换算）；仅 DLT 文档的行携带，时间不可得时缺省。 */
+    timestamp: z.string().optional(),
   })
   .passthrough();
 
@@ -156,11 +158,16 @@ export const rowsToolDescription =
   'rather than null. In DLT documents rows omit "pid"/"tid"/"tag" and carry the DLT header ' +
   'fields "ecu", "session", "mcnt", "noar", "type", "subtype", "apid" and "ctid" instead — ' +
   '"session" may be 0, which is a valid id; missing segments are null (or 0 for "mcnt"/' +
-  '"noar"). Context registration mapping applies to "ctid": vendor CTXT registration frames ' +
+  '"noar"). DLT rows also carry "timestamp": the row time as "seconds.microseconds" — ' +
+  'integer seconds since the UTC epoch with microseconds zero-padded to six digits and no ' +
+  'timezone conversion — the same instant as the row\'s time text; it is absent when the ' +
+  'time is unavailable. Context registration mapping applies to "ctid": vendor CTXT registration frames ' +
   '(context id "CTXT") register (ecu, apid, short name) to the long name, and rows after the ' +
   'registration — and rows matching a persisted mapping from earlier sessions — carry the ' +
   'long name in "ctid". ' +
   'Non-DLT documents keep the logcat row shape without these eight fields. ' +
+  'Column visibility is a host concern: this server always returns every DLT field, ' +
+  'regardless of which columns the user interface hides. ' +
   'Message text longer than the server ' +
   'limit is truncated and flagged ("truncated": true with "originalLength"). To read the ' +
   'surrounding lines of a specific hit, prefer the "context" tool; to write a hit set to a ' +

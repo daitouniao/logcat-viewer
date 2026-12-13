@@ -71,6 +71,9 @@ pub struct DltMeta {
     pub has_session: Vec<bool>,
     pub mcnts: Vec<u8>,
     pub noars: Vec<u8>,
+    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；时间戳列取值（design D3/D5）。
+    pub ts_secs: Vec<u64>,
+    pub ts_micros: Vec<u32>,
 }
 
 impl Payload {

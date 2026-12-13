@@ -625,6 +625,8 @@ enum CellValue<'a> {
     Int(i64),
     UInt(u64),
     Str(&'a str),
+    /// 数值时间戳（秒, 微秒）：按 `秒.微秒` 六位零填充写出。
+    Timestamp(u64, u32),
 }
 
 fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
@@ -667,6 +669,14 @@ fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
             CellValue::Str(std::str::from_utf8(&text[start..]).unwrap_or(""))
         }
         "ecu" => option_str(row.ecu.as_deref()),
+        "timestamp" => {
+            // 与界面同形：秒.微秒（微秒六位零填充）；非 DLT 行无数值时间戳
+            if row.ts_secs == 0 && row.ts_micros == 0 {
+                CellValue::Null
+            } else {
+                CellValue::Timestamp(row.ts_secs, row.ts_micros)
+            }
+        }
         "session" => row
             .session
             .map(|value| CellValue::UInt(u64::from(value)))
@@ -686,6 +696,11 @@ fn option_str(value: Option<&str>) -> CellValue<'_> {
         Some(text) => CellValue::Str(text),
         None => CellValue::Null,
     }
+}
+
+/// 数值时间戳文本形态：`秒.微秒`，微秒六位零填充（与界面同形）。
+fn timestamp_text(secs: u64, micros: u32) -> String {
+    format!("{secs}.{micros:06}")
 }
 
 fn write_csv_header<W: Write>(writer: &mut W, columns: &[&str]) -> io::Result<()> {
@@ -712,6 +727,7 @@ fn write_csv_row<W: Write>(
             CellValue::Int(value) => write!(writer, "{value}")?,
             CellValue::UInt(value) => write!(writer, "{value}")?,
             CellValue::Str(value) => write_csv_field(writer, value)?,
+            CellValue::Timestamp(secs, micros) => write_csv_field(writer, &timestamp_text(secs, micros))?,
         }
     }
     writer.write_all(b"\n")
@@ -750,6 +766,7 @@ fn write_json_row<W: Write>(
             CellValue::Int(number) => Value::Number(number.into()),
             CellValue::UInt(number) => Value::Number(number.into()),
             CellValue::Str(text) => Value::String(text.to_string()),
+            CellValue::Timestamp(secs, micros) => Value::String(timestamp_text(secs, micros)),
         };
         object.insert((*id).to_string(), value);
     }
@@ -2007,7 +2024,7 @@ mod tests {
         let text = fs::read_to_string(&target).unwrap();
         assert_eq!(
             text.lines().next().unwrap(),
-            "time,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message"
+            "time,timestamp,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message"
         );
     }
 
@@ -2021,9 +2038,10 @@ mod tests {
             .unwrap();
         wait_events(&job);
         let expected = [
-            "time,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message".to_string(),
+            "time,timestamp,ecu,session,mcnt,noar,type,subtype,apid,ctid,level,message".to_string(),
             [
                 "2026-10-13 08:00:00.000000",
+                "1791878400.000000",
                 "MGUL",
                 "1234",
                 "77",
@@ -2038,6 +2056,7 @@ mod tests {
             .join(","),
             [
                 "2026-10-13 08:00:01.000000",
+                "1791878401.000000",
                 "MGUL",
                 "",
                 "78",
@@ -2065,6 +2084,8 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(values[0]["session"], 1234);
+        assert_eq!(values[0]["timestamp"], "1791878400.000000");
+        assert_eq!(values[1]["timestamp"], "1791878401.000000");
         assert_eq!(values[0]["mcnt"], 77);
         assert_eq!(values[0]["noar"], 1);
         assert_eq!(values[0]["type"], "log");
