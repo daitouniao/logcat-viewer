@@ -26,11 +26,11 @@
 
 | 工具 | 已具备 | 现状缺口 |
 | --- | --- | --- |
-| `info` | 服务端/协议/契约版本、能力集、传输形态 | 不含 dll 路径与来源、可加载性、页布局版本、缓存目录与占用（A8；ABI 自省现仅用于启动 stderr 诊断与能力守卫） |
+| `info` | 服务端/协议/契约版本、能力集、传输形态；**引擎运行时（可用性/ABI 版本/引擎版本/dll 路径/加载状态）与缓存目录占用已落地**（`mcp-hygiene-close-schema-info` 2026-12-13） | 无已知缺口 |
 | `list` | 打开/查看驻留文档：docId、path、rowCount、encoding、markedCount、identity、elapsedMs；显式 `encoding`（Utf8/Gbk）入参 + 能力守卫 | 输出缺 descriptor 的 format/columns/loadMode/sourcePath（manager 已取 format 但 `toDocEntry` 丢弃）；身份判断已用 headHash/tailHash（A2 残余仅元信息输出）；显式编码枚举未含 UTF-16 轴；单槽模型，无多文档（C2） |
 | `search` | count/resolve 两模式；透传 msg/tags/pids/tids/levels/minutes/crashKinds/markedOnly；anchor 就近定位 | 描述未覆盖 core 已落地的 `timeRange` 时间区间（A1）；大文件扫描进度/取消不可观察（A9） |
-| `rows` | 分页取行、命中计数、行记录崩溃摘要字段 | 运行时截断已带 `truncated`/`originalLength`，但出参 schema 未显式声明（靠 passthrough，A3） |
-| `context` | anchor 前后 ±N 行窗口；**已接 core `logcore_context` 一次读取原语**（能力守卫，不支持时分批回退） | 同 rows 的截断标记 schema 缺口 |
+| `rows` | 分页取行、命中计数、行记录崩溃摘要字段；**出参 schema 已显式声明截断字段**（同上 change） | 无已知缺口 |
+| `context` | anchor 前后 ±N 行窗口；**已接 core `logcore_context` 一次读取原语**（能力守卫，不支持时分批回退） | 无已知缺口（截断 schema 随 rows 落地） |
 | `export` | 按过滤条件或全量导出到绝对路径、overwrite 守卫、截断/字节通知 | 仅纯文本原文；core `logcore_query_export_with_options`（CSV/JSON/gzip/列选择）已导出**未绑**（C3）；采集查询导出被 core 拒绝 |
 | `marks` | mark/unmark/clear/next/prev，单行操作 | 无区间/按条件批量标记，无全量标记清单返回（A4） |
 | `crashes` / `summarize` | 崩溃清单 + 分组计数；四维分布 Top N（引擎原语，先筛后聚合） | 已落地（`mcp-crash-stats` 归档），无已知缺口 |
@@ -43,12 +43,12 @@
 | --- | --- | --- | --- | --- |
 | A1 | 过滤面补 `timeRange` 维度：`search`/`rows`/`export` 描述与透传补时间区间条件 | 「某时间段内的崩溃」可直接下推查询 | 小 | core `time_range` 已落地（`logcore-time-range-filter` 归档）；`logFilterSchema` 为 `record<string,unknown>` 原样透传，主要补描述与取值域校验 |
 | A2 | `list` 输出补 descriptor 元信息：format / columns / loadMode / sourcePath | 模型知道「这是什么格式、有哪些列」 | 小 | 复用 `get_descriptor` 既有绑定；身份判断 headHash/tailHash 已落地，本项只剩元信息输出 |
-| A3 | `rows`/`context` 输出 schema 显式声明 `truncated` / `originalLength` | 从 schema 直接知道正文可能截断，不必从描述猜 | 小 | 现截断逻辑在 `truncateRow`，出参未带标记 |
+| ~~A3~~ | ~~`rows`/`context` 输出 schema 显式声明 `truncated` / `originalLength`~~ | **已落地**（`mcp-hygiene-close-schema-info` 2026-12-13） | — | 无后续项 |
 | A4 | `marks` 批量能力：区间批量 mark/unmark、按条件批量标记、全量标记清单 | 「标记所有崩溃行」一次调用；当前只能逐行 | 小-中 | core `mark`/`unmark`/`mark_bits` 原语已具备 |
-| A5 | 新增 `close` 工具：主动释放驻留文档与句柄 | 长会话可主动释放内存，不必「打开新文件腾退旧槽」 | 小 | manager 已有 `closeAndFree` 通道，缺对外工具面 |
+| ~~A5~~ | ~~新增 `close` 工具：主动释放驻留文档与句柄~~ | **已落地**（同上；幂等空态、打开互斥排队、导出作业不受扰、标记落盘 best-effort 披露） | — | 无后续项 |
 | A6 | 错误映射残余收尾：`osError` 按数字处理、补 `DLT_DECODE_FAILED=21`、合并 manager 与 `codes.ts` 两套映射 | IO/DLT 失败能看到具体 OS 错误与字段，AI 可自行纠正参数 | 小 | `field` 归属已由 `mcp-error-field-mapping` 覆盖；本项只做残余 |
 | A7 | `export` 描述修正：厘清「rows 截断超长消息、export 写原文」的口径，补 >2000 字符长行对照用例 | 避免模型误以为导出与 rows 逐字节一致 | 小 | 纯描述与测试 |
-| A8 | 新增/增强 health 自述：dll 路径与来源、可加载性、页布局版本、缓存目录与占用 | 区分「工具没注册」「dll 没找到」「版本不匹配」，替代一句 `TOOL_ENGINE_UNAVAILABLE` | 小 | 可并入 `info` 或单立 `health` 工具 |
+| ~~A8~~ | ~~新增/增强 health 自述~~ | **已落地**（并入 `info`：available/abiVersion/engineVersion/dllPath/loaded + cache path/bytes/available；abiVersion 即布局版本标识，不单立 health） | — | 无后续项 |
 | A9 | 大文件扫描的进度通知与取消可观察（宿主侧） | 不再「静默卡住」；AI 可主动放弃 | 中 | 宿主进度通道；真中断扫描需 core 配合（见 C 类关联） |
 | A10 | 会话可靠性：worker 崩溃恢复 + 请求超时；并发请求代次守卫 | worker 退出后数据面不永久不可用；并发 `list`/`rows`/`export` 不关闭旧槽 | 中 | 现无并发测试与超时 |
 | A11 | 结构化 stderr 诊断日志（级别/开关：dll 路径、缓存、打开耗时、错误码、worker 生命周期） | 排障从「一行 starting」变成可定位 | 小 | — |

@@ -54,6 +54,10 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
     case 'closeAndFree':
       binding.closeAndFree(a['slot'] as SlotId);
       return null;
+    case 'abiInfo':
+      // 自述用：仅读取已加载绑定的自省结果；binding 为 null 时上方统一抛
+      // 不可用（不拉起加载，spec：info 自述不得触发引擎加载）。
+      return binding.abiInfo();
     case 'cancelAndFree':
       binding.cancelAndFree(a['slot'] as SlotId);
       return null;

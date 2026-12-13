@@ -208,6 +208,26 @@ export class DocumentManager {
     return this.metaOf(doc);
   }
 
+  /**
+   * 主动关闭驻留文档（close 工具编排，design D1）：入打开互斥队列串行——
+   * 装载进行中调用时排队到装载完成后执行，不取消进行中的打开；无驻留文档
+   * 幂等返回「未释放」。引擎不卸载（懒加载语义不受影响），服务端继续可用。
+   * 引擎 close 内标记侧车同步落盘（best-effort，失败无宿主可见结果）。
+   */
+  async closeResident(): Promise<{ closed: boolean }> {
+    const task = this.openQueue.then(() => this.closeInner());
+    this.openQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  private async closeInner(): Promise<{ closed: boolean }> {
+    const doc = this.resident;
+    this.resident = null;
+    if (doc === null) return { closed: false };
+    await this.engine.call('closeAndFree', { slot: doc.slot }).catch(() => undefined);
+    return { closed: true };
+  }
+
   /** 打开（或复用/重建）文档并返回元信息；打开互斥下串行执行。 */
   async open(path: string, ctx: OpenContext = {}): Promise<DocMeta> {
     const task = this.openQueue.then(() => this.openInner(path, ctx));

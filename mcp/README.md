@@ -2,7 +2,13 @@
 
 logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `TOOL_` 错误码族）、
 自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export` / `marks` /
-`crashes` / `summarize`）。
+`crashes` / `summarize` / `close`）。
+
+`info` 自述除身份五项（服务端版本、协议版本、契约版本、能力集、传输形态）外，
+还含引擎运行时信息（可用性、ABI 版本、引擎版本、引擎库路径与加载状态）与缓存
+目录占用（路径与字节数）；调用不触发引擎加载，也不修改缓存。`close` 主动释放
+驻留文档（幂等：无文档时 `closed:false` 成功返回；进行中的导出作业不受影响；
+关闭时标记侧车同步落盘，失败 best-effort）。
 
 ## 缓存与配置落位
 

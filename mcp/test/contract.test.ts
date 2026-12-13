@@ -138,8 +138,8 @@ describe('契约常量', () => {
     assert.match(CONTRACT_VERSION, /^\d+\.\d+\.\d+$/);
   });
 
-  it('契约版本随出参模式放宽递增至 0.4.0', () => {
-    assert.equal(CONTRACT_VERSION, '0.4.0');
+  it('契约版本随 close 工具与声明面扩展递增至 0.5.0', () => {
+    assert.equal(CONTRACT_VERSION, '0.5.0');
   });
 
   it('传输形态标识为标准输入输出', () => {
@@ -178,6 +178,7 @@ describe('错误信封纳入出参模式', () => {
 
   it('全部工具出参模式均接受错误信封（单点组合的清单核对）', async () => {
     const { contextOutputSchema } = await import('../src/tools/context.js');
+    const { closeOutputSchema } = await import('../src/tools/close.js');
     const { crashesOutputSchema } = await import('../src/tools/crashes.js');
     const { exportOutputSchema } = await import('../src/tools/export.js');
     const { infoOutputSchema } = await import('../src/tools/info.js');
@@ -190,6 +191,7 @@ describe('错误信封纳入出参模式', () => {
     const envelope = { error: { code: 'TOOL_DOC_NOT_FOUND', message: 'no doc' } };
     const schemas: Array<[string, z.ZodType]> = [
       ['context', contextOutputSchema],
+      ['close', closeOutputSchema],
       ['crashes', crashesOutputSchema],
       ['export', exportOutputSchema],
       ['info', infoOutputSchema],

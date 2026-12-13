@@ -28,6 +28,7 @@ import { withErrorEnvelope } from '../src/contract.js';
 import { createServer, createServerWithTools } from '../src/server.js';
 import { contextInputSchema } from '../src/tools/context.js';
 import { contextOutputSchema } from '../src/tools/context.js';
+import { closeInputSchema, closeOutputSchema } from '../src/tools/close.js';
 import { crashesInputSchema, crashesOutputSchema } from '../src/tools/crashes.js';
 import { exportInputSchema, exportOutputSchema } from '../src/tools/export.js';
 import { infoInputSchema, infoOutputSchema } from '../src/tools/info.js';
@@ -65,6 +66,7 @@ const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e r
 
 /** 已注册工具名（按工具集合，不锁死顺序）。 */
 const REGISTERED_TOOLS = [
+  'close',
   'context',
   'crashes',
   'export',
@@ -78,6 +80,7 @@ const REGISTERED_TOOLS = [
 
 /** 工具名 → 其声明的出参模式（用于「列举与声明同源」的核对）。 */
 const DECLARED_OUTPUT_SCHEMAS: Record<string, z.ZodType> = {
+  close: closeOutputSchema,
   context: contextOutputSchema,
   crashes: crashesOutputSchema,
   export: exportOutputSchema,

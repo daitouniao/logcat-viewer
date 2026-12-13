@@ -16,8 +16,11 @@ import { z } from 'zod';
  * 0.4.0：各工具出参模式由「仅成功形状」放宽为「成功形状或错误信封」的任一
  * 匹配，错误结果的结构化内容自此符合声明模式（向后兼容的增量；见 change
  * `mcp-blackbox-alignment`）。
+ * 0.5.0：新增 `close` 工具、rows/context 行级出参模式显式声明截断字段、
+ * `info` 增补引擎运行时与缓存目录占用自述（向后兼容的增量；见 change
+ * `mcp-hygiene-close-schema-info`）。
  */
-export const CONTRACT_VERSION = '0.4.0';
+export const CONTRACT_VERSION = '0.5.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';

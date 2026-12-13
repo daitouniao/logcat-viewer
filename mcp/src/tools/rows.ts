@@ -26,6 +26,10 @@ export const rowSchema = z
     /** logcat 专属；DLT 文档省略。 */
     tag: z.union([z.null(), z.string()]).optional(),
     text: z.string(),
+    /** 该行消息是否因超过服务端截断上限被截断；仅截断行携带（truncateRow 口径）。 */
+    truncated: z.literal(true).optional(),
+    /** 截断前的原始文本长度（字符数）；仅截断行携带。 */
+    originalLength: z.number().int().positive().optional(),
     /** 该行在当前文档中的标记状态（含文档打开时从侧车恢复的标记）。 */
     marked: z.boolean(),
     /**

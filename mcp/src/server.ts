@@ -19,6 +19,7 @@ import { ToolError } from './tool-error.js';
 import type { ToolContext } from './tool-context.js';
 import {
   buildInfoOutput,
+  cacheDirUsage,
   infoInputSchema,
   infoOutputSchema,
   infoToolDescription,
@@ -32,6 +33,8 @@ import { createExportTool } from './tools/export.js';
 import { createMarksTool } from './tools/marks.js';
 import { createCrashesTool } from './tools/crashes.js';
 import { createSummarizeTool } from './tools/summarize.js';
+import { createCloseTool } from './tools/close.js';
+import { UNAVAILABLE_ENGINE_INFO } from './tools/info.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
 export const SERVER_NAME = 'logcat-mcp';
@@ -69,20 +72,43 @@ export interface ServerOptions {
   includeDataTools?: boolean;
 }
 
+/** info 工具的运行时自述来源：引擎门面与缓存目录；纯壳层时为 null。 */
+interface InfoRuntimeSource {
+  engine: LogcoreEngine | null;
+  cacheDir: string | null;
+}
+
 /** 构造自述工具：产出需要读到协商后的协议版本与已声明的能力集，故持有 server 引用。 */
-function createInfoTool(server: Server, serverVersion: string): ToolDefinition {
+function createInfoTool(
+  server: Server,
+  serverVersion: string,
+  runtime: InfoRuntimeSource = { engine: null, cacheDir: null },
+): ToolDefinition {
   return {
     name: 'info',
     title: infoToolTitle,
     description: infoToolDescription,
     inputSchema: infoInputSchema,
     outputSchema: withErrorEnvelope(infoOutputSchema),
-    handle: () =>
-      buildInfoOutput({
+    handle: async () => {
+      // 引擎自述不得触发加载：runtimeInfo 是纯解析面（spec 场景「自述不触发
+      // 引擎加载」）；纯壳层服务端无存储根，引擎与缓存均如实降级。
+      const engineInfo =
+        runtime.engine !== null
+          ? await runtime.engine.runtimeInfo()
+          : UNAVAILABLE_ENGINE_INFO;
+      const cache =
+        runtime.cacheDir !== null
+          ? await cacheDirUsage(runtime.cacheDir)
+          : { path: '', bytes: null, available: false };
+      return buildInfoOutput({
         serverVersion,
         protocolVersion: server.getNegotiatedProtocolVersion() ?? '',
         capabilities: server.getCapabilities() as Record<string, unknown>,
-      }),
+        engine: engineInfo,
+        cache,
+      });
+    },
   };
 }
 /** 协议要求的工具输入模式形状：对象的 JSON Schema。 */
@@ -286,9 +312,7 @@ export function createAppServer(options: ServerOptions): AppServer {
   let dispose: () => Promise<void> = async () => {};
   const server = createServerWithTools((srv) => {
     const tools: ToolDefinition[] = [];
-    if (options.includeInfoTool !== false) {
-      tools.push(createInfoTool(srv, options.serverVersion));
-    }
+    let runtime: InfoRuntimeSource = { engine: null, cacheDir: null };
     if (options.includeDataTools !== false) {
       const roots = resolveStorageRootsDetailed();
       for (const diagnostic of roots.diagnostics) {
@@ -310,16 +334,21 @@ export function createAppServer(options: ServerOptions): AppServer {
         () => readFileProxySettings(roots.configDir, roots.config),
       );
       dispose = () => manager.dispose();
+      runtime = { engine, cacheDir: roots.cacheDir };
       tools.push(
         createListTool(manager),
         createSearchTool(manager),
         createRowsTool(manager),
         createContextTool(manager),
+        createCloseTool(manager),
         createExportTool(manager),
         createMarksTool(manager),
         createCrashesTool(manager),
         createSummarizeTool(manager),
       );
+    }
+    if (options.includeInfoTool !== false) {
+      tools.push(createInfoTool(srv, options.serverVersion, runtime));
     }
     return tools;
   }, options);

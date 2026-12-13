@@ -65,7 +65,7 @@ describe('工具注册与列举', () => {
 
     assert.deepEqual(
       tools.map((tool) => tool?.name).sort(),
-      ['context', 'crashes', 'export', 'info', 'list', 'marks', 'rows', 'search', 'summarize'],
+      ['close', 'context', 'crashes', 'export', 'info', 'list', 'marks', 'rows', 'search', 'summarize'],
     );
     const tool = tools.find((candidate) => candidate?.name === 'info');
     assert.equal(typeof tool?.title, 'string');
@@ -254,7 +254,7 @@ describe('未握手即调用工具', () => {
 });
 
 describe('自述工具', () => {
-  it('产出服务端版本、协议版本、契约版本、能力集与传输形态五项', async () => {
+  it('产出身份五项加引擎运行时与缓存目录自述', async () => {
     const server = createServer({ serverVersion: '0.0.0-test' });
     const client = await RawClient.connect(server);
     const handshake = await client.initialize();
@@ -269,14 +269,29 @@ describe('自述工具', () => {
     assert.notEqual(result.isError, true);
     const output = result.structuredContent;
     assert.deepEqual(Object.keys(output).sort(), [
+      'cache',
       'capabilities',
       'contractVersion',
+      'engine',
       'protocolVersion',
       'serverVersion',
       'transport',
     ]);
+    // 引擎与缓存自述的形状契约（字段集固定；取值随环境）。
+    assert.deepEqual(Object.keys(output['engine'] as object).sort(), [
+      'abiVersion',
+      'available',
+      'dllPath',
+      'engineVersion',
+      'loaded',
+    ]);
+    assert.deepEqual(Object.keys(output['cache'] as object).sort(), [
+      'available',
+      'bytes',
+      'path',
+    ]);
     assert.equal(output.serverVersion, '0.0.0-test');
-    assert.equal(output.contractVersion, '0.4.0');
+    assert.equal(output.contractVersion, '0.5.0');
     assert.equal(output.transport, 'stdio');
     assert.equal(
       output.protocolVersion,

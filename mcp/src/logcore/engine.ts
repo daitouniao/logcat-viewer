@@ -11,7 +11,22 @@ import { dirname, join } from 'node:path';
 
 import { ToolError } from '../tool-error.js';
 import { ToolErrorCode } from '../contract.js';
+import { resolveDllPath } from './discovery.js';
 import type { MaintainStats } from './binding.js';
+
+/** 引擎运行时自述（info 工具 engine 字段的载荷；design D3）。 */
+export interface EngineRuntimeInfo {
+  /** 引擎库路径解析成功（不含 abi 自省可用性；abi 字段可另行缺省）。 */
+  available: boolean;
+  /** ABI 版本；未加载或自省不可用时为 null。 */
+  abiVersion: number | null;
+  /** 引擎版本；未加载或自省不可用时为 null。 */
+  engineVersion: string | null;
+  /** 引擎库路径解析结果；解析失败为 null。 */
+  dllPath: string | null;
+  /** 引擎库当前是否已加载（info 调用自身 MUST NOT 触发加载）。 */
+  loaded: boolean;
+}
 
 interface PendingRequest {
   resolve(value: unknown): void;
@@ -222,6 +237,37 @@ export class LogcoreEngine {
   }
 
   /** 引擎是否可用（只探测一次，结果缓存）。 */
+  /**
+   * 引擎运行时自述（info 工具用）：不触发引擎加载（spec：info 自述不得加载
+   * 引擎）。dll 路径走发现链纯解析；abi 自省仅在引擎已加载时可取（worker 侧
+   * abiInfo 操作对未加载引擎抛不可用，不拉起加载）。
+   */
+  async runtimeInfo(): Promise<EngineRuntimeInfo> {
+    const resolution = resolveDllPath();
+    const loaded = this.availability === 'available';
+    if (resolution.path === null) {
+      return { available: false, abiVersion: null, engineVersion: null, dllPath: null, loaded: false };
+    }
+    let abi: { abiVersion: number; engineVersion: string } | null = null;
+    if (loaded) {
+      try {
+        const raw = (await this.rawCall('abiInfo', {})) as
+          | { abiVersion: number; engineVersion: string }
+          | null;
+        abi = raw;
+      } catch {
+        // 自省失败不改变自述可用性：abi 字段保持 null（旧构建无该导出）。
+      }
+    }
+    return {
+      available: true,
+      abiVersion: abi?.abiVersion ?? null,
+      engineVersion: abi?.engineVersion ?? null,
+      dllPath: resolution.path,
+      loaded,
+    };
+  }
+
   async isAvailable(): Promise<boolean> {
     try {
       await this.ensureWorker();
