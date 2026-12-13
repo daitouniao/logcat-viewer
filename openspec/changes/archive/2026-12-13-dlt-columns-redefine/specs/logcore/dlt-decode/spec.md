@@ -60,6 +60,12 @@
 - **WHEN** 解码执行
 - **THEN** 行内 ECU 字段段为 `NAV`，列池的 ECU 列同值
 
+#### Scenario: 无 WEID 时 ECU 列取存储头值
+
+- **GIVEN** 一条 htyp 未置 WEID 位、存储头 ECU 为 `MOBI` 的记录
+- **WHEN** 解码执行
+- **THEN** 行内 ECU 字段段为 `MOBI`
+
 #### Scenario: WEID 置位但值为空时回退存储头
 
 - **GIVEN** 一条 htyp 置 WEID 位、WEID 字段全零（或含不可打印字符）、存储头 ECU 为 `MOBI` 的记录
