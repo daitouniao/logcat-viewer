@@ -31,17 +31,3 @@ public static class ColumnMenuModel
             .ToArray();
     }
 }
-
-/// <summary>级别多选入口的落点（本 change D12）：级别列可见时落在该列，否则落在过滤行行首区。</summary>
-public enum LevelEntryHost
-{
-    Column,
-    StartPanel,
-}
-
-/// <summary>级别多选入口落点判定（纯逻辑）。</summary>
-public static class LevelEntryPlacement
-{
-    public static LevelEntryHost Resolve(ColumnLayout layout) =>
-        layout.IndexOf("level") >= 0 ? LevelEntryHost.Column : LevelEntryHost.StartPanel;
-}

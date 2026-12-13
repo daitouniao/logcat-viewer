@@ -103,6 +103,7 @@ public partial class MainWindow : Window
         {
             [ColumnLayout.RowColumnId] = HeaderNum,
             ["time"] = HeaderTime,
+            ["timestamp"] = HeaderTimestamp,
             ["pid"] = HeaderPid,
             ["tid"] = HeaderTid,
             ["level"] = HeaderLevel,
@@ -299,9 +300,8 @@ public partial class MainWindow : Window
         FilterStartPanel.Width = startPanelWidth;
         FilterStartPanel.MaxWidth = startPanelWidth;
         FilterStartPanel.ClipToBounds = true;
-        // 级别入口移入行首区时（级别列隐藏）再让出一份按钮宽度，避免压住「仅看标记」（本 change D12）
-        var levelInStart = LevelEntryPlacement.Resolve(_layout) == LevelEntryHost.StartPanel;
-        var reserved = StartPanelSpacing + OverlayButtonWidth + (levelInStart ? LevelButtonWidth + StartPanelSpacing : 0);
+        // 级别入口移入行首区的规则已取消（本 change D2）：行首区只为高级条件入口预留宽度
+        var reserved = StartPanelSpacing + OverlayButtonWidth;
         MarkedOnlyCheck.MaxWidth = Math.Max(0, startPanelWidth - reserved);
 
         PlaceDimensionBox(MinuteBox, "time");
@@ -335,22 +335,28 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 级别多选入口定位（本 change D12）：级别列可见时落在该列，隐藏时移到过滤行行首区
-    /// （与「仅看标记」同区），两处不并存。
+    /// 级别多选入口定位（本 change D2）：只在级别列可见时落在该列上方并按列宽铺满；
+    /// 级别列不可见时入口不呈现，行首区不设替代位置。隐藏瞬间若面板展开，按 Esc 口径放弃并收起，
+    /// 避免面板挂在隐藏控件上、又借「关闭即应用」提交一次待生效选择。
     /// </summary>
     void PlaceLevelEntry()
     {
         var placement = FilterRowLayout.PlaceFor(_layout, "level");
-        if (placement.Visible)
+        if (!placement.Visible)
         {
-            MoveChild(LevelButton, FilterRow, 1);
-            LevelButton.Width = placement.Width;
-            Avalonia.Controls.Canvas.SetLeft(LevelButton, placement.Left);
-            Avalonia.Controls.Canvas.SetTop(LevelButton, 0);
+            if (_levelOpen)
+            {
+                _levelCancel = true;
+                _levelFlyout?.Hide();
+            }
+            LevelButton.IsVisible = false;
             return;
         }
-        MoveChild(LevelButton, FilterStartPanel, 1);
-        LevelButton.Width = LevelButtonWidth;
+        LevelButton.IsVisible = true;
+        MoveChild(LevelButton, FilterRow, 1);
+        LevelButton.Width = placement.Width;
+        Avalonia.Controls.Canvas.SetLeft(LevelButton, placement.Left);
+        Avalonia.Controls.Canvas.SetTop(LevelButton, 0);
     }
 
     /// <summary>把控件移到目标面板的指定位置（已在目标面板时只调整次序之外的属性）。</summary>
@@ -370,9 +376,6 @@ public partial class MainWindow : Window
 
     /// <summary>行首区「仅看标记」与高级条件入口的间距（与 FilterStartPanel 的 Spacing 一致）。</summary>
     const double StartPanelSpacing = 4;
-
-    /// <summary>级别多选入口在行首区时的宽度（与级别列窄宽一致）。</summary>
-    const double LevelButtonWidth = 26;
 
     /// <summary>内嵌钮定位（方案甲）：右缘对齐 boxRight，纵向与输入框居中。</summary>
     void PlaceOverlayButton(Button button, double boxRight)

@@ -20,8 +20,26 @@ public class FilterDimensionAvailabilityTests
         Assert.True(layout.IndexOf("ecu") >= 0);
         Assert.True(layout.IndexOf("time") >= 0);
         Assert.True(layout.IndexOf("timestamp") >= 0);
-        // 级别列缺省隐藏：入口移到过滤行行首区，级别筛选恒可用（本 change D12）
+        // 级别列缺省隐藏：入口不呈现且级别条件随列剔除（本 change D2/D3）
         Assert.Equal(-1, layout.IndexOf("level"));
+    }
+
+    /// <summary>级别列隐藏时级别掩码被清空，其余维度不受影响（本 change D3）。</summary>
+    [Fact]
+    public void LevelMaskDroppedWhenLevelColumnHidden()
+    {
+        var inputs = new FilterInputs(
+            Message: "crash", Pid: "", Tid: "", Tag: "", Minute: "12",
+            LevelMask: FilterConditions.MaskForCode(4),
+            MarkedOnly: false,
+            Ecu: "MGUL");
+
+        var dropped = FilterConditions.DropHiddenDimensions(inputs, ["level"]);
+
+        Assert.Equal(0, dropped.LevelMask);
+        Assert.Equal("12", dropped.Minute);
+        Assert.Equal("MGUL", dropped.Ecu);
+        Assert.Equal("crash", dropped.Message);
     }
 
     /// <summary>不可用维度的输入恒空时，解析结果不含该维度条件（既有 Parse 纯函数语义）。</summary>

@@ -81,24 +81,23 @@ public class DltColumnMenuTests
     }
 }
 
-/// <summary>级别多选入口落点（本 change 任务 2.8/D12）。</summary>
-public class LevelEntryPlacementTests
+/// <summary>级别多选入口可见性（本 change D2）：只在级别列可见时呈现，不再有二选一落点。</summary>
+public class LevelEntryVisibilityTests
 {
     [Fact]
-    public void LevelVisibleStaysInColumn()
+    public void LevelVisibleShowsEntryInColumn()
     {
         var layout = new ColumnLayout(ColumnLayout.DltColumnPool[..^1]);
 
-        Assert.Equal(LevelEntryHost.Column, LevelEntryPlacement.Resolve(layout));
+        Assert.True(FilterRowLayout.PlaceFor(layout, "level").Visible);
     }
 
-    /// <summary>级别列缺省隐藏（缺省可见八列不含 level）：入口移到过滤行行首区。</summary>
+    /// <summary>级别列缺省隐藏（缺省可见八列不含 level）：入口不呈现，不设替代位置。</summary>
     [Fact]
-    public void LevelHiddenMovesToStartPanel()
+    public void LevelHiddenHidesEntry()
     {
         var layout = new ColumnLayout(ColumnLayout.DltDataColumns);
 
-        Assert.Equal(LevelEntryHost.StartPanel, LevelEntryPlacement.Resolve(layout));
         Assert.False(FilterRowLayout.PlaceFor(layout, "level").Visible);
     }
 }

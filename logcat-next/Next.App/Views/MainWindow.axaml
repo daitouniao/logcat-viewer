@@ -335,6 +335,7 @@
       <Canvas x:Name="HeaderCanvas" Height="22">
         <TextBlock x:Name="HeaderNum" Canvas.Top="4" Text="#" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderTime" Canvas.Top="4" Text="Time" Foreground="{DynamicResource Text.Muted}" />
+        <TextBlock x:Name="HeaderTimestamp" Canvas.Top="4" Text="Timestamp" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderPid" Canvas.Top="4" Text="PID" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderTid" Canvas.Top="4" Text="TID" Foreground="{DynamicResource Text.Muted}" />
         <TextBlock x:Name="HeaderLevel" Canvas.Top="4" Text="Lv" Foreground="{DynamicResource Text.Muted}" />

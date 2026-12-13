@@ -10,7 +10,7 @@
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内 933/935（余 2 条为沙箱伪失败类，见 §3.5/§3.7） |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1098 + cabi 70 = 1168 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **953** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **956** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
 | mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **378**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
@@ -313,22 +313,22 @@ TSTRUN_FAIL_FAST=1 dotnet run           # 首败即停（变异测试脚本用�
 > 两步配方：先 `find . -mindepth 1 -type f -delete` 删光文件，再
 > `find . -mindepth 1 -depth -type d -empty -delete` 删空目录。
 
-### 3.6 沙箱：Next.Tests 跑完 `dotnet test` 不退出（trx 已写出）
+### 3.6 `dotnet test` 跑完不退出（trx 已写出）
 
-**症状**：沙箱内全量跑 Next.Tests，测试本体完成、trx 完整写出，但 `dotnet test` 进程挂死不退出。
+**症状**：Next.Tests 全量跑完、摘要与 trx 已写出，但 `dotnet test` 长时间不退出；`cargo` 偶报
+`failed to remove ... logcore-test-proxy.exe（os error 5）`。
 
-**根因**：`FileProxyIntegrationTests` 派生 `logcore-test-proxy.exe`；测试代码只 Dispose 句柄
-**不杀子进程**，代理进程**设计上永不自行退出**，依赖 vstest testhost 会话收尾统一清理
-（Windows 走 Job Object 强杀）。沙箱拦这个进程树清理 → 退出路径挂死。
+**根因**：`FileProxyIntegrationTests` 派生的 `logcore-test-proxy.exe` 监听端设计上永不自行退出
+（`test_proxy` 起监听后 `join` 阻塞），生命周期原依赖 testhost 的 job 清理；该清理在某些环境
+（沙箱 / 非交互会话）不生效，代理即成为孤儿——锁住 exe，并让调用方收不到进程流收尾。
 
-**沙箱内 SOP**：
+**已修（用例侧收尾）**：`StartProxyAsync` 返回 `ProxyHandle`，`Dispose` 时
+`Kill(entireProcessTree: true)`，不再依赖 job 清理。跑完用 `Get-Process logcore-test-proxy`
+确认应为 0。
 
-1. **判「卡死」先查结果**：trx 的 `<Counters>` total 与预期一致、executed=total 即结果有效，不用重跑；
-2. 强杀 `dotnet` / `testhost` 进程树；
-3. 清理孤儿 `logcore-test-proxy`（`Get-Process logcore-test-proxy` 确认后 `Stop-Process`）；
-   该进程也会锁 exe——cargo 报 `failed to remove ... logcore-test-proxy.exe（os error 5）` 同此因。
-
-**不是仓库缺陷**，不要据沙箱现象给测试代码加杀进程逻辑——子进程生命周期交给 testhost 收尾是既有设计。
+**残留处理**：若用例在 Dispose 之前崩溃留下孤儿，手动 `Stop-Process` 清掉，并强杀
+`dotnet` / `testhost` 残留。判「卡死」先看 trx 的 `<Counters>` total 与 executed 是否一致，
+一致即结果有效，不必重跑。
 
 ### 3.7 沙箱降噪配方：`CI_CHECK_TEMP_ROOT`
 
@@ -467,7 +467,7 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | --- | --- |
 | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj` | 互操作绑定（页布局解码/查询句柄/标记/导出作业/能力自省）、真实 core 端到端、视口与选择集、命中视图供给、过滤状态与高级条件、采集控制器与跟随、装载进度与状态栏、文件代理、存储根、最近文件、双语目录键与占位符、语义 token、输入法护栏、源码接线守卫 |
 
-- **当前基线**：**953**（2026-12-13）。
+- **当前基线**：**956**（2026-12-13）。
 - **前置**：同样要求先 `cargo build`（装载层按旧查看器同一探测顺序回退到
   `logcore/target/debug/logcore.dll`，另支持 `LOGCORE_DLL` 与应用目录显式定位）。
 - 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia

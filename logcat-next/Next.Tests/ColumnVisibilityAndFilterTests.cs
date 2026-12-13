@@ -127,19 +127,19 @@ public class FilterRowVisibilityTests
         Assert.Equal(hidden.Start(hidden.IndexOf("type")), after.Left);
     }
 
-    /// <summary>级别入口在级别列隐藏时改落行首区（两处不并存）。</summary>
+    /// <summary>级别入口只在级别列可见时呈现；级别列隐藏时不设替代位置（本 change D2）。</summary>
     [Fact]
-    public void LevelEntryFallsBackToStartPanel()
+    public void LevelEntryVisibleOnlyWithLevelColumn()
     {
         var hidden = new ColumnLayout(ColumnLayout.DltDataColumns);
         var shown = new ColumnLayout(ColumnLayout.DltColumnPool[..^1]);
 
-        Assert.Equal(LevelEntryHost.StartPanel, LevelEntryPlacement.Resolve(hidden));
-        Assert.Equal(LevelEntryHost.Column, LevelEntryPlacement.Resolve(shown));
+        Assert.False(FilterRowLayout.PlaceFor(hidden, "level").Visible);
+        Assert.True(FilterRowLayout.PlaceFor(shown, "level").Visible);
     }
 }
 
-/// <summary>隐藏维度从已生效条件中剔除，级别条件例外（本 change 任务 2.5）。</summary>
+/// <summary>隐藏维度从已生效条件中剔除，级别维度同口径（本 change D3）。</summary>
 public class HiddenColumnConditionDropTests
 {
     static FilterInputs FullInputs() => new(
@@ -163,13 +163,13 @@ public class HiddenColumnConditionDropTests
         Assert.Equal("log", inputs.Type);
     }
 
-    /// <summary>级别筛选恒可用：隐藏集合含 level 也不改级别掩码与标记开关。</summary>
+    /// <summary>级别列隐藏即剔除级别条件，不再保留「无入口却仍生效」的过滤（本 change D3）。</summary>
     [Fact]
-    public void LevelConditionSurvivesHiding()
+    public void LevelConditionDroppedWhenColumnHidden()
     {
         var inputs = FilterConditions.DropHiddenDimensions(FullInputs(), ["level"]);
 
-        Assert.Equal(0x1F, inputs.LevelMask);
+        Assert.Equal(0, inputs.LevelMask);
         Assert.True(inputs.MarkedOnly);
     }
 

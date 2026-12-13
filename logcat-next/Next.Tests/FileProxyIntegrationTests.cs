@@ -42,7 +42,7 @@ public class FileProxyIntegrationTests
         }
     }
 
-    static async Task<Process> StartProxyAsync(string pipe, string serveDir)
+    static async Task<ProxyHandle> StartProxyAsync(string pipe, string serveDir)
     {
         Assert.True(File.Exists(ProxyExe), $"缺少测试代理：{ProxyExe}（先 cargo build --bin logcore-test-proxy）");
         var psi = new ProcessStartInfo(ProxyExe)
@@ -63,7 +63,34 @@ public class FileProxyIntegrationTests
             throw new InvalidOperationException(
                 $"测试代理启动失败：{await process.StandardError.ReadToEndAsync()}");
         }
-        return process;
+        return new ProxyHandle(process);
+    }
+
+    /// <summary>
+    /// 测试代理句柄：代理监听端设计上永不自行退出，用例结束必须显式收尾（杀整棵进程树）。
+    /// 不能只依赖 testhost 的 job 清理——清理不生效时孤儿代理会锁住 exe，并拖住调用方命令直到超时。
+    /// </summary>
+    sealed class ProxyHandle(Process process) : IDisposable
+    {
+        public void Dispose()
+        {
+            try
+            {
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(5_000);
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // 已退出或句柄已失效：无需处理
+            }
+            finally
+            {
+                process.Dispose();
+            }
+        }
     }
 
     static string WriteSample(string dir, string name, int rows)

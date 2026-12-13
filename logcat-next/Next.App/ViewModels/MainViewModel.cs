@@ -1269,6 +1269,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         AppStorage.Current?.SetHiddenColumns(_sourceFormat, hidden);
         _hiddenColumnIds = hidden;
         _dataColumnIds = ResolveVisibleColumns(_sourceFormat, _columnDefs);
+        // 级别维度随列剔除（本 change D3/D4）：入口消失后不得留下无入口的级别条件，
+        // 选择状态同步复位为未启用，避免重新勾选级别列时面板显示上次勾选却实际未生效。
+        if (!visible && columnId == "level")
+        {
+            LevelMask = 0;
+        }
         _filter.HiddenColumns = hidden;
         ColumnSetApplied?.Invoke(_sourceFormat, _dataColumnIds);
         ColumnVisibilityChanged?.Invoke();

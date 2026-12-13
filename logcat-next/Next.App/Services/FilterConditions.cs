@@ -516,6 +516,10 @@ public static class FilterConditions
     /// 列显隐对条件输入的作用（本 change D7）：被隐藏维度清空，已生效条件即不含该维度；
     /// 级别筛选恒在，不在本表内。
     /// </summary>
+    /// <summary>
+    /// 隐藏维度剔除（spec 按列集推导的条件输入可用性）：隐藏列对应的条件清零；
+    /// 级别维度同口径——级别列隐藏时级别掩码一并清空，不保留「无入口却仍生效」的条件（本 change D3）。
+    /// </summary>
     public static FilterInputs DropHiddenDimensions(FilterInputs inputs, IReadOnlyCollection<string> hidden)
     {
         if (hidden.Count == 0)
@@ -531,6 +535,7 @@ public static class FilterConditions
             Tid = Keep("tid", inputs.Tid),
             Tag = Keep("tag", inputs.Tag),
             Minute = Keep("time", inputs.Minute),
+            LevelMask = set.Contains("level") ? 0 : inputs.LevelMask,
             Ecu = Keep("ecu", inputs.Ecu),
             Session = Keep("session", inputs.Session),
             Mcnt = Keep("mcnt", inputs.Mcnt),

@@ -24,7 +24,7 @@ public class FilterRowColumnSetTests
         Assert.False(Place(layout, "tag").Visible);
         Assert.True(Place(layout, "time").Visible);
         Assert.True(Place(layout, "timestamp").Visible);
-        // 级别列缺省隐藏：级别入口移到过滤行行首区（本 change D12）
+        // 级别列缺省隐藏：级别入口不呈现，也不设替代位置（本 change D2）
         Assert.False(Place(layout, "level").Visible);
         foreach (var id in new[] { "ecu", "type", "subtype", "apid", "ctid" })
         {
