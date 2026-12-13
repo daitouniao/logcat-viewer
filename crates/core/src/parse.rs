@@ -1439,6 +1439,23 @@ mod tests {
     }
 
     #[test]
+    fn dlt_ctxt_longname_tag_follows_ctid() {
+        // dlt-ctxt-longname-cache spec「Tag 元数据跟随长名」：CTID 段替换为长名后，
+        // 复合 Tag 元数据与 DLT 元数据均取现值（解码产行时替换，下游自动一致）
+        let meta = parse_line(
+            b"2026-10-13 08:00:00.000000 [MOBI] [-] [1] [1] [SENS] [na::base::log::LogContentQueue] [log] [info] body",
+        );
+        assert_eq!(
+            meta.tag.as_deref(),
+            Some("SENS/na::base::log::LogContentQueue"),
+            "复合 Tag 为应用标识与长名的复合"
+        );
+        let dlt = meta.dlt.expect("规范行应带 DLT 元数据");
+        assert_eq!(dlt.ctid, "na::base::log::LogContentQueue");
+        assert_eq!(dlt.apid, "SENS");
+    }
+
+    #[test]
     fn dlt_line_meta_no_ueh() {
         let meta = parse_line(
             b"2026-10-13 08:00:00.000000 [MGUL] [-] [77] [0] [-] [-] [-] [-] aa bb",

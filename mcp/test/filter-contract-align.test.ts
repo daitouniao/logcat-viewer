@@ -214,6 +214,13 @@ describe('描述披露：取值域与文档标识语义', () => {
     assert.match(searchToolDescription, /composite "APID\/CTID"/);
   });
 
+  it('rows 披露 CTID 列的上下文注册映射语义（dlt-ctxt-longname-cache）', () => {
+    assert.match(rowsToolDescription, /Context registration mapping applies to "ctid"/);
+    assert.match(rowsToolDescription, /context id "CTXT"/);
+    assert.match(rowsToolDescription, /\(ecu, apid, short name\) to the long name/);
+    assert.match(rowsToolDescription, /persisted mapping from earlier sessions/);
+  });
+
   it('search 披露 timeRange 按存储时间填写、不做时区换算（DLT 与文件名时区差异）', () => {
     assert.match(searchToolDescription, /no timezone conversion/);
     assert.match(searchToolDescription, /stored-time form/);

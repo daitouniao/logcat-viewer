@@ -2548,6 +2548,18 @@ fn compressed_load_core(
         None
     };
     let mut decoder = DltDecoder::new();
+    if let Some(dir) = inner
+        .lock()
+        .unwrap()
+        .request
+        .options
+        .sidecar
+        .as_ref()
+        .map(|c| c.dir.clone())
+    {
+        // 持久长短名缓存（dlt-ctxt-longname-cache design D4）：gzip+DLT 直解同口径
+        decoder.set_cache_dir(&dir);
+    }
     let mut decode_lines: Vec<String> = Vec::new();
     let mut decode_rows: u64 = 0;
     let mut progress_out: u64 = 0;
@@ -2657,6 +2669,8 @@ fn compressed_load_core(
                 desc.warnings = build_warnings(&stats, &recorder);
             }
         }
+        // 解码阶段成功完成：合并写回持久长短名映射（design D5；取消 / 失败不写回）
+        decoder.persist_ctxt_cache();
         // 直解产物即规范文本产物：装载 src = zsrc
         return load_compressed_text(
             inner,
@@ -2958,7 +2972,20 @@ fn load_decode(
     let mut recorder = DiagRecorder::new(snap_len);
     // 诊断文件 best-effort（design D1/D2）：创建失败不影响解码，事件仅入分桶
     let mut diag = create_diag_file(&temp_dir, decode_src);
+    // 持久长短名缓存（dlt-ctxt-longname-cache design D4）：宿主打开配置的缓存目录
+    // 由内核托管固定名映射文件，宿主零接线；未提供目录时纯会话内映射。
+    let cache_dir = inner
+        .lock()
+        .unwrap()
+        .request
+        .options
+        .sidecar
+        .as_ref()
+        .map(|c| c.dir.clone());
     let mut decoder = DltDecoder::new();
+    if let Some(dir) = &cache_dir {
+        decoder.set_cache_dir(dir);
+    }
     let mut writer = std::io::BufWriter::new(out);
     let mut lines: Vec<String> = Vec::new();
     let mut buf = vec![0u8; DECODE_BLOCK_BYTES];
@@ -3034,7 +3061,11 @@ fn load_decode(
     );
     drop(writer);
     let stats = match result {
-        Ok(stats) => stats,
+        Ok(stats) => {
+            // 解码阶段成功完成：合并写回持久长短名映射（design D5；取消 / 失败不写回）
+            decoder.persist_ctxt_cache();
+            stats
+        }
         Err(e) => return Err(e),
     };
 

@@ -4,6 +4,7 @@
 //! 确定，长度不可信或层序校验失败时从下一个存储头魔数重新对齐（D11），并如实累计
 //! 损坏 / 超长跳过计数（design D7 的两码）。产出规范文本行（design §规范文本形态）。
 
+use crate::format::dlt::ctxt::CtxtState;
 use crate::format::DLT_MAGIC;
 
 /// 单条记录长度上限（design D16，编译期常量 1 MiB，不进配置快照）。
@@ -223,6 +224,8 @@ pub struct DltDecoder {
     buf: Vec<u8>,
     stats: DecodeStats,
     base: u64,
+    /// 上下文注册长短名缓存（dlt-ctxt-longname-cache，design D2–D5）。
+    ctxt: CtxtState,
 }
 
 impl DltDecoder {
@@ -231,7 +234,24 @@ impl DltDecoder {
             buf: Vec::new(),
             stats: DecodeStats::default(),
             base: 0,
+            ctxt: CtxtState::new(),
         }
+    }
+
+    /// 绑定宿主缓存目录并加载持久长短名映射（design D4：打开源时由调用方接线）。
+    pub fn set_cache_dir(&mut self, dir: &std::path::Path) {
+        self.ctxt.set_cache_dir(dir);
+    }
+
+    /// 合并写回持久长短名映射（design D5：仅解码阶段成功完成时调用；取消 / 失败
+    /// MUST NOT 调用）。写失败静默忽略（缓存非解码产物，MUST NOT 影响解码结果）。
+    pub fn persist_ctxt_cache(&self) {
+        let _ = self.ctxt.persist();
+    }
+
+    /// 本次待写回条目数（测试断言用）。
+    pub fn ctxt_pending_len(&self) -> usize {
+        self.ctxt.pending_len()
     }
 
     pub fn feed(&mut self, chunk: &[u8], out: &mut Vec<String>, diag: &mut DiagRecorder) {
@@ -308,7 +328,7 @@ impl DltDecoder {
                 }
                 return;
             }
-            match decode_record(&self.buf[..need], diag.snap_detail()) {
+            match decode_record(&self.buf[..need], diag.snap_detail(), &mut self.ctxt) {
                 Ok(line) => {
                     self.advance(need);
                     out.push(line);
@@ -409,8 +429,9 @@ fn payload_snapshot(rec: &[u8], start: usize, snap: Option<usize>) -> Option<Str
 }
 
 /// 解析一条完整记录（存储头 + 标准头 + extra + UEH + payload）为规范文本行。
-/// 层序校验失败返回细分原因（调用方按损坏 resync）。
-fn decode_record(rec: &[u8], snap: Option<usize>) -> Result<String, RecFail> {
+/// 层序校验失败返回细分原因（调用方按损坏 resync）；`ctxt` 为上下文注册长短名
+/// 缓存（注册识别在此产行时点进行，design D1/D2/D3/D7）。
+fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Result<String, RecFail> {
     if rec.len() < STORAGE_HEADER_BYTES + STD_HEADER_BYTES {
         return Err(RecFail {
             reason: FailReason::Layer,
@@ -495,6 +516,8 @@ fn decode_record(rec: &[u8], snap: Option<usize>) -> Result<String, RecFail> {
         payload_hex: payload_snapshot(rec, ueh_end, snap),
     };
 
+    // CTID 段现值：命中替换点在下方 verbose 分支（design D1），其余分支保持原值
+    let mut ctid_out = ctid.clone();
     let message = if !has_ueh {
         hex_string(payload)
     } else if mstp == 3 {
@@ -506,8 +529,29 @@ fn decode_record(rec: &[u8], snap: Option<usize>) -> Result<String, RecFail> {
         format!("[{}] {}", service_name(sid), hex_string(&payload[4..]))
     } else if verb {
         let mut params = Vec::new();
-        if let Err(reason) = parse_verbose_params(payload, noar, msbf, &mut params) {
+        let mut types = Vec::new();
+        if let Err(reason) = parse_verbose_params(payload, noar, msbf, &mut params, &mut types) {
             return Err(fail(reason));
+        }
+        // 上下文注册帧识别（design D2）：日志类 verbose + ctid `CTXT` + 前两参数均
+        // 为 STRG。长名取第一参数、短名取第二参数，空名或含空白字符不注册（规范行
+        // 字段段以空白分隔，含空白长名会拆碎字段段），形状不符照常产出不判损坏。
+        let is_register = mstp == 0
+            && ctid == "CTXT"
+            && types.len() >= 2
+            && types[0] & 0x200 != 0
+            && types[1] & 0x200 != 0;
+        if is_register {
+            let (long, short) = (&params[0], &params[1]);
+            if registrable_name(long) && registrable_name(short) {
+                ctxt.register(&ecu, &apid, short, long);
+            }
+        } else if !ctid.is_empty() && !ctxt.map_is_empty() {
+            // 命中替换（design D1/D3）：注册帧自身保持 `CTXT` 原值（design D7）；
+            // 未命中保持原值，MUST NOT 产生诊断事件。
+            if let Some(long) = ctxt.lookup(&ecu, &apid, &ctid) {
+                ctid_out = long.to_string();
+            }
         }
         params.join(" ")
     } else {
@@ -520,7 +564,8 @@ fn decode_record(rec: &[u8], snap: Option<usize>) -> Result<String, RecFail> {
     };
 
     Ok(format_line(
-        seconds, micros, &ecu, session, mcnt, noar, &apid, &ctid, mstp, mtin, &message, has_ueh,
+        seconds, micros, &ecu, session, mcnt, noar, &apid, &ctid_out, mstp, mtin, &message,
+        has_ueh,
     ))
 }
 
@@ -549,8 +594,16 @@ fn extra_bytes(htyp: u8) -> usize {
 /// `ParamType` 无基本类型位命中（含仅辅助位置位与 FIXP 单独置位）、`ParamTyle`
 /// TYLE 宽度声明非法、`ParamShort` 参数数据或附加字段字节不足、`ParamNoar`
 /// Noar 声明个数超出 payload 实际可解析参数个数（判据：下一参数的类型信息
-/// 字段已读不到——声明个数超出 payload 可容纳参数个数）。
-fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<String>) -> Result<(), FailReason> {
+/// 字段已读不到——声明个数超出 payload 可容纳参数个数）。每解析出一个参数，
+/// `out` 追加文本、`types` 追加该参数的 TypeInfo 原值（dlt-ctxt-longname-cache
+/// 任务 2.1：注册识别需按类型标记判 STRG）。
+fn parse_verbose_params(
+    payload: &[u8],
+    noar: u8,
+    msbf: bool,
+    out: &mut Vec<String>,
+    types: &mut Vec<u32>,
+) -> Result<(), FailReason> {
     let mut rest = payload;
     for _ in 0..noar {
         if rest.len() < 4 {
@@ -559,6 +612,7 @@ fn parse_verbose_params(payload: &[u8], noar: u8, msbf: bool, out: &mut Vec<Stri
         }
         let ti = read_u32(rest, msbf);
         rest = &rest[4..];
+        types.push(ti);
 
         // 官方 AUTOSAR TypeInfo 位标志（dlt_protocol.h）：BOOL=0x10 SINT=0x20 UINT=0x40
         // FLOA=0x80 STRG=0x200 RAWD=0x400 TRAI=0x2000；定长类型数据宽度在 TYPE 低四位
@@ -812,9 +866,14 @@ pub fn hex_string(bytes: &[u8]) -> String {
     s
 }
 
+/// 注册可用名称（design D2）：非空且不含空白字符——规范行字段段以空白分隔，
+/// 含空白的长名会拆碎字段段，拒绝注册保行形态完整。
+fn registrable_name(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(char::is_whitespace)
+}
+
 /// char[4] 名称（apid/ctid/ecu）：截到首个 NUL，去尾空白；全空返回空串。
-fn trim_name(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+fn trim_name(b: &[u8]) -> String {    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     let s = &b[..end];
     let stop = s.iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
     String::from_utf8_lossy(&s[..stop]).into_owned()

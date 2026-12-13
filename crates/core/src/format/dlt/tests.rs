@@ -5,6 +5,8 @@ use super::{
     composite_tag, subtype_level, DecodeStats, DiagRecorder, DltDecoder, FailReason,
     MAX_RECORD_BYTES,
 };
+use crate::format::dlt::ctxt::CTXT_CACHE_FILE;
+use crate::sidecar::tests::temp_dir;
 
 /// 全文件解码（无诊断断言需求）：生成字节流 → 解码器两块推进 → 行集合与统计。
 fn decode_all(bytes: &[u8], chunk: usize) -> (Vec<String>, DecodeStats) {
@@ -768,4 +770,323 @@ fn diag_control_len_and_nonverbose_len_reasons() {
         Some((4u8 << 5, 0, "TAPP", "TCTX")), &[0x01, 0x02]);
     let (_, _, diag) = decode_diag(&nv, 0, 256);
     assert_eq!(diag.bucket(FailReason::NonVerboseLen), (1, 0));
+}
+
+// ── dlt-ctxt-longname-cache：上下文注册识别、长短名替换与持久缓存 ──
+
+/// 真实样本 CTXT 帧（testdata/mobi-sens-queue.dlt 快照字面量，样本不入库）：
+/// 记录 1（122 B）注册帧：ECU=MOBI APID=SENS CTID=CTXT noar=6，htyp=0x15
+/// （UEH+WEID+WTMS），参数 STRG 长名(30 B) + STRG 短名 CGMF + SINT32 + STRG ".*"
+/// + UINT32 + RAWD(8 B)。
+const REC_REG: &[u8] = &[
+    0x44, 0x4C, 0x54, 0x01, 0x5D, 0x28, 0x0E, 0x6B,
+    0x38, 0x20, 0x07, 0x00, 0x4D, 0x4F, 0x42, 0x49,
+    0x15, 0x00, 0x00, 0x6A, 0x4E, 0x41, 0x56, 0x00,
+    0x26, 0xE1, 0xF9, 0x62, 0x41, 0x06, 0x53, 0x45,
+    0x4E, 0x53, 0x43, 0x54, 0x58, 0x54, 0x00, 0x02,
+    0x00, 0x00, 0x1E, 0x00, 0x6E, 0x61, 0x3A, 0x3A,
+    0x62, 0x61, 0x73, 0x65, 0x3A, 0x3A, 0x6C, 0x6F,
+    0x67, 0x3A, 0x3A, 0x4C, 0x6F, 0x67, 0x43, 0x6F,
+    0x6E, 0x74, 0x65, 0x6E, 0x74, 0x51, 0x75, 0x65,
+    0x75, 0x65, 0x00, 0x02, 0x00, 0x00, 0x04, 0x00,
+    0x43, 0x47, 0x4D, 0x46, 0x23, 0x00, 0x00, 0x00,
+    0x0F, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+    0x02, 0x00, 0x2E, 0x2A, 0x43, 0x00, 0x00, 0x00,
+    0x38, 0x42, 0xC3, 0xE0, 0x00, 0x04, 0x00, 0x00,
+    0x08, 0x00, 0x08, 0xEF, 0x84, 0x01, 0x10, 0x93,
+    0x85, 0x01,
+];
+
+/// 记录 2（88 B）使用帧：同 ECU/APID，CTID=CGMF（短名命中），noar=3，
+/// 参数 STRG "Queue saved:529 lost:0" + UINT32 + RAWD(8 B)。
+const REC_USE: &[u8] = &[
+    0x44, 0x4C, 0x54, 0x01, 0x5D, 0x28, 0x0E, 0x6B,
+    0x20, 0x24, 0x07, 0x00, 0x4D, 0x4F, 0x42, 0x49,
+    0x15, 0x01, 0x00, 0x48, 0x4E, 0x41, 0x56, 0x00,
+    0x26, 0xE1, 0xF9, 0x8E, 0x51, 0x03, 0x53, 0x45,
+    0x4E, 0x53, 0x43, 0x47, 0x4D, 0x46, 0x00, 0x02,
+    0x00, 0x00, 0x16, 0x00, 0x51, 0x75, 0x65, 0x75,
+    0x65, 0x20, 0x73, 0x61, 0x76, 0x65, 0x64, 0x3A,
+    0x35, 0x32, 0x39, 0x20, 0x6C, 0x6F, 0x73, 0x74,
+    0x3A, 0x30, 0x43, 0x00, 0x00, 0x00, 0x38, 0x42,
+    0xC3, 0xE0, 0x00, 0x04, 0x00, 0x00, 0x08, 0x00,
+    0x08, 0xEF, 0x84, 0x01, 0x10, 0x93, 0x85, 0x01,
+];
+
+/// 提取规范行 CTID 段（八段字段段以 "] [" 分隔，第 6 段为 CTID）。
+fn ctid_seg(line: &str) -> &str {
+    let segs: Vec<&str> = line.split("] [").collect();
+    assert!(segs.len() >= 8, "八段字段段：{line}");
+    segs[5]
+}
+
+/// CTXT 注册帧便捷构造（gen 口径）：长名 + 短名两个 STRG 参数，日志类 verbose。
+fn ctxt_reg_frame(long: &str, short: &str) -> Vec<u8> {
+    let mut params = gen::str_param(long, false);
+    params.extend(gen::str_param(short, false));
+    gen::log_record(100, 1, 7, 0, 4, true, "SENS", "CTXT", &params, 2)
+}
+
+/// 短名使用帧便捷构造：日志类 verbose 单 STRG 参数。
+fn ctxt_use_frame(ctid: &str) -> Vec<u8> {
+    gen::log_record(200, 2, 8, 0, 4, true, "SENS", ctid, &gen::str_param("payload", false), 1)
+}
+
+/// 逐字节流式解码到指定解码器（缓存目录用例共用）。
+fn decode_into(dec: &mut DltDecoder, bytes: &[u8]) -> Vec<String> {
+    let mut diag = DiagRecorder::new(0);
+    let mut out = Vec::new();
+    dec.feed(bytes, &mut out, &mut diag);
+    dec.finish(&mut out, &mut diag);
+    out
+}
+
+/// 预置持久缓存文件：单条映射键 → 长名。
+fn seed_ctxt_cache(dir: &std::path::Path, ecu: &str, apid: &str, short: &str, long: &str) {
+    let key = format!("{}\u{1F}{}\u{1F}{}", ecu, apid, short);
+    let obj = serde_json::json!({ "entries": { key: long } });
+    std::fs::write(dir.join(CTXT_CACHE_FILE), obj.to_string()).unwrap();
+}
+
+#[test]
+fn verbose_param_types_marked() {
+    // 任务 2.1：参数解析附带 TypeInfo 原值标记（STRG=0x200 SINT32=0x23 RAWD=0x400）
+    let mut payload = Vec::new();
+    payload.extend(gen::str_param("abc", false));
+    payload.extend(gen::sint_param(-1, 32, false));
+    payload.extend(gen::raw_param(&[0xde], false));
+    let mut texts = Vec::new();
+    let mut types = Vec::new();
+    super::parse_verbose_params(&payload, 3, false, &mut texts, &mut types).unwrap();
+    assert_eq!(texts, vec!["abc".to_string(), "-1".to_string(), "de".to_string()]);
+    assert_eq!(types, vec![0x0000_0200, 0x0000_0023, 0x0000_0400]);
+    // 单参数（noar=1）：只产出对应标记
+    let mut texts = Vec::new();
+    let mut types = Vec::new();
+    super::parse_verbose_params(&gen::bool_param(true), 1, false, &mut texts, &mut types).unwrap();
+    assert_eq!(types, vec![0x0000_0010]);
+}
+
+#[test]
+fn dlt_ctxt_register_builds_mapping() {
+    // 真实样本排列：注册帧 → 使用帧，命中替换为长名
+    let mut bytes = REC_REG.to_vec();
+    bytes.extend_from_slice(REC_USE);
+    let (out, stats) = decode_all(&bytes, 64);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 2);
+    assert_eq!(ctid_seg(&out[0]), "CTXT", "注册帧 CTID 保持 CTXT 原值");
+    assert_eq!(
+        ctid_seg(&out[1]),
+        "na::base::log::LogContentQueue",
+        "命中记录 CTID 替换为长名：{}",
+        out[1]
+    );
+    assert!(out[1].contains("Queue saved:529 lost:0"), "消息正文不变：{}", out[1]);
+}
+
+#[test]
+fn dlt_ctxt_registration_row_untouched() {
+    // 注册帧自身整行照常产出（正文含长名与短名参数文本）
+    let (out, stats) = decode_all(REC_REG, 48);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(
+        out[0],
+        "2026-12-01 01:52:29.467000 [MOBI] [-] [0] [6] [SENS] [CTXT] [log] [error] \
+         na::base::log::LogContentQueue CGMF 1039 .* 3770892856 08 ef 84 01 10 93 85 01"
+    );
+}
+
+#[test]
+fn dlt_ctxt_substitution_after_registration() {
+    // gen 口径端到端：注册帧之后命中记录 CTID 段写长名，其余列与正文不变
+    let mut bytes = ctxt_reg_frame("na::base::log::LogContentQueue", "CGMF");
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let (out, stats) = decode_all(&bytes, 128);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out[0],
+        "1970-01-01 00:01:40.000001 [ECU1] [-] [7] [2] [SENS] [CTXT] [log] [info] \
+         na::base::log::LogContentQueue CGMF"
+    );
+    assert_eq!(
+        out[1],
+        "1970-01-01 00:03:20.000002 [ECU1] [-] [8] [1] [SENS] [na::base::log::LogContentQueue] \
+         [log] [info] payload"
+    );
+}
+
+#[test]
+fn dlt_ctxt_before_registration_not_replaced() {
+    // spec「注册之前的记录不因文件内注册而替换」：使用帧先于注册帧，无注入缓存
+    let mut bytes = ctxt_use_frame("CGMF");
+    bytes.extend(ctxt_reg_frame("long-name", "CGMF"));
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let (out, stats) = decode_all(&bytes, 96);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 3);
+    assert_eq!(ctid_seg(&out[0]), "CGMF", "注册之前的记录保持短名");
+    assert_eq!(ctid_seg(&out[1]), "CTXT");
+    assert_eq!(ctid_seg(&out[2]), "long-name", "仅注册之后的记录替换");
+}
+
+#[test]
+fn dlt_ctxt_register_last_write_wins() {
+    // 同键先后两条注册帧：命中记录取后写长名，待写条目为后写值（design D3/D5）
+    let mut bytes = ctxt_reg_frame("long-first", "CGMF");
+    bytes.extend(ctxt_reg_frame("long-second", "CGMF"));
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let mut dec = DltDecoder::new();
+    let out = decode_into(&mut dec, &bytes);
+    assert_eq!(out.len(), 3);
+    assert_eq!(ctid_seg(&out[2]), "long-second");
+    assert_eq!(dec.ctxt_pending_len(), 1, "同键后写覆盖为同一条待写条目");
+}
+
+#[test]
+fn dlt_ctxt_empty_name_skipped() {
+    // 长名或短名为空：不注册，使用帧保持短名
+    let mut bytes = ctxt_reg_frame("", "CGMF");
+    bytes.extend(ctxt_use_frame("CGMF"));
+    bytes.extend(ctxt_reg_frame("long", ""));
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let (out, stats) = decode_all(&bytes, 96);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 4);
+    assert_eq!(ctid_seg(&out[1]), "CGMF", "长名为空不注册");
+    assert_eq!(ctid_seg(&out[3]), "CGMF", "短名为空不注册");
+}
+
+#[test]
+fn dlt_ctxt_whitespace_name_skipped() {
+    // 长名含空白字符：不注册（规范行字段段以空白分隔），使用帧保持短名
+    let mut bytes = ctxt_reg_frame("long name", "CGMF");
+    bytes.extend(ctxt_use_frame("CGMF"));
+    bytes.extend(ctxt_reg_frame("long", "C G"));
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let (out, stats) = decode_all(&bytes, 96);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 4);
+    assert_eq!(ctid_seg(&out[1]), "CGMF", "含空白长名不注册");
+    assert_eq!(ctid_seg(&out[3]), "CGMF", "含空白短名不注册");
+}
+
+#[test]
+fn dlt_ctxt_no_hit_keeps_short_name() {
+    // 键不命中（CTID / APID / ECU 任一不同）：保持原值，无诊断事件
+    let mut bytes = ctxt_reg_frame("long-name", "CGMF");
+    bytes.extend(ctxt_use_frame("OTHER")); // CTID 不同
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let mut use_other_apid = gen::log_record(200, 2, 8, 0, 4, true, "APP2", "CGMF",
+        &gen::str_param("payload", false), 1); // APID 不同
+    bytes.append(&mut use_other_apid);
+    let (out, stats, diag) = decode_diag(&bytes, 0, 96);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(out.len(), 4);
+    assert_eq!(ctid_seg(&out[1]), "OTHE", "CTID 为 char[4] 截断，键不命中保持原值");
+    assert_eq!(ctid_seg(&out[3]), "CGMF", "APID 不同不命中");
+    assert!(diag.details().is_empty(), "未命中 MUST NOT 产生诊断事件");
+}
+
+#[test]
+fn dlt_ctxt_malformed_registration_not_corrupt() {
+    // 形状不符不注册且不判损坏：首参数非 STRG、参数个数不足（noar 如实声明）
+    // 首参数 SINT32、次参数 STRG
+    let mut params = gen::sint_param(7, 32, false);
+    params.extend(gen::str_param("CGMF", false));
+    let mut bytes = gen::log_record(100, 1, 7, 0, 4, true, "SENS", "CTXT", &params, 2);
+    // 仅一个 STRG 参数（noar=1，如实声明）
+    let single = gen::log_record(100, 1, 7, 0, 4, true, "SENS", "CTXT", &gen::str_param("only-long", false), 1);
+    bytes.extend(single);
+    bytes.extend(ctxt_use_frame("CGMF"));
+    let (out, stats) = decode_all(&bytes, 96);
+    assert_eq!(stats, DecodeStats::default(), "形状不符 MUST NOT 判损坏");
+    assert_eq!(out.len(), 3, "记录照常产出");
+    assert_eq!(ctid_seg(&out[2]), "CGMF", "形状不符不注册");
+}
+
+#[test]
+fn dlt_ctxcache_load_missing_empty() {
+    // 缓存目录无映射文件：视为空缓存，解码照常（task 3.1）
+    let dir = temp_dir("dlt-ctxcache-miss");
+    let mut dec = DltDecoder::new();
+    dec.set_cache_dir(&dir);
+    let out = decode_into(&mut dec, ctxt_use_frame("CGMF").as_slice());
+    assert_eq!(ctid_seg(&out[0]), "CGMF");
+}
+
+#[test]
+fn dlt_ctxcache_load_corrupt_empty() {
+    // 映射文件损坏：视为空缓存，MUST NOT 影响解码、MUST NOT 计损坏（task 3.1）
+    let dir = temp_dir("dlt-ctxcache-corrupt");
+    std::fs::write(dir.join(CTXT_CACHE_FILE), "not-json{{{").unwrap();
+    let mut dec = DltDecoder::new();
+    dec.set_cache_dir(&dir);
+    let mut bytes = REC_USE.to_vec();
+    bytes.extend_from_slice(REC_REG);
+    let out = decode_into(&mut dec, &bytes);
+    assert_eq!(out.len(), 2, "解码照常");
+    assert_eq!(ctid_seg(&out[0]), "CGMF");
+}
+
+#[test]
+fn dlt_ctxcache_hit_replaces_before_registration() {
+    // task 3.3 端到端：预置缓存文件 → 使用帧先于注册帧 → 首行 CTID 即长名
+    let dir = temp_dir("dlt-ctxcache-hit");
+    seed_ctxt_cache(&dir, "MOBI", "SENS", "CGMF", "na::base::log::LogContentQueue");
+    let mut dec = DltDecoder::new();
+    dec.set_cache_dir(&dir);
+    let mut bytes = REC_USE.to_vec();
+    bytes.extend_from_slice(REC_REG);
+    bytes.extend_from_slice(REC_USE);
+    let out = decode_into(&mut dec, &bytes);
+    assert_eq!(out.len(), 3);
+    assert_eq!(
+        ctid_seg(&out[0]),
+        "na::base::log::LogContentQueue",
+        "持久缓存命中替换含注册帧之前的记录：{}",
+        out[0]
+    );
+    assert_eq!(ctid_seg(&out[1]), "CTXT", "注册帧自身保持 CTXT");
+    assert_eq!(ctid_seg(&out[2]), "na::base::log::LogContentQueue");
+}
+
+#[test]
+fn dlt_ctxcache_merge_writeback_on_success() {
+    // task 3.2 解码器级：成功完成后合并写回，后续会话（新解码器）可命中
+    let dir = temp_dir("dlt-ctxcache-writeback");
+    let mut dec = DltDecoder::new();
+    dec.set_cache_dir(&dir);
+    let mut bytes = REC_REG.to_vec();
+    bytes.extend_from_slice(REC_USE);
+    decode_into(&mut dec, &bytes);
+    assert_eq!(dec.ctxt_pending_len(), 1);
+    dec.persist_ctxt_cache();
+    // 新会话加载命中（使用帧与注册同 ECU=MOBI）
+    let use_mobi = gen::record(200, 2, "MOBI", 8, false, None, None, None,
+        Some((1 | (4 << 5), 1, "SENS", "CGMF")), &gen::str_param("payload", false));
+    let mut dec2 = DltDecoder::new();
+    dec2.set_cache_dir(&dir);
+    let out = decode_into(&mut dec2, &use_mobi);
+    assert_eq!(ctid_seg(&out[0]), "na::base::log::LogContentQueue");
+    assert_eq!(
+        dec2.ctxt_pending_len(),
+        0,
+        "既有键未重注册时无新增待写条目"
+    );
+}
+
+#[test]
+fn dlt_ctxcache_cancel_no_writeback() {
+    // task 3.2：不调用写回（取消 / 失败口径）→ 持久文件保持解码开始前状态
+    let dir = temp_dir("dlt-ctxcache-cancel");
+    let mut dec = DltDecoder::new();
+    dec.set_cache_dir(&dir);
+    decode_into(&mut dec, REC_REG);
+    assert_eq!(dec.ctxt_pending_len(), 1, "注册已入待写条目");
+    assert!(
+        !dir.join(CTXT_CACHE_FILE).exists(),
+        "取消 / 失败 MUST NOT 写回，文件未产生"
+    );
 }

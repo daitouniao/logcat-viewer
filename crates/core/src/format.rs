@@ -8,6 +8,7 @@
 pub const DLT_MAGIC: [u8; 4] = [0x44, 0x4C, 0x54, 0x01];
 
 pub mod dlt {
+    pub mod ctxt;
     pub mod decode;
     #[cfg(test)]
     pub mod gen;

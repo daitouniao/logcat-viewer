@@ -40,7 +40,7 @@ export interface DecodedRow {
   ecu: string | null;
   /** DLT 应用标识；非 DLT 行或缺失为 null。 */
   apid: string | null;
-  /** DLT 上下文标识；非 DLT 行或缺失为 null。 */
+  /** DLT 上下文标识；非 DLT 行或缺失为 null；命中上下文注册映射时为映射长名。 */
   ctid: string | null;
   /** DLT 消息类型名；非 DLT 行或缺失为 null。 */
   type: string | null;
