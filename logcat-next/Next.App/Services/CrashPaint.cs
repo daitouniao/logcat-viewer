@@ -15,6 +15,9 @@ public readonly record struct CrashPaint(string? RowBrushKey, string? BadgeGlyph
     }
 
     /// <summary>行号文本：标记时保留 ● 前缀；角标单独占槽位、不并入此串（design D2）。</summary>
+    /// <summary>
+    /// `#` 列序号文本（0 基源文件行号，对齐官方查看器 Index 口径）：已标记行以 `● ` 前缀。
+    /// </summary>
     public static string NumberLabel(bool marked, uint ord) =>
-        marked ? "● " + (ord + 1) : (ord + 1).ToString();
+        marked ? "● " + ord : ord.ToString();
 }

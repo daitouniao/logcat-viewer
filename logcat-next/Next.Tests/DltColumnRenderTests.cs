@@ -24,7 +24,7 @@ public class DltColumnRenderTests
         Apid = "MON",
         Ctid = "CPUS",
         Message = "engine ready",
-        Timestamp = "1700000000.000000",
+        Timestamp = "1:23.52",
     };
 
     /// <summary>各列各自取到对应字段（含数值列的十进制文本与时间戳）。</summary>
@@ -34,7 +34,7 @@ public class DltColumnRenderTests
         var row = Row();
 
         Assert.Equal(row.Time, LogCanvas.CellText(row, "time", dltLayout: true));
-        Assert.Equal("1700000000.000000", LogCanvas.CellText(row, "timestamp", dltLayout: true));
+        Assert.Equal("1:23.52", LogCanvas.CellText(row, "timestamp", dltLayout: true));
         Assert.Equal("MGUL", LogCanvas.CellText(row, "ecu", dltLayout: true));
         Assert.Equal("100", LogCanvas.CellText(row, "session", dltLayout: true));
         Assert.Equal("77", LogCanvas.CellText(row, "mcnt", dltLayout: true));

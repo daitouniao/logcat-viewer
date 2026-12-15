@@ -134,7 +134,7 @@ public class LocalizationTests
         Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
         string[] keys =
         [
-            "Menu.CopyOriginal", "Menu.CopyAsTable", "Menu.FilterByTag", "Menu.FilterByPid",
+            "Menu.Copy", "Menu.FilterByTag", "Menu.FilterByPid",
             "Menu.FilterByTid", "Menu.Mark", "Menu.Unmark", "Menu.ViewDetail",
         ];
         foreach (var key in keys)
@@ -142,10 +142,8 @@ public class LocalizationTests
             Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
             Assert.True(en.ContainsKey(key), $"en 缺 {key}");
         }
-        Assert.StartsWith("复制原始文本", zh["Menu.CopyOriginal"]);
-        Assert.StartsWith("Copy raw text", en["Menu.CopyOriginal"]);
-        Assert.StartsWith("复制为表格行", zh["Menu.CopyAsTable"]);
-        Assert.StartsWith("Copy as table rows", en["Menu.CopyAsTable"]);
+        Assert.StartsWith("复制（", zh["Menu.Copy"]);
+        Assert.StartsWith("Copy (", en["Menu.Copy"]);
         Assert.StartsWith("按此 tag 过滤", zh["Menu.FilterByTag"]);
         Assert.StartsWith("Filter by this tag", en["Menu.FilterByTag"]);
         Assert.StartsWith("按此 PID 过滤", zh["Menu.FilterByPid"]);
@@ -161,8 +159,8 @@ public class LocalizationTests
         // 取值 / 行数原样插入模板，不被翻译
         Assert.Contains("MyTag", string.Format(zh["Menu.FilterByTag"], "MyTag"));
         Assert.Contains("MyTag", string.Format(en["Menu.FilterByTag"], "MyTag"));
-        Assert.Contains("3", string.Format(zh["Menu.CopyOriginal"], 3));
-        Assert.Contains("3", string.Format(en["Menu.CopyOriginal"], 3));
+        Assert.Contains("3", string.Format(zh["Menu.Copy"], 3));
+        Assert.Contains("3", string.Format(en["Menu.Copy"], 3));
     }
 
     /// <summary>占位符索引集合一致（{0:N0} 与 {0} 视为同一索引），避免格式错位。</summary>

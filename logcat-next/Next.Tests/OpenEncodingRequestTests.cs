@@ -161,14 +161,15 @@ public class RecordContextReaderTests
     }
 
     [Fact]
-    public void LinesAreAscendingWithOneBasedNumbers()
+    public void LinesAreAscendingWithZeroBasedNumbers()
     {
         var fetcher = new FakeFetcher
         {
             Result = [Row(12, "b"), Row(10, "a"), Row(11, "mid")],
         };
         var result = new RecordContextReader(fetcher).Read(11);
-        Assert.Equal([11, 12, 13], result.Lines.Select(l => l.LineNumber));
+        // 行号 = 行 Ord 原值（0 基，对齐 `#` 列口径；本 change 任务 4.1）
+        Assert.Equal([10, 11, 12], result.Lines.Select(l => l.LineNumber));
         Assert.Equal(["a", "mid", "b"], result.Lines.Select(l => l.Text));
     }
 

@@ -5,19 +5,20 @@ using System.Text;
 namespace Next.Interop;
 
 /// <summary>
-/// 页缓冲布局 v3 解码，并保证原生缓冲「无论成败都恰好释放一次」。
+/// 页缓冲布局 v4 解码，并保证原生缓冲「无论成败都恰好释放一次」。
 /// 头 56 字节：rows/startOrd/tagCount/excCount/pkgCount/textBytes 与五张 DLT 字符串表计数；
-/// 行 96 字节定宽（偏移 80 / 88 为 DLT 时间戳秒与微秒，偏移 92–95 为对齐填充）；
-/// 其后八张长度前缀字符串表与 UTF-8 正文 blob。释放责任经
+/// 行 96 字节定宽（偏移 80 / 88 为数值时间戳秒与微秒，偏移 92–95 为 DLT 相对时间戳计数，
+/// 行标志 bit3 为其存在标志）；其后八张长度前缀字符串表与 UTF-8 正文 blob。释放责任经
 /// <see cref="FreePage"/> 委托注入，便于测试断言恰好释放一次（design D6：解码后立即释放，不跨帧持有）。
 /// </summary>
 public static class LogcorePageDecoder
 {
     const int HeaderBytes = 56;
     const int RowBytes = 96;
-    const uint SupportedVersion = 3;
+    const uint SupportedVersion = 4;
     const uint NoRef = uint.MaxValue;
     const byte FlagSession = 0x04;
+    const byte FlagTm = 0x08;
 
     /// <summary>解码并释放。解析抛异常时缓冲仍被释放（finally 保证）。释放委托与导出签名同型。</summary>
     public static LogcorePageRow[] DecodeAndRelease(IntPtr buffer, UIntPtr length, LogcoreLibrary.FreePageFn free)
@@ -119,7 +120,9 @@ public static class LogcorePageDecoder
                     : null,
                 MessageCounter = rec[76],
                 Noar = rec[77],
-                Timestamp = FormatTimestamp(
+                Timestamp = DecodeTimestamp(
+                    (flags & FlagTm) != 0,
+                    BinaryPrimitives.ReadUInt32LittleEndian(rec[92..]),
                     BinaryPrimitives.ReadUInt64LittleEndian(rec[80..]),
                     BinaryPrimitives.ReadUInt32LittleEndian(rec[88..])),
                 Raw = raw,
@@ -153,6 +156,14 @@ public static class LogcorePageDecoder
     /// <summary>DLT 时间戳：`秒.微秒`（微秒六位零填充）；两字段皆为 0 视为无值（非 DLT 源）。</summary>
     public static string? FormatTimestamp(ulong seconds, uint micros) =>
         seconds == 0 && micros == 0 ? null : $"{seconds}.{micros:D6}";
+
+    /// <summary>
+    /// 时间戳列取值判序（design D1）：有相对时间戳按 `分:秒.百分秒`（分不封顶，秒两位，
+    /// 百分秒两位，1 百分秒 = 100 计数）；否则数值时间戳 `秒.微秒`（外部导出文本源）；
+    /// 两者皆无为空。
+    /// </summary>
+    public static string? DecodeTimestamp(bool hasTm, uint tm, ulong seconds, uint micros) =>
+        hasTm ? $"{tm / 600_000}:{(tm / 10_000) % 60:D2}.{tm % 10_000 / 100:D2}" : FormatTimestamp(seconds, micros);
 
     static string Slice(ReadOnlySpan<byte> raw, int start, int len)
     {

@@ -31,6 +31,60 @@ fn first_detail(diag: &DiagRecorder) -> serde_json::Value {
     serde_json::from_str(&diag.details()[0]).unwrap()
 }
 
+/// 全文件解码并回收 tm 旁路（design D2/D3 断言用）。
+fn decode_with_tms(bytes: &[u8], chunk: usize) -> (Vec<String>, Vec<Option<u32>>, DecodeStats) {
+    let mut dec = DltDecoder::new();
+    let mut diag = DiagRecorder::new(0);
+    let mut out = Vec::new();
+    for piece in bytes.chunks(chunk.max(1)) {
+        dec.feed(piece, &mut out, &mut diag);
+    }
+    dec.finish(&mut out, &mut diag);
+    let tms = dec.take_tms();
+    (out, tms, dec.stats())
+}
+
+#[test]
+fn dlt_row_carries_wtms_relative_timestamp() {
+    let rec = gen::record(1_700_000_000, 999_999, "ECU1", 1, false, None, None, Some(72_453),
+        Some((1 | (0 << 1) | (4 << 4), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+    let (out, tms, stats) = decode_with_tms(&rec, 1024);
+    assert_eq!(stats, DecodeStats::default());
+    assert_eq!(tms.len(), 1);
+    assert_eq!(tms[0], Some(72_453), "WTMS 置位时 tm 取计数原值");
+    assert!(
+        out[0].starts_with("2023-11-14 22:13:20.999999"),
+        "行首时间仍为存储头时间，不随 tm 变化"
+    );
+}
+
+#[test]
+fn dlt_row_wtms_absent_yields_no_timestamp() {
+    let rec = gen::record(1_700_000_000, 999_999, "ECU1", 1, false, None, None, None,
+        Some((1 | (0 << 1) | (4 << 4), 1, "TAPP", "TCTX")), &gen::str_param("Hello", false));
+    let (out, tms, _) = decode_with_tms(&rec, 1024);
+    assert_eq!(out.len(), 1);
+    assert_eq!(tms, vec![None], "WTMS 未置位 tm 无值，MUST NOT 折算补值");
+}
+
+#[test]
+fn dlt_tm_read_big_endian() {
+    // 大端锁定（design D2）：计数 0x11223344；小端误读会得 0x44332211
+    let rec = gen::record(0, 0, "E", 1, false, None, None, Some(0x1122_3344),
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true));
+    let (_, tms, _) = decode_with_tms(&rec, 64);
+    assert_eq!(tms[0], Some(0x1122_3344), "tm 按大端读取（与生成侧 to_be_bytes 对称）");
+}
+
+#[test]
+fn dlt_tm_extra_bit_order_with_weid() {
+    // WEID + WTMS 并存：tm 位于 WEID 之后的 4 字节（extra 段按 htyp 位序）
+    let rec = gen::record(0, 0, "E", 1, false, Some(1), None, Some(500),
+        Some((1 | (4 << 4), 1, "A", "B")), &gen::bool_param(true));
+    let (_, tms, _) = decode_with_tms(&rec, 64);
+    assert_eq!(tms[0], Some(500));
+}
+
 #[test]
 fn decode_magic_hit_and_layering() {
     // 一条含 WTMS extra 与 UEH 的完整记录：层序按声明推进，行产出

@@ -323,6 +323,7 @@ fn scan_stream_judging(
                 Some(d) => {
                     let mut lines = Vec::new();
                     d.feed(chunk, &mut lines, &mut throwaway);
+                    let _ = d.take_tms(); // 探针只需行首时间，tm 旁路即取即弃
                     for line in lines.drain(..) {
                         scan.feed_line(line.as_bytes());
                     }
@@ -349,6 +350,7 @@ fn scan_stream_judging(
         if let Some(d) = &mut decoder {
             let mut lines = Vec::new();
             d.finish(&mut lines, &mut throwaway);
+            let _ = d.take_tms();
             for line in lines.drain(..) {
                 scan.feed_line(line.as_bytes());
             }

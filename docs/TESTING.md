@@ -4,14 +4,14 @@
 > 本文是「怎么把测试跑起来、覆盖率怎么出」的**唯一操作入口**，只写当前口径。
 > 有效性审计（变异测试）见 [`UT-AUDIT.md`](UT-AUDIT.md)。
 
-## 0. 当前基线（2026-12-13）
+## 0. 当前基线（2026-12-15）
 
 | 面 | 命令 | 用例数 | 前置与备注 |
 | -- | ---- | ------ | ---------- |
-| cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内 933/935（余 2 条为沙箱伪失败类，见 §3.5/§3.7） |
-| rust | `cargo test --workspace -- --test-threads=1` | **core 1098 + cabi 70 = 1168 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **956** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **378**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
+| cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
+| rust | `cargo test --workspace -- --test-threads=1` | **core 1104 + cabi 70 = 1174 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **961** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **383**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 
@@ -302,9 +302,9 @@ TSTRUN_FAIL_FAST=1 dotnet run           # 首败即停（变异测试脚本用�
 
 | 面 | 条数（沙箱内） | 用例 | 不可环境修复的原因 |
 | -- | ---- | ---- | ---- |
-| cs | 2 | `SourceAcquireStartupMaintainIT` | 断言引擎（进程内 dll）删目录，该 syscall 形态区内区外都拦 |
+| cs | 9~10 | `SourceAcquireStartupMaintainIT`、`LogDocumentProxiedTests.Close_*`、`SpoolCleanupTests`、`SpoolLivenessTests`、`FileProxyLoopbackTests` | 断言引擎或宿主删目录（进程内 dll / 引擎进程），该 syscall 形态区内区外都拦 |
 | next | 9 | 导出清理 / 维护类 | TMP 根必须区内（MSVC 链接器直写 TMP 根 + 存在直写 TMP 根级文件的用例，换区净负收益） |
-| rust | 0–1 | `descriptor_readable_after_failure`（偶发） | 删除拦截间歇性；cargo 的 TMP 亦不可外迁（链接器约束） |
+| rust | 1–2 | `proxy_spawn_uses_derived_pipe_name`（稳定）、`descriptor_readable_after_failure`（偶发） | proxy 用例子进程 argv 记录直写 `%TEMP%` 根（TMP 区内可过）；后者为删除拦截间歇性；cargo 的 TMP 亦不可外迁（链接器约束） |
 
 **判定口径**：沙箱结果按「失败用例是否属于上表已知类」判断，不看总数；普通终端与 CI 无沙箱，必然全绿。
 **不要据沙箱现象改测试代码。**
@@ -441,7 +441,7 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 | `npm --prefix mcp run test:coverage` | 同上并输出 Node 内置覆盖率 |
 | `npm --prefix mcp run harness` | 手工验收台：网页把 stdio 服务端桥成 HTTP（需先 build） |
 
-- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **378/378 零跳过**；
+- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **383/383 零跳过**；
   发现链回退 run（清空变量走 devtree，CI 同款步骤）**1/1**——探针断言命中 devtree 后，
   只跑一条真实数据访问用例（`--test-name-pattern` 定点），其余业务断言由主 run 覆盖。
 - **引擎 e2e 门控**：端到端用例需要真实 dll，找不到时跳过并计数——CI 与 ci-check.sh

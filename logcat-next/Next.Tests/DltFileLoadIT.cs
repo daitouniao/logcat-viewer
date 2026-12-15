@@ -212,8 +212,8 @@ public class DltFileLoadIT
         Assert.StartsWith("2023-11-14", rows[0].Time);
         Assert.Equal("engine ready", rows[0].Message);
         Assert.Equal("ECU1", rows[0].Ecu);
-        // DLT 时间戳为 `秒.微秒`（微秒六位零填充，本 change D11）
-        Assert.Matches(@"^\d+\.\d{6}$", rows[0].Timestamp);
+        // 二进制 DLT 源未携带 WTMS：时间戳列缺省为空（MUST NOT 按存储头折算补值，本 change D3）
+        Assert.Null(rows[0].Timestamp);
         Assert.Null(rows[0].Session);
         Assert.Equal((byte)14, rows[0].MessageCounter);
         Assert.Equal((byte)1, rows[0].Noar);

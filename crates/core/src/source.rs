@@ -521,6 +521,9 @@ struct Inner {
     /// 解压产物（压缩 change D2）：路径与锁标记，生命周期 = 源句柄。
     zsrc_artifact: Option<PathBuf>,
     zsrc_marker: Option<File>,
+    /// 解码期收集的 DLT 相对时间戳旁路（design D3）：键 = 规范文本产物路径，
+    /// gzip+DLT 直解跨函数传给通用文本装载；装载消费即取走，其余路径不触碰。
+    pending_dlt_tms: Option<(String, Vec<Option<u32>>)>,
     /// 压缩源信息：`Route::Compressed` 与代理暂存判出压缩时 Some。
     compressed: Option<CompressedInfo>,
     /// 进行中的列举扫描任务：commit 受理 / 句柄收尾时取消（压缩 D4）。
@@ -1916,6 +1919,7 @@ fn new_inner(req: Request) -> Inner {
         decode_marker: None,
         zsrc_artifact: None,
         zsrc_marker: None,
+        pending_dlt_tms: None,
         compressed: None,
         scan_job: None,
         scan_worker: None,
@@ -2563,6 +2567,8 @@ fn compressed_load_core(
     let mut decode_lines: Vec<String> = Vec::new();
     let mut decode_rows: u64 = 0;
     let mut progress_out: u64 = 0;
+    // 相对时间戳旁路（design D3）：跨函数传给通用文本装载（Inner 槽）
+    let mut dlt_tms: Vec<Option<u32>> = Vec::new();
     let zsrc_str = zsrc.to_string_lossy().to_string();
     let mut zsrc_writer = std::io::BufWriter::new(zsrc_out);
     let mut sink = |chunk: &[u8]| -> CoreResult<()> {
@@ -2570,6 +2576,7 @@ fn compressed_load_core(
         shared.progress.advance(progress_out);
         if direct_decode {
             decoder.feed(chunk, &mut decode_lines, &mut recorder);
+            dlt_tms.extend(decoder.take_tms());
             for line in decode_lines.drain(..) {
                 decode_rows += 1;
                 std::io::Write::write_all(&mut zsrc_writer, line.as_bytes())
@@ -2630,6 +2637,7 @@ fn compressed_load_core(
     // gzip+DLT 单遍直解收尾：finish 余行、首条失败判据（与解码装载同口径）
     if direct_decode {
         decoder.finish(&mut decode_lines, &mut recorder);
+        dlt_tms.extend(decoder.take_tms());
         let mut werr = None;
         for line in decode_lines.drain(..) {
             decode_rows += 1;
@@ -2672,6 +2680,9 @@ fn compressed_load_core(
         // 解码阶段成功完成：合并写回持久长短名映射（design D5；取消 / 失败不写回）
         decoder.persist_ctxt_cache();
         // 直解产物即规范文本产物：装载 src = zsrc
+        // 相对时间戳旁路挂槽（design D3）：键 = 产物路径，load_compressed_text 装载后消费
+        inner.lock().unwrap().pending_dlt_tms =
+            Some((zsrc.to_string_lossy().to_string(), dlt_tms));
         return load_compressed_text(
             inner,
             shared,
@@ -2789,6 +2800,8 @@ fn load_compressed_text(
         }
     }
     let hit = if changed { None } else { cache_hit };
+    // 相对时间戳旁路消费（design D3）：槽只由 gzip+DLT 直解挂入，此处无条件取走
+    let pending_dlt_tms = inner.lock().unwrap().pending_dlt_tms.take().map(|(_, tms)| tms);
     let decoded = match hit {
         Some(_header) => cache
             .as_ref()
@@ -2801,6 +2814,7 @@ fn load_compressed_text(
         // 不能作产物读取上限）；缓存身份 = 压缩文件字节（压缩 D3），键带 entry 维度
         None => parse_compressed_source(
             inner, shared, &key, &file, identity, encoding, &cache, size, open_path,
+            pending_dlt_tms,
         )?,
     };
     check_cancel(shared)?;
@@ -2830,6 +2844,7 @@ fn parse_compressed_source(
     cache: &Option<Arc<CacheStore>>,
     size: u64,
     open_path: &str,
+    dlt_tms: Option<Vec<Option<u32>>>,
 ) -> CoreResult<(Arc<Payload>, u64, Option<PendingSave>)> {
     enter_stage(shared, Stage::Indexing, Some(size));
     let (payload, segments) = stream_load(
@@ -2844,6 +2859,17 @@ fn parse_compressed_source(
         &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
     )?;
     shared.live.publish(segments, Arc::new(LiveMeta::default()));
+    // 相对时间戳注入（design D3）：行数与产物行一一对应才注入，否则整体跳过；
+    // 二进制源清零数值时间戳两字段（时间戳列由 tm 承载，MUST NOT 折算补值）
+    let mut payload = payload;
+    if let (Some(tms), Some(dlt)) = (dlt_tms.as_ref(), payload.dlt.as_mut()) {
+        if dlt.ts_secs.len() == tms.len() {
+            dlt.tms = tms.iter().map(|tm| tm.unwrap_or(0)).collect();
+            dlt.has_tm = tms.iter().map(|tm| tm.is_some()).collect();
+            dlt.ts_secs = vec![0; dlt.ts_secs.len()];
+            dlt.ts_micros = vec![0; dlt.ts_micros.len()];
+        }
+    }
     let payload = Arc::new(payload);
     let mut pending = None;
     if let Some(store) = cache {
@@ -2991,6 +3017,8 @@ fn load_decode(
     let mut buf = vec![0u8; DECODE_BLOCK_BYTES];
     let mut off: u64 = 0;
     let mut rows: u64 = 0;
+    // 相对时间戳旁路（design D3）：与产物行序一一对应，装载收尾注入 DltMeta
+    let mut dlt_tms: Vec<Option<u32>> = Vec::new();
     let decode_result = 'decode: loop {
         if shared.cancelled.load(Ordering::SeqCst) {
             break 'decode Err(CoreError::new(CLOSED));
@@ -3008,6 +3036,7 @@ fn load_decode(
         }
         decoder.feed(&buf[..read], &mut lines, &mut recorder);
         off += read as u64;
+        dlt_tms.extend(decoder.take_tms());
         for line in lines.drain(..) {
             rows += 1;
             if let Err(e) = std::io::Write::write_all(&mut writer, line.as_bytes())
@@ -3022,6 +3051,7 @@ fn load_decode(
         Err(e) => Err(e),
         Ok(()) => {
             decoder.finish(&mut lines, &mut recorder);
+            dlt_tms.extend(decoder.take_tms());
             let mut write_err = None;
             for line in lines.drain(..) {
                 rows += 1;
@@ -3097,6 +3127,17 @@ fn load_decode(
         &|segs| shared.live.publish(segs, Arc::new(LiveMeta::default())),
     )?;
     shared.live.publish(segments, Arc::new(LiveMeta::default()));
+    // 相对时间戳注入（design D3）：行数与产物行一一对应才注入，否则整体跳过；
+    // 二进制源清零数值时间戳两字段（时间戳列由 tm 承载，MUST NOT 折算补值）
+    let mut payload = payload;
+    if let Some(dlt) = payload.dlt.as_mut() {
+        if dlt.ts_secs.len() == dlt_tms.len() {
+            dlt.tms = dlt_tms.iter().map(|tm| tm.unwrap_or(0)).collect();
+            dlt.has_tm = dlt_tms.iter().map(|tm| tm.is_some()).collect();
+            dlt.ts_secs = vec![0; dlt.ts_secs.len()];
+            dlt.ts_micros = vec![0; dlt.ts_micros.len()];
+        }
+    }
     check_cancel(shared)?;
     store_result(inner, shared, Arc::new(payload), size, file)?;
     Ok(())

@@ -156,7 +156,7 @@ public class FilterOptionsTests
 }
 
 /// <summary>
-/// 复制为表格行拼装（A6）：行号起头、界面列序、崩溃行正文还原全文、不转义。
+/// 复制为表格行拼装（A6）：0 基行号起头、`;` 分隔、界面列序、崩溃行正文还原全文、不转义。
 /// </summary>
 public class TableCopyBuilderTests
 {
@@ -179,11 +179,11 @@ public class TableCopyBuilderTests
     public void BuildsNumberAndColumnsInUiOrder()
     {
         var text = TableCopyBuilder.Build(
-            [Row(4, message: "a\tb")],
+            [Row(4, message: "a;b")],
             ["time", "pid", "tid", "level", "tag", "message"],
             dltLayout: false);
-        // 行号 = Ord + 1（纯数字）；单元格不转义：正文中的制表符原样保留
-        Assert.Equal("5\t12-06 09:00:00.000\t100\t200\tI\tActivity\ta\tb", text);
+        // 行号 = Ord 原值（0 基，纯数字）；分隔符 `;`；单元格不转义
+        Assert.Equal("4;12-06 09:00:00.000;100;200;I;Activity;a;b", text);
     }
 
     [Fact]
@@ -193,7 +193,7 @@ public class TableCopyBuilderTests
             [Row(0), Row(1)],
             ["pid", "message"],
             dltLayout: false);
-        Assert.Equal("1\t100\thello\n2\t100\thello", text);
+        Assert.Equal("0;100;hello\n1;100;hello", text);
     }
 
     [Fact]
@@ -204,7 +204,7 @@ public class TableCopyBuilderTests
             [Row(9, level: 5, message: "FATAL EXCEPTION: summary", raw: raw, crashKind: 0)],
             ["level", "message"],
             dltLayout: false);
-        Assert.Equal("10\tE\t12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original", text);
+        Assert.Equal("9;E;12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original", text);
     }
 
     [Fact]
@@ -222,8 +222,8 @@ public class TableCopyBuilderTests
         };
         var text = TableCopyBuilder.Build([row], ["time", "ecu", "apid", "message"], dltLayout: true);
         // DLT 级别码 0：级别留空；不出现 logcat 专有列
-        Assert.DoesNotContain("V\t", text);
-        Assert.Equal("3\t12-06 09:00:00.000\tMGUL\tAPP\tmsg", text);
+        Assert.DoesNotContain("V;", text);
+        Assert.Equal("2;12-06 09:00:00.000;MGUL;APP;msg", text);
     }
 }
 

@@ -163,11 +163,12 @@ public class ExplicitEncodingOpenIT
             var result = reader.Read(50);
             Assert.True(result.Available);
             Assert.Equal(21, result.Lines.Count);
-            Assert.Equal(41, result.Lines[0].LineNumber);
-            Assert.Equal(61, result.Lines[^1].LineNumber);
+            // 行号 = 行 Ord 原值（0 基，本 change 任务 4.1）
+            Assert.Equal(40, result.Lines[0].LineNumber);
+            Assert.Equal(60, result.Lines[^1].LineNumber);
             var anchors = result.Lines.Where(l => l.IsAnchor).ToArray();
             Assert.Single(anchors);
-            Assert.Equal(51, anchors[0].LineNumber);
+            Assert.Equal(50, anchors[0].LineNumber);
             Assert.Contains("line-50", anchors[0].Text);
         }
         finally
@@ -187,12 +188,12 @@ public class ExplicitEncodingOpenIT
             var head = reader.Read(0);
             Assert.True(head.Available);
             Assert.Equal(11, head.Lines.Count);
-            Assert.Equal(1, head.Lines[0].LineNumber);
+            Assert.Equal(0, head.Lines[0].LineNumber);
 
             var tail = reader.Read(99);
             Assert.True(tail.Available);
             Assert.Equal(11, tail.Lines.Count);
-            Assert.Equal(100, tail.Lines[^1].LineNumber);
+            Assert.Equal(99, tail.Lines[^1].LineNumber);
         }
         finally
         {

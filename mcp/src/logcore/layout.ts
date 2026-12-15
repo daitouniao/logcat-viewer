@@ -1,5 +1,5 @@
 /**
- * 引擎页缓冲（布局 v3）解码。
+ * 引擎页缓冲（布局 v4）解码。
  *
  * `logcore_page` / `logcore_query_page` 产出的不是 JSON，而是引擎分配的
  * 二进制缓冲：56 字节头 + 每行 96 字节记录 + 八段字符串表 + 文本块。
@@ -10,14 +10,15 @@
  */
 
 export const MAGIC = 0x4741504c; // "LPAG" 小端
-export const VERSION = 3;
+export const VERSION = 4;
 export const HEADER_BYTES = 56;
 export const ROW_RECORD_BYTES = 96;
 
-/** 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。 */
+/** 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在、bit3 DLT 相对时间戳存在。 */
 const FLAG_CRASH = 0x01;
 const FLAG_MARKED = 0x02;
 const FLAG_SESSION = 0x04;
+const FLAG_TM = 0x08;
 
 /** 解码出的单行记录：引擎列字段 + 该行原始文本。 */
 export interface DecodedRow {
@@ -52,11 +53,21 @@ export interface DecodedRow {
   mcnt: number;
   /** DLT Noar；非 DLT 行为 0。 */
   noar: number;
-  /** DLT 时间戳的整数秒（自 UTC 纪元的秒）；非 DLT 行或缺失为 0。 */
+  /** DLT 时间戳的整数秒（自 UTC 纪元的秒）；二进制 DLT 源清零，非 DLT 行或缺失为 0。 */
   tsSecs: number;
-  /** DLT 时间戳的微秒部分；非 DLT 行或缺失为 0。 */
+  /** DLT 时间戳的微秒部分；二进制 DLT 源清零，非 DLT 行或缺失为 0。 */
   tsMicros: number;
-  /** `秒.微秒` 形态的时间戳（微秒零填充六位）；两字段皆为 0 视为无值，取 null。 */
+  /**
+   * DLT 标准头扩展相对时间戳（0.1 毫秒计数）；仅二进制解码 DLT 源填充，
+   * 其余源为 0（存在标志另行承载，0 是有效计数）。
+   */
+  tm: number;
+  /** 相对时间戳存在标志；与 tm 并列承载（design D3）。 */
+  hasTm: boolean;
+  /**
+   * 时间戳列文本（design D1）：有相对时间戳为 `分:秒.百分秒`（分不封顶），
+   * 否则数值时间戳 `秒.微秒`（外部导出文本源）；两者皆无取 null，由调用方不下发。
+   */
   timestamp: string | null;
   /** 该行原始文本（整行，不含行尾符）。 */
   text: string;
@@ -123,6 +134,17 @@ function deriveTimestamp(secs: number, micros: number): string | null {
 }
 
 /**
+ * DLT 相对时间戳换算（design D1）：`分:秒.百分秒`，分不封顶、秒两位、百分秒两位；
+ * 1 百分秒 = 100 计数。例：计数 72453 → `0:07.24`，54000000 → `90:00.00`。
+ */
+export function deriveTmTimestamp(tm: number): string {
+  const minutes = Math.floor(tm / 600_000);
+  const seconds = Math.floor(tm / 10_000) % 60;
+  const centis = Math.floor((tm % 10_000) / 100);
+  return `${minutes}:${String(seconds).padStart(2, '0')}.${String(centis).padStart(2, '0')}`;
+}
+
+/**
  * 解码字符串表：紧挨的若干条 {len u32, bytes}，无表级计数前缀——条数在
  * 页头（tagCount / excCount / pkgCount），由调用方传入。
  */
@@ -151,7 +173,7 @@ function decodeStringTable(
  */
 export function decodePage(bytes: Uint8Array): DecodedRow[] {
   if (bytes.length < HEADER_BYTES) {
-    throw new PageLayoutError('Page buffer shorter than layout v3 header');
+    throw new PageLayoutError('Page buffer shorter than layout v4 header');
   }
   if (readU32(bytes, 0) !== MAGIC) {
     throw new PageLayoutError('Page buffer magic mismatch');
@@ -222,6 +244,8 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
     const sessionValue = readU32(bytes, base + 72);
     const tsSecs = readU64(bytes, base + 80);
     const tsMicros = readU32(bytes, base + 88);
+    const hasTm = (flags & FLAG_TM) !== 0;
+    const tm = readU32(bytes, base + 92);
     const textStartAt = textStart + Number(textOff);
     rows.push({
       engineRow: docRow,
@@ -243,7 +267,9 @@ export function decodePage(bytes: Uint8Array): DecodedRow[] {
       noar: bytes[base + 77]!,
       tsSecs,
       tsMicros,
-      timestamp: deriveTimestamp(tsSecs, tsMicros),
+      tm,
+      hasTm,
+      timestamp: hasTm ? deriveTmTimestamp(tm) : deriveTimestamp(tsSecs, tsMicros),
       text: decoder.decode(bytes.subarray(textStartAt, textStartAt + textLen)),
     });
   }

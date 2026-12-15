@@ -22,8 +22,7 @@ public class RowMenuLayoutTests
 
         Assert.Equal(
         [
-            RowMenuItemKind.CopyOriginal,
-            RowMenuItemKind.CopyAsTable,
+            RowMenuItemKind.Copy,
             RowMenuItemKind.Separator,
             RowMenuItemKind.FilterByTag,
             RowMenuItemKind.FilterByPid,
@@ -44,13 +43,13 @@ public class RowMenuLayoutTests
         Assert.Contains(RowMenuItemKind.FilterByTid, kinds);
     }
 
-    /// <summary>留白右键：只出现两项复制，行级动作一个都不出现。</summary>
+    /// <summary>留白右键：只有单一「复制」，行级动作一个都不出现。</summary>
     [Fact]
     public void BlankAreaOnlyCopies()
     {
         var kinds = Build(target: null).Select(item => item.Kind).ToArray();
 
-        Assert.Equal([RowMenuItemKind.CopyOriginal, RowMenuItemKind.CopyAsTable], kinds);
+        Assert.Equal([RowMenuItemKind.Copy], kinds);
     }
 
     /// <summary>过滤动作跟随文本条件门控；标记跟随标记门控；详情始终可用。</summary>
@@ -97,21 +96,20 @@ public class RowMenuLayoutTests
     public void CopyLabelsCarrySelectionCount()
     {
         var items = Build(FullTarget(), selectionCount: 3);
+        var copy = items.Single(item => item.Kind == RowMenuItemKind.Copy);
 
-        Assert.Equal(3L, items[0].Args[0]);
-        Assert.Equal(3L, items[1].Args[0]);
-        Assert.True(items[0].Enabled);
-        Assert.True(items[1].Enabled);
+        Assert.Equal(3L, copy.Args[0]);
+        Assert.True(copy.Enabled);
     }
 
     [Fact]
     public void CopyDisabledWithoutSelection()
     {
         var items = Build(FullTarget(), selectionCount: 0);
+        var copy = items.Single(item => item.Kind == RowMenuItemKind.Copy);
 
-        Assert.Equal(0L, items[0].Args[0]);
-        Assert.False(items[0].Enabled);
-        Assert.False(items[1].Enabled);
+        Assert.Equal(0L, copy.Args[0]);
+        Assert.False(copy.Enabled);
     }
 
     /// <summary>过滤项文案带取值本身（占位参数即目标行取值）。</summary>

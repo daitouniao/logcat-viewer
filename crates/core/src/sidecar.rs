@@ -71,9 +71,14 @@ pub struct DltMeta {
     pub has_session: Vec<bool>,
     pub mcnts: Vec<u8>,
     pub noars: Vec<u8>,
-    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；时间戳列取值（design D3/D5）。
+    /// 该行时刻的整数秒（自 UTC 纪元）与微秒：外部导出文本源取 UTC 折算值；
+    /// 二进制解码 DLT 源清零（时间戳列由 tm 承载，design D3）。
     pub ts_secs: Vec<u64>,
     pub ts_micros: Vec<u32>,
+    /// DLT 标准头扩展相对时间戳（0.1 毫秒计数）与存在标志：
+    /// 仅二进制解码 DLT 源由装载收尾注入，其余源为空（行序与行一一对应）。
+    pub tms: Vec<u32>,
+    pub has_tm: Vec<bool>,
 }
 
 impl Payload {

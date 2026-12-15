@@ -39,11 +39,13 @@ describe('list 出参模式：defaultVisible', () => {
 describe('工具描述：时间戳与缺省可见', () => {
   it('rows 描述披露 timestamp 形态与来源', () => {
     assert.match(rowsToolDescription, /"timestamp"/);
-    assert.match(rowsToolDescription, /"seconds\.microseconds"/);
-    assert.match(rowsToolDescription, /UTC epoch/);
-    assert.match(rowsToolDescription, /six digits/);
-    assert.match(rowsToolDescription, /no timezone conversion/);
-    assert.match(rowsToolDescription, /absent when the time is unavailable/);
+    assert.match(rowsToolDescription, /"minutes:seconds\.centiseconds"/);
+    assert.match(rowsToolDescription, /0\.1 ms counts/);
+    assert.match(rowsToolDescription, /minutes are/);
+    assert.match(rowsToolDescription, /unbounded/);
+    assert.match(rowsToolDescription, /official DLT viewer/);
+    assert.match(rowsToolDescription, /independent of the row's time text/);
+    assert.match(rowsToolDescription, /absent when the row carries no relative timestamp/);
   });
 
   it('rows 与 context 描述声明列显隐不影响字段形状', () => {
@@ -54,8 +56,9 @@ describe('工具描述：时间戳与缺省可见', () => {
 
   it('context 描述披露 timestamp 形态', () => {
     assert.match(contextToolDescription, /"timestamp"/);
-    assert.match(contextToolDescription, /UTC epoch/);
-    assert.match(contextToolDescription, /six digits/);
+    assert.match(contextToolDescription, /0\.1 ms counts/);
+    assert.match(contextToolDescription, /minutes unbounded/);
+    assert.match(contextToolDescription, /absent when the row carries no relative timestamp/);
   });
 
   it('list 描述披露 defaultVisible 与列池口径', () => {

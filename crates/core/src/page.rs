@@ -15,14 +15,16 @@ use crate::segment::{LiveMeta, Segment};
 use crate::sidecar::{CrashEntry, Payload};
 
 pub const MAGIC: [u8; 4] = *b"LPAG";
-/// 布局版本（design D5）：v3 在行记录尾部追加数值时间戳两字段。
-pub const VERSION: u32 = 3;
+/// 布局版本（design D5）：v4 用 v3 的填充槽承载 DLT 相对时间戳（tm u32 于
+/// rec[92..96]），存在标志用行标志 bit3；步长与既有偏移均不变。
+pub const VERSION: u32 = 4;
 pub const HEADER_BYTES: usize = 56;
 pub const ROW_RECORD_BYTES: usize = 96;
 pub const MAX_PAGE_ROWS: usize = 4096;
 const NO_REF: u32 = u32::MAX;
-/// 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在。
+/// 行标志位：bit0 崩溃、bit1 已标记、bit2 会话存在、bit3 DLT 相对时间戳存在。
 const FLAG_SESSION: u8 = 0x04;
+const FLAG_TM: u8 = 0x08;
 
 /// 页行中间结构：列值 + 展开后的字典字符串（`None` 表示空）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -47,9 +49,13 @@ pub struct PageRow {
     pub session: Option<u32>,
     pub message_counter: u8,
     pub noar: u8,
-    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；非 DLT 行为零（design D5）。
+    /// 该行时刻的整数秒（自 UTC 纪元）与微秒；二进制 DLT 源清零（时间戳列由 tm 承载），
+    /// 外部导出文本源取 UTC 折算值，非 DLT 行为零（design D5）。
     pub ts_secs: u64,
     pub ts_micros: u32,
+    /// DLT 标准头扩展相对时间戳（0.1 毫秒计数）与存在标志；仅二进制解码 DLT 源填充。
+    pub tm: u32,
+    pub has_tm: bool,
 }
 
 impl PageRow {
@@ -86,6 +92,8 @@ impl PageRow {
             noar: 0,
             ts_secs: 0,
             ts_micros: 0,
+            tm: 0,
+            has_tm: false,
         }
     }
 }
@@ -409,6 +417,8 @@ fn rows_for_doc_rows(doc_rows: &[u32], payload: &Payload, marks: Option<&Marks>)
                 row.noar = dlt.noars.get(i).copied().unwrap_or(0);
                 row.ts_secs = dlt.ts_secs.get(i).copied().unwrap_or(0);
                 row.ts_micros = dlt.ts_micros.get(i).copied().unwrap_or(0);
+                row.tm = dlt.tms.get(i).copied().unwrap_or(0);
+                row.has_tm = dlt.has_tm.get(i).copied().unwrap_or(false);
             }
             row
         })
@@ -454,10 +464,11 @@ impl PageRow {
     }
 }
 
-/// 编码布局 v3（小端）；空页只含 56 字节头部。
+/// 编码布局 v4（小端）；空页只含 56 字节头部。
 /// 页头第 4 字段写本页首行 `ord`；空页写 0，维持既有字节行为。
 /// 字符串表顺序：tags、exceptions、packages、ecus、apids、ctids、types、subtypes，其后为文本块。
-/// 行记录 96 字节：既有字段偏移不变，尾部追加数值时间戳两字段（design D5）。
+/// 行记录 96 字节：既有字段偏移不变，v3 尾部数值时间戳两字段保留，
+/// v4 以填充槽承载相对时间戳 + 标志 bit3 承载存在标志（design D3/D5）。
 pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
     let mut tags = StringTable::default();
     let mut excs = StringTable::default();
@@ -513,7 +524,8 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
         out.push(entry.row.level);
         let flags = u8::from(entry.row.crash_kind.is_some())
             | (u8::from(entry.row.marked) << 1)
-            | if entry.row.session.is_some() { FLAG_SESSION } else { 0 };
+            | if entry.row.session.is_some() { FLAG_SESSION } else { 0 }
+            | if entry.row.has_tm { FLAG_TM } else { 0 };
         out.push(flags);
         out.push(entry.row.crash_kind.unwrap_or(0));
         out.push(0);
@@ -531,10 +543,11 @@ pub fn encode_page(entries: &[PageEntry], ord_start: u32) -> Vec<u8> {
         out.push(entry.row.message_counter);
         out.push(entry.row.noar);
         out.extend_from_slice(&[0u8; 2]); // 补齐到 80
-        // v3 追加：数值时间戳（秒 + 微秒）+ 4 字节填充，既有偏移不变
+        // v3 追加：数值时间戳（秒 + 微秒），既有偏移不变
         put_u64(&mut out, entry.row.ts_secs);
         put_u32(&mut out, entry.row.ts_micros);
-        out.extend_from_slice(&[0u8; 4]); // 补齐到 96
+        // v4：原 4 字节填充槽改承载 DLT 相对时间戳（无值时为零）
+        put_u32(&mut out, entry.row.tm);
         text_off += entry.text.len() as u64;
     }
     tags.write(&mut out);
@@ -809,7 +822,7 @@ mod tests {
         let buf = encode_page(&[], 0);
         let expected: [u8; HEADER_BYTES] = [
             b'L', b'P', b'A', b'G', // magic
-            3, 0, 0, 0, // version
+            4, 0, 0, 0, // version
             0, 0, 0, 0, // rows
             0, 0, 0, 0, // startOrd
             0, 0, 0, 0, // tagCount
@@ -1189,23 +1202,23 @@ mod tests {
     }
 
     #[test]
-    fn page_v3_empty() {
+    fn page_v4_empty() {
         let buf = encode_page(&[], 0);
         assert_eq!(buf.len(), 56);
         assert_eq!(HEADER_BYTES, 56);
-        assert_eq!(ROW_RECORD_BYTES, 96, "v3 行记录 96 字节");
+        assert_eq!(ROW_RECORD_BYTES, 96, "v4 行记录步长不变（design D3）");
         assert_eq!(u32_at(&buf, 8), 0, "空页行数 0");
     }
 
     #[test]
-    fn page_v3_version() {
+    fn page_v4_version() {
         let buf = encode_page(&[], 0);
-        assert_eq!(u32_at(&buf, 4), 3, "布局版本升为 3");
-        assert_eq!(VERSION, 3);
+        assert_eq!(u32_at(&buf, 4), 4, "布局版本升为 4");
+        assert_eq!(VERSION, 4);
     }
 
     #[test]
-    fn page_v3_roundtrip_timestamp() {
+    fn page_v4_roundtrip_timestamp() {
         // 规范 DLT 行：行首时间直接反映存储头 seconds + micros
         let data = b"2026-12-13 08:00:00.476917 [MOBI] [1234] [7] [1] [APID] [CTID] [log] [info] body\n";
         let payload = parse_bytes(data);
@@ -1214,6 +1227,9 @@ mod tests {
         let secs = crate::source::days_from_civil(2026, 12, 13) * 86_400 + 8 * 3600;
         assert_eq!(rows[0].ts_secs, secs as u64);
         assert_eq!(rows[0].ts_micros, 476_917);
+        // 外部导出文本 / 未注入 tm 的行：相对时间戳无值
+        assert!(!rows[0].has_tm);
+        assert_eq!(rows[0].tm, 0);
         // 与时间列为同一时刻（不做时区换算）
         assert_eq!(
             crate::source::civil_from_days((rows[0].ts_secs / 86_400) as i64),
@@ -1232,20 +1248,53 @@ mod tests {
             476_917,
             "偏移 88 为微秒"
         );
-        assert_eq!(&buf[rec + 92..rec + 96], &[0u8; 4], "尾部对齐填充");
+        assert_eq!(
+            u32::from_le_bytes(buf[rec + 92..rec + 96].try_into().unwrap()),
+            0,
+            "无 tm 时原填充槽为零"
+        );
+        assert_eq!(buf[rec + 5] & 0x08, 0, "存在标志 bit3 为无");
     }
 
     #[test]
-    fn page_v3_non_dlt_timestamp_zero() {
+    fn page_v4_roundtrip_tm_presence() {
+        // 二进制 DLT 源注入 tm 后：计数落填充槽、存在标志落 bit3，ts 两字段由装载侧清零
+        let data = b"2026-12-13 08:00:00.000000 [MOBI] [1234] [7] [1] [APID] [CTID] [log] [info] body\n";
+        let mut payload = parse_bytes(data);
+        if let Some(dlt) = payload.dlt.as_mut() {
+            dlt.ts_secs = vec![0];
+            dlt.ts_micros = vec![0];
+            dlt.tms = vec![72_453];
+            dlt.has_tm = vec![true];
+        }
+        let set = ResultSet::identity(payload.row_count() as u32);
+        let rows = page_rows_for(&set, &payload, None, 0, 1);
+        assert!(rows[0].has_tm);
+        assert_eq!(rows[0].tm, 72_453);
+        assert_eq!((rows[0].ts_secs, rows[0].ts_micros), (0, 0));
+        let entries = bind(&payload, rows, data);
+        let buf = encode_page(&entries, 0);
+        let rec = HEADER_BYTES;
+        assert_eq!(
+            u32::from_le_bytes(buf[rec + 92..rec + 96].try_into().unwrap()),
+            72_453,
+            "偏移 92 为相对时间戳计数"
+        );
+        assert_eq!(buf[rec + 5] & 0x08, 0x08, "存在标志 bit3 为有");
+    }
+
+    #[test]
+    fn page_v4_non_dlt_timestamp_zero() {
         let data = b"11-14 12:00:00.000  1  2 I Tag: x\n";
         let payload = parse_bytes(data);
         let set = ResultSet::identity(payload.row_count() as u32);
         let rows = page_rows_for(&set, &payload, None, 0, 1);
         assert_eq!((rows[0].ts_secs, rows[0].ts_micros), (0, 0));
+        assert!(!rows[0].has_tm);
         let entries = bind(&payload, rows, data);
         let buf = encode_page(&entries, 0);
         let rec = HEADER_BYTES;
-        assert_eq!(&buf[rec + 80..rec + 96], &[0u8; 16], "非 DLT 源两字段为零");
+        assert_eq!(&buf[rec + 80..rec + 96], &[0u8; 16], "非 DLT 源两字段与 tm 槽为零");
     }
 
     #[test]

@@ -29,7 +29,7 @@ public class TableCopyHiddenColumnsTests
         var text = TableCopyBuilder.Build(
             [Row(0)], ["time", "ecu", "type", "message"], dltLayout: true);
 
-        Assert.Equal("1\t12-06 09:00:00.000\tMGUL\tlog\thello", text);
+        Assert.Equal("0;12-06 09:00:00.000;MGUL;log;hello", text);
         Assert.DoesNotContain("APP", text);
     }
 
@@ -39,7 +39,7 @@ public class TableCopyHiddenColumnsTests
         var text = TableCopyBuilder.Build(
             [Row(2)], ["timestamp", "message"], dltLayout: true);
 
-        Assert.Equal("3\t1700000000.000001\thello", text);
+        Assert.Equal("2;1700000000.000001;hello", text);
     }
 
     /// <summary>正文列隐藏时行尾不再有正文单元格。</summary>
@@ -48,6 +48,6 @@ public class TableCopyHiddenColumnsTests
     {
         var text = TableCopyBuilder.Build([Row(0)], ["ecu"], dltLayout: true);
 
-        Assert.Equal("1\tMGUL", text);
+        Assert.Equal("0;MGUL", text);
     }
 }

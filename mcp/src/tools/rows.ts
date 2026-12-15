@@ -59,7 +59,7 @@ export const rowSchema = z
     apid: z.union([z.null(), z.string()]).optional(),
     /** DLT 上下文标识；仅 DLT 文档的行携带，缺失为 null；上下文注册映射命中时为映射长名。 */
     ctid: z.union([z.null(), z.string()]).optional(),
-    /** DLT 时间戳（`秒.微秒`，微秒零填充六位、不做时区换算）；仅 DLT 文档的行携带，时间不可得时缺省。 */
+    /** DLT 相对时间戳（`分:秒.百分秒`，源自标准头扩展 0.1ms 计数，分不封顶）；仅 DLT 文档的行携带，未携带相对时间戳时缺省。 */
     timestamp: z.string().optional(),
   })
   .passthrough();
@@ -158,10 +158,12 @@ export const rowsToolDescription =
   'rather than null. In DLT documents rows omit "pid"/"tid"/"tag" and carry the DLT header ' +
   'fields "ecu", "session", "mcnt", "noar", "type", "subtype", "apid" and "ctid" instead — ' +
   '"session" may be 0, which is a valid id; missing segments are null (or 0 for "mcnt"/' +
-  '"noar"). DLT rows also carry "timestamp": the row time as "seconds.microseconds" — ' +
-  'integer seconds since the UTC epoch with microseconds zero-padded to six digits and no ' +
-  'timezone conversion — the same instant as the row\'s time text; it is absent when the ' +
-  'time is unavailable. Context registration mapping applies to "ctid": vendor CTXT registration frames ' +
+  '"noar"). DLT rows also carry "timestamp": the row time as "minutes:seconds.centiseconds" ' +
+  'derived from the DLT standard-header relative timestamp (0.1 ms counts; minutes are ' +
+  'unbounded and may exceed 59, seconds are floor(counts/10000) mod 60, centiseconds are ' +
+  'floor((counts % 10000)/100) — the same source as the official DLT viewer\'s Timestamp ' +
+  'column). It is independent of the row\'s time text (which comes from the storage-header ' +
+  'wall clock) and is absent when the row carries no relative timestamp. Context registration mapping applies to "ctid": vendor CTXT registration frames ' +
   '(context id "CTXT") register (ecu, apid, short name) to the long name, and rows after the ' +
   'registration — and rows matching a persisted mapping from earlier sessions — carry the ' +
   'long name in "ctid". ' +

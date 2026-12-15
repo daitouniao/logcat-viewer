@@ -6,37 +6,17 @@ using Xunit;
 
 namespace Next.Tests;
 
-/// <summary>复制内容拼装契约（design D4）：按行序、\n 连接、末尾无换行、空选择为空结果。</summary>
-public class CopyTextBuilderTests
-{
-    static LogcorePageRow Row(string text) =>
-        new() { Raw = Encoding.UTF8.GetBytes(text) };
-
-    [Fact]
-    public void JoinsInAscendingOrder()
-    {
-        var text = CopyTextBuilder.Build([Row("first"), Row("second"), Row("third")]);
-        Assert.Equal("first\nsecond\nthird", text);
-    }
-
-    [Fact]
-    public void NoTrailingNewline()
-    {
-        var text = CopyTextBuilder.Build([Row("a"), Row("b")]);
-        Assert.False(text.EndsWith('\n'));
-        Assert.Equal("a\nb", text);
-    }
-
-    [Fact]
-    public void EmptySelectionYieldsEmpty()
-    {
-        Assert.Equal("", CopyTextBuilder.Build([]));
-    }
-}
-
-/// <summary>复制编排契约（design D4）：成功、剪贴板失败、无选中、失败页四条路径。</summary>
+/// <summary>
+/// 复制编排契约（design D4 + 本 change）：compose 注入式拼装——成功、剪贴板失败、
+/// 无选中、失败页四条路径；拼装口径（分号分隔、行首 0 基序号）由
+/// <see cref="TableCopyBuilderTests"/> 与 <see cref="TableCopyHiddenColumnsTests"/> 覆盖。
+/// </summary>
 public class ClipboardCopyTests
 {
+    /// <summary>与宿主同形的拼装（可见列拼装的简化替身：行首 0 基序号 + `;` + 原文）。</summary>
+    static string Compose(IReadOnlyList<LogcorePageRow> rows) =>
+        string.Join("\n", rows.Select(row => $"{row.Ord};{Encoding.UTF8.GetString(row.Raw)}"));
+
     sealed class StringFetcher(ulong totalRows) : IPageFetcher
     {
         public HashSet<long> FailPages { get; } = [];
@@ -87,11 +67,11 @@ public class ClipboardCopyTests
         selection.AddRange(0, 2);
         var clipboard = new FakeClipboard();
 
-        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard);
+        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard, Compose);
 
         Assert.Equal(CopyOutcome.Success, result.Outcome);
         Assert.Equal(3, result.RowCount);
-        Assert.Equal("row-0\nrow-1\nrow-2", Assert.Single(clipboard.Writes));
+        Assert.Equal("0;row-0\n1;row-1\n2;row-2", Assert.Single(clipboard.Writes));
     }
 
     [Fact]
@@ -102,7 +82,7 @@ public class ClipboardCopyTests
         selection.AddRange(0, 2);
         var clipboard = new FakeClipboard { FailOnWrite = true };
 
-        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard);
+        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard, Compose);
 
         Assert.Equal(CopyOutcome.ClipboardFailed, result.Outcome);
         Assert.Empty(clipboard.Writes);
@@ -115,7 +95,7 @@ public class ClipboardCopyTests
         using var provider = new LogPageProvider(new StringFetcher(100), 100);
         var clipboard = new FakeClipboard();
 
-        var result = await ClipboardCopy.CopyAsync(new RowSelection(), provider, clipboard);
+        var result = await ClipboardCopy.CopyAsync(new RowSelection(), provider, clipboard, Compose);
 
         Assert.Equal(CopyOutcome.Nothing, result.Outcome);
         Assert.Empty(clipboard.Writes);
@@ -131,7 +111,7 @@ public class ClipboardCopyTests
         selection.AddRange(0, 5000);
         var clipboard = new FakeClipboard();
 
-        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard);
+        var result = await ClipboardCopy.CopyAsync(selection, provider, clipboard, Compose);
 
         Assert.Equal(CopyOutcome.FetchFailed, result.Outcome);
         Assert.Empty(clipboard.Writes);

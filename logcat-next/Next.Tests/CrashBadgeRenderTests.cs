@@ -26,8 +26,16 @@ public class CrashBadgeRenderTests
         Assert.True(paint.IsCrash);
         Assert.Equal("J", paint.BadgeGlyph);
         Assert.Equal("Crash.Java.Row", paint.RowBrushKey);
-        // 标记只影响行号文本，不影响角标判定
-        Assert.Equal("● 5", CrashPaint.NumberLabel(marked: true, ord: 4));
+        // 标记只影响行号文本，不影响角标判定；`#` 列 0 基显示 ord 原值
+        Assert.Equal("● 4", CrashPaint.NumberLabel(marked: true, ord: 4));
+    }
+
+    /// <summary>`#` 列序号 0 基：首行显示 `0`，对齐官方查看器 Index 口径（本 change 任务 4.1/4.5）。</summary>
+    [Fact]
+    public void NumberLabelIsZeroBased()
+    {
+        Assert.Equal("0", CrashPaint.NumberLabel(marked: false, ord: 0));
+        Assert.Equal("● 0", CrashPaint.NumberLabel(marked: true, ord: 0));
     }
 
     /// <summary>标记的崩溃行同时保留 ● 前缀与独立角标。</summary>
@@ -39,6 +47,6 @@ public class CrashBadgeRenderTests
 
         Assert.Equal("N", paint.BadgeGlyph);
         Assert.StartsWith("● ", label);
-        Assert.Equal("● 10", label);
+        Assert.Equal("● 9", label);
     }
 }

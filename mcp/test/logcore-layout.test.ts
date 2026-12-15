@@ -1,5 +1,5 @@
 /**
- * 页布局 v3 解码测试。
+ * 页布局 v4 解码测试。
  *
  * 直接按 `crates/core/src/page.rs` 的编码逻辑合成缓冲，验证解码器与引擎
  * 布局的逐字段对齐；幻数不符、版本不符、缓冲截断、表计数不一致均须抛布局错误。
@@ -41,6 +41,10 @@ interface EncodedRow {
   tsSecs?: number;
   /** DLT 时间戳微秒；非 DLT 行缺省。 */
   tsMicros?: number;
+  /** DLT 相对时间戳计数（0.1ms）；hasTm 为假时缺省（值为 0 也无效）。 */
+  tm?: number;
+  /** 相对时间戳存在标志；缺省为 false。 */
+  hasTm?: boolean;
 }
 
 const NO_REF = 0xffff_ffff;
@@ -83,7 +87,8 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
     recordView.setUint32(base, row.docRow, true);
     records[base + 4] = row.level;
     records[base + 5] =
-      (row.crashKind === null ? 0 : 0x01) | (row.session == null ? 0 : 0x04);
+      (row.crashKind === null ? 0 : 0x01) | (row.session == null ? 0 : 0x04) |
+      (row.hasTm ? 0x08 : 0);
     records[base + 6] = row.crashKind ?? 0;
     records[base + 7] = 0;
     recordView.setInt32(base + 8, row.pid, true);
@@ -106,7 +111,8 @@ function encodePage(rows: EncodedRow[]): Uint8Array {
     records[base + 77] = row.noar ?? 0;
     recordView.setBigUint64(base + 80, BigInt(row.tsSecs ?? 0), true);
     recordView.setUint32(base + 88, row.tsMicros ?? 0, true);
-    // 92–95 为对齐填充，records 初始化为 0。
+    // v4：原 4 字节填充槽承载 DLT 相对时间戳（无值时为零）。
+    recordView.setUint32(base + 92, row.tm ?? 0, true);
     textOff += texts[index]!.length;
   });
 
@@ -157,7 +163,7 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-describe('页布局 v3 解码', () => {
+describe('页布局 v4 解码', () => {
   it('逐字段解码引擎编码的一页', () => {
     const page = encodePage([
       {
@@ -220,7 +226,7 @@ describe('页布局 v3 解码', () => {
     assert.equal(rows[0]?.timestamp, null, '非 DLT 行无时间戳');
   });
 
-  it('decodePage v3 DLT row', () => {
+  it('decodePage v4 DLT row（无 tm 时走数值时间戳）', () => {
     const rows = decodePage(encodePage([
       {
         docRow: 7,
@@ -261,7 +267,84 @@ describe('页布局 v3 解码', () => {
     assert.match(row?.text ?? '', /\[MGUL\] \[100\]/);
   });
 
-  it('decodePage v3 non-DLT defaults', () => {
+  it('decodePage v4：携带 tm 的行按 分:秒.百分秒 下发', () => {
+    const rows = decodePage(encodePage([
+      {
+        docRow: 0,
+        level: 3,
+        pid: -1,
+        tid: -1,
+        moff: 0,
+        crashKind: null,
+        text: 'dlt relative line',
+        tag: NO_REF,
+        exc: NO_REF,
+        pkg: NO_REF,
+        ecu: 0,
+        session: 100,
+        mcnt: 1,
+        noar: 1,
+        tm: 72_453,
+        hasTm: true,
+      },
+      {
+        docRow: 1,
+        level: 3,
+        pid: -1,
+        tid: -1,
+        moff: 0,
+        crashKind: null,
+        text: 'dlt relative minutes',
+        tag: NO_REF,
+        exc: NO_REF,
+        pkg: NO_REF,
+        ecu: 0,
+        session: 100,
+        mcnt: 2,
+        noar: 1,
+        tm: 54_000_000,
+        hasTm: true,
+      },
+    ]));
+
+    // 72453 计数 = 7.2453 秒 → 0:07.24；54000000 计数 = 90 分钟整 → 90:00.00。
+    assert.equal(rows[0]?.hasTm, true);
+    assert.equal(rows[0]?.tm, 72_453);
+    assert.equal(rows[0]?.timestamp, '0:07.24');
+    assert.equal(rows[1]?.timestamp, '90:00.00');
+  });
+
+  it('decodePage v4：flags 未置 tm 位时 tm 值被忽略', () => {
+    const rows = decodePage(encodePage([
+      {
+        docRow: 0,
+        level: 3,
+        pid: -1,
+        tid: -1,
+        moff: 0,
+        crashKind: null,
+        text: 'no tm flag',
+        tag: NO_REF,
+        exc: NO_REF,
+        pkg: NO_REF,
+        ecu: 0,
+        session: 100,
+        mcnt: 1,
+        noar: 1,
+        tsSecs: 1,
+        tsMicros: 2,
+        tm: 999_999,
+        hasTm: false,
+      },
+    ]));
+
+    assert.equal(rows[0]?.hasTm, false);
+    assert.equal(rows[0]?.tm, 999_999);
+    // 未置位即走数值时间戳口径，tm 不参与。
+    assert.equal(rows[0]?.timestamp, '1.000002');
+  });
+
+  it('decodePage v4 non-DLT defaults', () => {
     const rows = decodePage(encodePage([
       {
         docRow: 0,
@@ -323,7 +406,7 @@ describe('页布局 v3 解码', () => {
       assert.fail('应当抛出版本不符的失败');
     } catch (error) {
       assert.ok(error instanceof PageLayoutVersionError);
-      assert.match(error.message, /v3/);
+      assert.match(error.message, /v4/);
       assert.match(error.message, /v1/);
     }
   });

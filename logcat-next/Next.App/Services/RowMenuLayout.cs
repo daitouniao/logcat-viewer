@@ -1,11 +1,10 @@
 namespace Next.App.Services;
 
-/// <summary>日志区上下文菜单项种类（design D1）。</summary>
+/// <summary>日志区上下文菜单项种类（design D1；复制项合并为本 change 单一「复制」）。</summary>
 public enum RowMenuItemKind
 {
     Separator,
-    CopyOriginal,
-    CopyAsTable,
+    Copy,
     FilterByTag,
     FilterByPid,
     FilterByTid,
@@ -51,8 +50,7 @@ public sealed record RowMenuItem(RowMenuItemKind Kind, string LabelKey, IReadOnl
 /// </summary>
 public static class RowMenuLayout
 {
-    public const string CopyOriginalKey = "Menu.CopyOriginal";
-    public const string CopyAsTableKey = "Menu.CopyAsTable";
+    public const string CopyKey = "Menu.Copy";
     public const string FilterByTagKey = "Menu.FilterByTag";
     public const string FilterByPidKey = "Menu.FilterByPid";
     public const string FilterByTidKey = "Menu.FilterByTid";
@@ -61,7 +59,7 @@ public static class RowMenuLayout
     public const string ViewDetailKey = "Menu.ViewDetail";
 
     /// <summary>
-    /// 组成菜单项：命中数据行（target 非空）时给出完整有序序列，未命中（留白）时只有两项复制。
+    /// 组成菜单项：命中数据行（target 非空）时给出完整有序序列，未命中（留白）时只有「复制」。
     /// </summary>
     /// <param name="target">目标行取值；null = 未命中数据行（留白右键）。</param>
     /// <param name="textFilterEnabled">文本条件门控（过滤动作的可用性）。</param>
@@ -78,8 +76,7 @@ public static class RowMenuLayout
         var canCopy = selectionCount > 0;
         var copyItems = new List<RowMenuItem>
         {
-            new(RowMenuItemKind.CopyOriginal, CopyOriginalKey, [selectionCount], canCopy),
-            new(RowMenuItemKind.CopyAsTable, CopyAsTableKey, [selectionCount], canCopy),
+            new(RowMenuItemKind.Copy, CopyKey, [selectionCount], canCopy),
         };
 
         var groups = new List<IReadOnlyList<RowMenuItem>> { copyItems };

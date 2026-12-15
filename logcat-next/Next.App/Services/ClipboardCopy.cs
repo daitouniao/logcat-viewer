@@ -29,15 +29,15 @@ internal readonly record struct CopyResult(CopyOutcome Outcome, long RowCount);
 internal static class ClipboardCopy
 {
     /// <summary>
-    /// 复制编排（design D4）：按触发时刻的选择快照逐区间取行，后台拼装后写剪贴板。
+    /// 复制编排（design D4 + 本 change D4）：按触发时刻的选择快照逐区间取行，后台拼装后写剪贴板。
     /// 任一行取不到即整体失败（宁缺勿假），失败不自动重试；复制完成后不清空选择。
-    /// <paramref name="compose"/> 缺省为原文拼装；表格复制传表格拼装（design D14）。
+    /// 拼装函数为必填（宿主传可见列拼装；原文拼装已随复制口径统一退役）。
     /// </summary>
     internal static async Task<CopyResult> CopyAsync(
         RowSelection selection,
         IViewRowSource provider,
         IClipboardSink clipboard,
-        Func<IReadOnlyList<LogcorePageRow>, string>? compose = null)
+        Func<IReadOnlyList<LogcorePageRow>, string> compose)
     {
         if (selection.IsEmpty)
         {
@@ -59,7 +59,7 @@ internal static class ClipboardCopy
             rows.AddRange(page);
         }
 
-        var text = compose is not null ? compose(rows) : CopyTextBuilder.Build(rows);
+        var text = compose(rows);
         try
         {
             await clipboard.SetTextAsync(text).ConfigureAwait(true);

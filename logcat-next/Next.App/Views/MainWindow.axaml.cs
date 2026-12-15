@@ -29,6 +29,8 @@ public partial class MainWindow : Window
     readonly MainViewModel _vm = new(scheduleAutoApply: FilterAutoApplyTimer.Schedule);
     readonly RowSelection _selection = new();
     readonly SelectionGesture _gesture;
+    /// <summary>条件输入框集合（本 change D5）：隧道绑定与快捷键让位判定共用。</summary>
+    IReadOnlyList<Control> _conditionBoxes = [];
     ColumnLayout _layout;
     readonly List<SeparatorSlot> _separators = new();
     readonly ImeCommitSuppressor _imeSuppressor = new();
@@ -162,8 +164,10 @@ public partial class MainWindow : Window
         FilterRow.SizeChanged += (_, _) => LayoutFilterRow();
         KeyDown += OnKeyDown;
         // 输入框内的回车 / Esc 走隧道阶段先于文本框处理；输入法组合期间不触发（design D10）
-        foreach (var box in new[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox,
-                     EcuBox, SessionBox, McntBox, NoarBox, TypeBox, SubtypeBox, ApidBox, CtidBox })
+        // 框集合唯一数据源（本 change D5）：隧道绑定与快捷键让位判定共用，防新增框漏接
+        _conditionBoxes = new Control[] { FilterBox, MinuteBox, PidBox, TidBox, TagBox,
+            EcuBox, SessionBox, McntBox, NoarBox, TypeBox, SubtypeBox, ApidBox, CtidBox };
+        foreach (var box in _conditionBoxes)
         {
             box.AddHandler(KeyDownEvent, OnConditionKeyDown, RoutingStrategies.Tunnel);
             box.TextInput += (_, _) => _vm.AutoApplySuspended = false;
@@ -1137,11 +1141,7 @@ public partial class MainWindow : Window
     }
 
     bool IsFilterControlFocused() =>
-        FilterBox.IsKeyboardFocusWithin
-        || MinuteBox.IsKeyboardFocusWithin
-        || PidBox.IsKeyboardFocusWithin
-        || TidBox.IsKeyboardFocusWithin
-        || TagBox.IsKeyboardFocusWithin
+        _conditionBoxes.Any(box => box.IsKeyboardFocusWithin)
         || LevelButton.IsKeyboardFocusWithin
         || AdvancedFilterButton.IsKeyboardFocusWithin
         || _levelOpen
@@ -1620,14 +1620,14 @@ public partial class MainWindow : Window
             return;
         }
         e.Handled = true;
-        await CopySelectionCoreAsync(asTable: false);
+        await CopySelectionCoreAsync();
     }
 
     /// <summary>
-    /// 复制核心（design D14）：原文与表格行共用取行与反馈链路，仅拼装函数不同；
-    /// 无选中不执行复制（右键菜单入口同样如此），进行中重入忽略。
+    /// 复制核心（design D14 + 本 change D4）：Ctrl+C 与右键「复制」统一走可见列拼装
+    /// （分号分隔、行首 0 基序号），无选中不执行复制，进行中重入忽略。
     /// </summary>
-    async Task CopySelectionCoreAsync(bool asTable)
+    async Task CopySelectionCoreAsync()
     {
         if (_selection.IsEmpty || _vm.Provider is not { } provider)
         {
@@ -1646,9 +1646,9 @@ public partial class MainWindow : Window
                 _vm.ShowCopyClipboardFailed();
                 return;
             }
-            Func<IReadOnlyList<LogcorePageRow>, string>? compose = asTable
-                ? rows => TableCopyBuilder.Build(rows, CopyDataColumns(), LogCanvas.IsDltLayout(_layout))
-                : null;            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
+            Func<IReadOnlyList<LogcorePageRow>, string> compose = rows =>
+                TableCopyBuilder.Build(rows, CopyDataColumns(), LogCanvas.IsDltLayout(_layout));
+            var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
             switch (result.Outcome)
             {
                 case CopyOutcome.Success:
@@ -1856,11 +1856,8 @@ public partial class MainWindow : Window
         {
             switch (item.Kind)
             {
-                case RowMenuItemKind.CopyOriginal:
-                    await CopySelectionCoreAsync(asTable: false);
-                    break;
-                case RowMenuItemKind.CopyAsTable:
-                    await CopySelectionCoreAsync(asTable: true);
+                case RowMenuItemKind.Copy:
+                    await CopySelectionCoreAsync();
                     break;
                 case RowMenuItemKind.ToggleMark when record is { } markRow:
                     _vm.ToggleMark(markRow.Ord);   // 过滤视图同样按源文件行号切换
@@ -1879,7 +1876,7 @@ public partial class MainWindow : Window
     /// </summary>
     async Task OpenRecordDetailAsync(LogcorePageRow record)
     {
-        var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord + 1);
+        var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord);
         var crash = record.CrashKind is { } kind
             ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
             : null;

@@ -39,7 +39,7 @@ public sealed class RecordContextReader
             var lines = rows
                 .OrderBy(static row => row.Ord)
                 .Select(row => new RecordContextLine(
-                    row.Ord + 1,
+                    row.Ord,
                     Encoding.UTF8.GetString(row.Raw),
                     row.Ord == anchor))
                 .ToArray();

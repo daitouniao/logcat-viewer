@@ -620,6 +620,7 @@ fn validate_options(options: &ExportOptions, payload: &Payload) -> CoreResult<()
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
 enum CellValue<'a> {
     Null,
     Int(i64),
@@ -627,6 +628,8 @@ enum CellValue<'a> {
     Str(&'a str),
     /// 数值时间戳（秒, 微秒）：按 `秒.微秒` 六位零填充写出。
     Timestamp(u64, u32),
+    /// DLT 相对时间戳（0.1 毫秒计数）：按 `分:秒.百分秒` 写出（design D1）。
+    Tm(u32),
 }
 
 fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
@@ -670,8 +673,11 @@ fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
         }
         "ecu" => option_str(row.ecu.as_deref()),
         "timestamp" => {
-            // 与界面同形：秒.微秒（微秒六位零填充）；非 DLT 行无数值时间戳
-            if row.ts_secs == 0 && row.ts_micros == 0 {
+            // 与界面同形：有相对时间戳按 `分:秒.百分秒`（二进制 DLT 源），
+            // 否则数值时间戳 `秒.微秒`（外部导出文本源）；两者皆无为空
+            if row.has_tm {
+                CellValue::Tm(row.tm)
+            } else if row.ts_secs == 0 && row.ts_micros == 0 {
                 CellValue::Null
             } else {
                 CellValue::Timestamp(row.ts_secs, row.ts_micros)
@@ -703,6 +709,15 @@ fn timestamp_text(secs: u64, micros: u32) -> String {
     format!("{secs}.{micros:06}")
 }
 
+/// DLT 相对时间戳换算（design D1）：分不封顶、秒两位、百分秒两位；
+/// 1 百分秒 = 100 计数。例：计数 72453 → `0:07.24`，54000000 → `90:00.00`。
+pub(crate) fn tm_text(tm: u32) -> String {
+    let minutes = tm / 600_000;
+    let seconds = (tm / 10_000) % 60;
+    let centis = (tm % 10_000) / 100;
+    format!("{minutes}:{seconds:02}.{centis:02}")
+}
+
 fn write_csv_header<W: Write>(writer: &mut W, columns: &[&str]) -> io::Result<()> {
     for (index, id) in columns.iter().enumerate() {
         if index > 0 {
@@ -728,6 +743,7 @@ fn write_csv_row<W: Write>(
             CellValue::UInt(value) => write!(writer, "{value}")?,
             CellValue::Str(value) => write_csv_field(writer, value)?,
             CellValue::Timestamp(secs, micros) => write_csv_field(writer, &timestamp_text(secs, micros))?,
+            CellValue::Tm(tm) => write_csv_field(writer, &tm_text(tm))?,
         }
     }
     writer.write_all(b"\n")
@@ -767,6 +783,7 @@ fn write_json_row<W: Write>(
             CellValue::UInt(number) => Value::Number(number.into()),
             CellValue::Str(text) => Value::String(text.to_string()),
             CellValue::Timestamp(secs, micros) => Value::String(timestamp_text(secs, micros)),
+            CellValue::Tm(tm) => Value::String(tm_text(tm)),
         };
         object.insert((*id).to_string(), value);
     }
@@ -2009,6 +2026,28 @@ mod tests {
         assert!(values[1]["level"].is_null());
         assert!(values[1]["pid"].is_null());
         assert!(values[1]["tid"].is_null());
+    }
+
+    #[test]
+    fn export_dlt_timestamp_formats_tm() {
+        // D1 换算：1 百分秒 = 100 计数，分不封顶
+        assert_eq!(tm_text(72_453), "0:07.24");
+        assert_eq!(tm_text(54_000_000), "90:00.00");
+        assert_eq!(tm_text(0), "0:00.00");
+        // 列取值判序：有 tm 出相对时间形态，否则数值时间戳，皆无为空
+        let mut row = crate::page::PageRow::default();
+        let entry = PageEntry { row: row.clone(), text: Vec::new(), time_start: 0, time_len: 0 };
+        assert!(matches!(cell_value(&entry, "timestamp"), CellValue::Null));
+        row.has_tm = true;
+        row.tm = 72_453;
+        let entry = PageEntry { row: row.clone(), text: Vec::new(), time_start: 0, time_len: 0 };
+        assert_eq!(cell_value(&entry, "timestamp"), CellValue::Tm(72_453));
+        row.has_tm = false;
+        row.tm = 0;
+        row.ts_secs = 1_791_878_400;
+        row.ts_micros = 0;
+        let entry = PageEntry { row, text: Vec::new(), time_start: 0, time_len: 0 };
+        assert_eq!(cell_value(&entry, "timestamp"), CellValue::Timestamp(1_791_878_400, 0));
     }
 
     #[test]

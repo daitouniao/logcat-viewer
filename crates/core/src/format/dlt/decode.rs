@@ -226,6 +226,8 @@ pub struct DltDecoder {
     base: u64,
     /// 上下文注册长短名缓存（dlt-ctxt-longname-cache，design D2–D5）。
     ctxt: CtxtState,
+    /// 与 `out` 行序一一对应的相对时间戳旁路：WTMS 置位为 `Some(计数)`，否则 `None`。
+    pending_tms: Vec<Option<u32>>,
 }
 
 impl DltDecoder {
@@ -235,6 +237,7 @@ impl DltDecoder {
             stats: DecodeStats::default(),
             base: 0,
             ctxt: CtxtState::new(),
+            pending_tms: Vec::new(),
         }
     }
 
@@ -270,6 +273,11 @@ impl DltDecoder {
 
     pub fn stats(&self) -> DecodeStats {
         self.stats
+    }
+
+    /// 取走并清空相对时间戳旁路（与已产出行序一一对应；调用方不取则丢弃）。
+    pub fn take_tms(&mut self) -> Vec<Option<u32>> {
+        std::mem::take(&mut self.pending_tms)
     }
 
     /// 聚合计数 + 分桶累加（事件细节在 wants_detail 时由调用点构造推送）。
@@ -329,9 +337,10 @@ impl DltDecoder {
                 return;
             }
             match decode_record(&self.buf[..need], diag.snap_detail(), &mut self.ctxt) {
-                Ok(line) => {
+                Ok((line, tm)) => {
                     self.advance(need);
                     out.push(line);
+                    self.pending_tms.push(tm);
                 }
                 Err(fail) => {
                     let ev = SkipEvent {
@@ -429,9 +438,11 @@ fn payload_snapshot(rec: &[u8], start: usize, snap: Option<usize>) -> Option<Str
 }
 
 /// 解析一条完整记录（存储头 + 标准头 + extra + UEH + payload）为规范文本行。
+/// 成功时随行返回相对时间戳：WTMS 置位取标准头扩展 tm 计数（大端，0.1ms 单位），
+/// 未置位为 `None`（MUST NOT 以存储头时间替代，design D2/D3）。
 /// 层序校验失败返回细分原因（调用方按损坏 resync）；`ctxt` 为上下文注册长短名
 /// 缓存（注册识别在此产行时点进行，design D1/D2/D3/D7）。
-fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Result<String, RecFail> {
+fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Result<(String, Option<u32>), RecFail> {
     if rec.len() < STORAGE_HEADER_BYTES + STD_HEADER_BYTES {
         return Err(RecFail {
             reason: FailReason::Layer,
@@ -578,9 +589,20 @@ fn decode_record(rec: &[u8], snap: Option<usize>, ctxt: &mut CtxtState) -> Resul
         format!("[{}] {}", id, hex_string(&payload[4..]))
     };
 
-    Ok(format_line(
-        seconds, micros, &ecu, session, mcnt, noar, &apid, &ctid_out, mstp, mtin, &message,
-        has_ueh,
+    // 相对时间戳（design D2/D3）：WTMS 置位时 tm 位于 extra 段 WEID/WSID 之后，大端计数
+    let tm = if htyp & 0x10 != 0 {
+        let tm_off = extra_start + usize::from(htyp & 0x04 != 0) * 4 + usize::from(htyp & 0x08 != 0) * 4;
+        Some(u32::from_be_bytes([rec[tm_off], rec[tm_off + 1], rec[tm_off + 2], rec[tm_off + 3]]))
+    } else {
+        None
+    };
+
+    Ok((
+        format_line(
+            seconds, micros, &ecu, session, mcnt, noar, &apid, &ctid_out, mstp, mtin, &message,
+            has_ueh,
+        ),
+        tm,
     ))
 }
 
