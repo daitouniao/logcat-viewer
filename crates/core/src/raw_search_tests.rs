@@ -7,7 +7,16 @@ use std::path::Path;
 
 use crate::error;
 use crate::raw_search::{RawSearchParams, RawSearchOutput, MAX_HITS_CAP, MAX_OFFSET_CAP};
-use crate::testutil::temp_dir;
+use crate::testutil::temp_dir as testutil_temp_dir;
+
+/// 夹具目录自成一棵隔离的 git 根（建空 `.git` 目录）：ignore crate 碰到 `.git`
+/// 边界即不再向上继承 ignore 规则，避免宿主仓库根的 `.gitignore` 误伤夹具
+/// （如仓库忽略 `*.log`，而 TMP 被指到仓库内 `.tmp-test-temp` 时会整批漏搜）。
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = testutil_temp_dir(tag);
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    dir
+}
 
 fn params(path: &Path, pattern: &str) -> RawSearchParams {
     RawSearchParams {

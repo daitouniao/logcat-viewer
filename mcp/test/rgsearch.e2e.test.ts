@@ -44,6 +44,9 @@ let fixtureDir = '';
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-'));
+  // 夹具自成一棵隔离的 git 根：空 `.git` 目录让 ignore crate 不再向上继承
+  // 父目录的 .gitignore（TMP 若指到仓库内，仓库的 `*.log` 会误伤夹具）。
+  mkdirSync(path.join(fixtureDir, '.git'));
   writeFileSync(path.join(fixtureDir, 'a.log'), 'alpha\nerror: disk full\nbeta\n', 'utf8');
   writeFileSync(path.join(fixtureDir, 'b.txt'), 'error: timeout in txt\n', 'utf8');
   mkdirSync(path.join(fixtureDir, 'sub'));

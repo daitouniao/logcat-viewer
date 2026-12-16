@@ -2790,9 +2790,17 @@ mod tests {
         (code, value)
     }
 
+    /// raw_search 夹具目录：建空 `.git` 隔离宿主仓库根的 `.gitignore`
+    /// （ignore crate 遇 `.git` 边界即停止继承父目录 ignore 规则）。
+    fn raw_search_dir(tag: &str) -> std::path::PathBuf {
+        let dir = temp_dir(tag);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        dir
+    }
+
     #[test]
     fn cabi_raw_search_roundtrip() {
-        let dir = temp_dir("ffi-rawsearch-rt");
+        let dir = raw_search_dir("ffi-rawsearch-rt");
         text_file(&dir, "a.log", &["plain", "needle one", "plain"]);
         let req = serde_json::json!({
             "path": dir.to_string_lossy(),
@@ -2814,7 +2822,7 @@ mod tests {
 
     #[test]
     fn cabi_raw_search_modes() {
-        let dir = temp_dir("ffi-rawsearch-modes");
+        let dir = raw_search_dir("ffi-rawsearch-modes");
         text_file(&dir, "a.log", &["needle", "needle"]);
         // count 形态。
         let req = serde_json::json!({
@@ -2853,7 +2861,7 @@ mod tests {
 
     #[test]
     fn cabi_raw_search_error_codes() {
-        let dir = temp_dir("ffi-rawsearch-err");
+        let dir = raw_search_dir("ffi-rawsearch-err");
         text_file(&dir, "a.log", &["plain"]);
         // 取值域硬帽：引擎权威拒绝（INVALID_ARG）。
         let req = serde_json::json!({
