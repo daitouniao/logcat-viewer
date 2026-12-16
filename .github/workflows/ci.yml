@@ -14,6 +14,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 引擎构建前置：core 以相对路径 path 依赖仓库同级的 ripgrep clone
+      # （change rg-kernel-search design D1）；rev 与 docs/BUILDING.md 一致。
+      - name: Clone ripgrep (sibling path dependency)
+        run: |
+          git clone https://github.com/BurntSushi/ripgrep.git ../ripgrep
+          git -C ../ripgrep checkout 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
+
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
         with:
@@ -131,7 +138,10 @@ jobs:
 
       # 引擎构建前置：core 以相对路径 path 依赖仓库同级的 ripgrep clone
       # （change rg-kernel-search design D1）；rev 与 docs/BUILDING.md 一致。
+      # 本作业 defaults.run.working-directory = mcp，这两步必须回仓库根执行：
+      # 否则 clone 落在仓库内、cargo build 也找不到同级的 ../ripgrep。
       - name: Clone ripgrep (sibling path dependency)
+        working-directory: ${{ github.workspace }}
         run: |
           git clone https://github.com/BurntSushi/ripgrep.git ../ripgrep
           git -C ../ripgrep checkout 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
@@ -140,6 +150,7 @@ jobs:
       # 工具链由仓库根 rust-toolchain.toml 钉住，runner 自带 rustup 自动安装；
       # target 目录由根 .cargo/config.toml 固定到 logcore/target。
       - name: Build logcore (engine dll for e2e)
+        working-directory: ${{ github.workspace }}
         run: cargo build -p logcore
 
       # SDK 本身要求 Node ≥ 20；本工程的开发/测试流程要求 ≥ 22.6（测试运行器的 glob 支持）。
