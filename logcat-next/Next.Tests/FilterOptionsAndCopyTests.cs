@@ -156,7 +156,8 @@ public class FilterOptionsTests
 }
 
 /// <summary>
-/// 复制为表格行拼装（A6）：0 基行号起头、`;` 分隔、界面列序、崩溃行正文还原全文、不转义。
+/// 复制拼装回归（A6 + copy-source-text）：Logcat 源崩溃行整行原文；Dlt 源 0 基行号起头、
+/// `;` 分隔、界面列序、不转义。Logcat 源常规原样输出口径见 TableCopySourceFormatTests。
 /// </summary>
 public class TableCopyBuilderTests
 {
@@ -176,35 +177,15 @@ public class TableCopyBuilderTests
     };
 
     [Fact]
-    public void BuildsNumberAndColumnsInUiOrder()
-    {
-        var text = TableCopyBuilder.Build(
-            [Row(4, message: "a;b")],
-            ["time", "pid", "tid", "level", "tag", "message"],
-            dltLayout: false);
-        // 行号 = Ord 原值（0 基，纯数字）；分隔符 `;`；单元格不转义
-        Assert.Equal("4;12-06 09:00:00.000;100;200;I;Activity;a;b", text);
-    }
-
-    [Fact]
-    public void JoinsMultipleRowsWithNewline()
-    {
-        var text = TableCopyBuilder.Build(
-            [Row(0), Row(1)],
-            ["pid", "message"],
-            dltLayout: false);
-        Assert.Equal("0;100;hello\n1;100;hello", text);
-    }
-
-    [Fact]
     public void CrashRow_RestoresFullRawText()
     {
         var raw = System.Text.Encoding.UTF8.GetBytes("12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original");
         var text = TableCopyBuilder.Build(
             [Row(9, level: 5, message: "FATAL EXCEPTION: summary", raw: raw, crashKind: 0)],
             ["level", "message"],
-            dltLayout: false);
-        Assert.Equal("9;E;12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original", text);
+            isDltFormat: false);
+        // Logcat 源崩溃行：源文本行即完整原文，整行原样输出（无序号、无分隔符）
+        Assert.Equal("12-06 09:00:00.000 100/200 Activity FATAL EXCEPTION: full original", text);
     }
 
     [Fact]
@@ -220,7 +201,7 @@ public class TableCopyBuilderTests
             Message = "msg",
             Raw = System.Text.Encoding.UTF8.GetBytes("raw"),
         };
-        var text = TableCopyBuilder.Build([row], ["time", "ecu", "apid", "message"], dltLayout: true);
+        var text = TableCopyBuilder.Build([row], ["time", "ecu", "apid", "message"], isDltFormat: true);
         // DLT 级别码 0：级别留空；不出现 logcat 专有列
         Assert.DoesNotContain("V;", text);
         Assert.Equal("2;12-06 09:00:00.000;MGUL;APP;msg", text);

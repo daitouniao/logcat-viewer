@@ -1624,8 +1624,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 复制核心（design D14 + 本 change D4）：Ctrl+C 与右键「复制」统一走可见列拼装
-    /// （分号分隔、行首 0 基序号），无选中不执行复制，进行中重入忽略。
+    /// 复制核心（design D14 + copy-source-text D1/D2）：Ctrl+C 与右键「复制」统一入口，
+    /// 拼装按源格式分派——Logcat 源输出记录源文本原样，Dlt 源按可见列拼装
+    /// （分号分隔、行首 0 基序号）；无选中不执行复制，进行中重入忽略。
     /// </summary>
     async Task CopySelectionCoreAsync()
     {
@@ -1647,7 +1648,7 @@ public partial class MainWindow : Window
                 return;
             }
             Func<IReadOnlyList<LogcorePageRow>, string> compose = rows =>
-                TableCopyBuilder.Build(rows, CopyDataColumns(), LogCanvas.IsDltLayout(_layout));
+                TableCopyBuilder.Build(rows, CopyDataColumns(), ColumnLayout.IsDltFormat(_vm.SourceFormat));
             var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
             switch (result.Outcome)
             {

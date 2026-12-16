@@ -5,7 +5,7 @@ using Next.Interop;
 namespace Next.Tests;
 
 /// <summary>
-/// 表格行复制按可见列输出（本 change 任务 2.10/D7）：被隐藏的列不输出，列序与界面一致。
+/// Dlt 源表格复制按可见列输出（copy-source-text 前既有口径）：被隐藏的列不输出，列序与界面一致。
 /// </summary>
 public class TableCopyHiddenColumnsTests
 {
@@ -27,7 +27,7 @@ public class TableCopyHiddenColumnsTests
     public void HiddenColumnsAreOmitted()
     {
         var text = TableCopyBuilder.Build(
-            [Row(0)], ["time", "ecu", "type", "message"], dltLayout: true);
+            [Row(0)], ["time", "ecu", "type", "message"], isDltFormat: true);
 
         Assert.Equal("0;12-06 09:00:00.000;MGUL;log;hello", text);
         Assert.DoesNotContain("APP", text);
@@ -37,7 +37,7 @@ public class TableCopyHiddenColumnsTests
     public void TimestampColumnIsCopied()
     {
         var text = TableCopyBuilder.Build(
-            [Row(2)], ["timestamp", "message"], dltLayout: true);
+            [Row(2)], ["timestamp", "message"], isDltFormat: true);
 
         Assert.Equal("2;1700000000.000001;hello", text);
     }
@@ -46,7 +46,7 @@ public class TableCopyHiddenColumnsTests
     [Fact]
     public void HiddenMessageColumnEndsAtLastVisibleColumn()
     {
-        var text = TableCopyBuilder.Build([Row(0)], ["ecu"], dltLayout: true);
+        var text = TableCopyBuilder.Build([Row(0)], ["ecu"], isDltFormat: true);
 
         Assert.Equal("0;MGUL", text);
     }

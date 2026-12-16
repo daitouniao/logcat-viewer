@@ -7,9 +7,10 @@ using Xunit;
 namespace Next.Tests;
 
 /// <summary>
-/// 复制编排契约（design D4 + 本 change）：compose 注入式拼装——成功、剪贴板失败、
-/// 无选中、失败页四条路径；拼装口径（分号分隔、行首 0 基序号）由
-/// <see cref="TableCopyBuilderTests"/> 与 <see cref="TableCopyHiddenColumnsTests"/> 覆盖。
+/// 复制编排契约（design D4 + copy-source-text）：compose 注入式拼装——成功、剪贴板失败、
+/// 无选中、失败页四条路径；拼装口径（Logcat 源源文本原样、Dlt 源分号分隔与行首 0 基序号）由
+/// <see cref="TableCopyBuilderTests"/>、<see cref="TableCopyHiddenColumnsTests"/> 与
+/// <see cref="TableCopySourceFormatTests"/> 覆盖。
 /// </summary>
 public class ClipboardCopyTests
 {
