@@ -120,6 +120,8 @@ pub(crate) struct Shared {
     stop_cv: Condvar,
     /// 「入排空快照」与「消化批次计数」互斥，保证排空进度结束时 value == total。
     drain_sync: Mutex<()>,
+    /// 终态汇口门锁：终态「事件发布 → 状态存储」与作废胜者判定互斥。
+    terminal_gate: Mutex<()>,
     /// 段化列存的当前发布版本：装载按块追加，读侧取快照。
     live: LiveIndex,
     /// 正常排空后保留的已定稿索引器：仅 `promote` 取走结算为 `Payload`。
@@ -142,6 +144,13 @@ pub(crate) struct Shared {
     finalize_cv: Condvar,
     #[cfg(any(test, feature = "test-support"))]
     finalize_waiting: AtomicBool,
+    /// 测试闸门：拦在终态事件发布之后、终态状态存储之前。
+    #[cfg(any(test, feature = "test-support"))]
+    terminal_store_gate: Mutex<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    terminal_store_cv: Condvar,
+    #[cfg(any(test, feature = "test-support"))]
+    terminal_store_waiting: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     chunk_first: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -195,6 +204,7 @@ impl Shared {
             stop_outcome: Mutex::new(crate::error::OK),
             stop_cv: Condvar::new(),
             drain_sync: Mutex::new(()),
+            terminal_gate: Mutex::new(()),
             live: LiveIndex::new(),
             settle: Mutex::new(None),
             live_query: LiveQueryRegistry::default(),
@@ -214,6 +224,12 @@ impl Shared {
             finalize_cv: Condvar::new(),
             #[cfg(any(test, feature = "test-support"))]
             finalize_waiting: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            terminal_store_gate: Mutex::new(true),
+            #[cfg(any(test, feature = "test-support"))]
+            terminal_store_cv: Condvar::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            terminal_store_waiting: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             chunk_first: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -335,6 +351,39 @@ impl Shared {
                 self.finalize_waiting.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    /// 测试闸门：拦住终态汇口在「终态事件发布」之后、「终态状态存储」之前。
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_terminal_store(&self) {
+        *self.terminal_store_gate.lock().unwrap() = false;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn release_terminal_store(&self) {
+        *self.terminal_store_gate.lock().unwrap() = true;
+        self.terminal_store_cv.notify_all();
+    }
+
+    fn wait_terminal_store_gate(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let mut open = self.terminal_store_gate.lock().unwrap();
+            if !*open {
+                self.terminal_store_waiting.store(true, Ordering::SeqCst);
+                while !*open {
+                    open = self.terminal_store_cv.wait(open).unwrap();
+                }
+                self.terminal_store_waiting.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// 终态汇口（D1/D2）：调用方须持 `terminal_gate`；先发布终态事件，再存终态状态。
+    fn write_terminal_locked(&self, terminal: State, event: Event) {
+        self.events.push(event);
+        self.wait_terminal_store_gate();
+        self.state.store(terminal as u8, Ordering::SeqCst);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -771,28 +820,24 @@ fn lock_inner(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     tolerant_lock(inner)
 }
 
-/// 关键线程 panic 后转入「已作废」（D3 / D4）：仅从关键运行态 CAS，
-/// 胜者发布唯一 panic 终态事件；其余状态只吞掉，不作废、不发事件。
+/// 终态汇口（D1/D2）：所有终态迁移统一先发布终态事件、再存终态状态，观察者一看到终态
+/// 即可在紧接的轮询取走该事件。
+fn emit_terminal(shared: &Shared, terminal: State, event: Event) {
+    let _gate = tolerant_lock(&shared.terminal_gate);
+    shared.write_terminal_locked(terminal, event);
+}
+
+/// 关键线程 panic 后转入「已作废」（D3 / D4）：仅从关键运行态判定（门锁内，胜者唯一），
+/// 发布唯一 panic 终态事件；其余状态只吞掉，不作废、不发事件。
 fn poison_if_active(shared: &Shared) -> bool {
-    let mut current = shared.state.load(Ordering::SeqCst);
-    loop {
-        if !matches!(
-            state_from(current),
-            State::Committing | State::Running | State::Stopping
-        ) {
-            return false;
-        }
-        match shared.state.compare_exchange(
-            current,
-            State::Poisoned as u8,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => break,
-            Err(actual) => current = actual,
-        }
+    let _gate = tolerant_lock(&shared.terminal_gate);
+    if !matches!(
+        state_from(shared.state.load(Ordering::SeqCst)),
+        State::Committing | State::Running | State::Stopping
+    ) {
+        return false;
     }
-    shared.events.push(Event::Error(CoreError::new(PANIC)));
+    shared.write_terminal_locked(State::Poisoned, Event::Error(CoreError::new(PANIC)));
     true
 }
 
@@ -1108,11 +1153,14 @@ impl SourceHandle {
                         planned.to_string_lossy().to_string(),
                         lease_id,
                     ));
-                    self.set_state(State::Failed);
-                    self.shared.events.push(Event::Error(io_error(
-                        req.options.temp_dir.to_string_lossy().to_string(),
-                        &e,
-                    )));
+                    emit_terminal(
+                        &self.shared,
+                        State::Failed,
+                        Event::Error(io_error(
+                            req.options.temp_dir.to_string_lossy().to_string(),
+                            &e,
+                        )),
+                    );
                     return;
                 }
             }
@@ -1198,10 +1246,11 @@ impl SourceHandle {
                 self.set_state(State::Running);
             }
             Err(e) => {
-                self.set_state(State::Failed);
-                self.shared
-                    .events
-                    .push(Event::Error(io_error(temp.to_string_lossy().to_string(), &e)));
+                emit_terminal(
+                    &self.shared,
+                    State::Failed,
+                    Event::Error(io_error(temp.to_string_lossy().to_string(), &e)),
+                );
             }
         }
     }
@@ -1279,8 +1328,7 @@ impl SourceHandle {
                 State::Poisoned => Err(CoreError::new(HANDLE_INVALID)),
                 State::Stopped => Ok(()),
                 State::Stopping => {
-                    self.set_state(State::Stopped);
-                    self.shared.events.push(Event::Stopped);
+                    emit_terminal(&self.shared, State::Stopped, Event::Stopped);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -1323,8 +1371,11 @@ impl SourceHandle {
                 let mut inner = lock_inner(&self.inner);
                 cleanup_resources(&mut inner);
             }
-            self.set_state(State::Failed);
-            self.shared.events.push(Event::Error(CoreError::new(e.code)));
+            emit_terminal(
+                &self.shared,
+                State::Failed,
+                Event::Error(CoreError::new(e.code)),
+            );
             return Err(e);
         }
         let payload = indexer.into_payload();
@@ -1772,6 +1823,19 @@ impl SourceHandle {
         self.shared.finalize_waiting.load(Ordering::SeqCst)
     }
 
+    /// 拦住终态汇口在「终态事件发布」与「终态状态存储」之间；测试放行后继续。
+    pub fn hold_terminal_store(&self) {
+        self.shared.hold_terminal_store();
+    }
+
+    pub fn release_terminal_store(&self) {
+        self.shared.release_terminal_store();
+    }
+
+    pub fn terminal_store_waiting(&self) -> bool {
+        self.shared.terminal_store_waiting.load(Ordering::SeqCst)
+    }
+
     pub fn set_slow_parse(&self, on: bool) {
         self.shared.set_slow_parse(on);
     }
@@ -2084,8 +2148,7 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
                 shared.events.clear();
                 return;
             }
-            shared.state.store(State::Loaded as u8, Ordering::SeqCst);
-            shared.events.push(Event::Done);
+            emit_terminal(&shared, State::Loaded, Event::Done);
             spawn_pending_save(&inner, &shared);
         }
         Err(e) if e.code == CLOSED => {
@@ -2095,8 +2158,7 @@ fn run_loader(inner: Arc<Mutex<Inner>>, shared: Arc<Shared>, marks: Arc<Marks>) 
         }
         Err(e) => {
             cleanup_resources(&mut inner.lock().unwrap());
-            shared.state.store(State::Failed as u8, Ordering::SeqCst);
-            shared.events.push(Event::Error(e));
+            emit_terminal(&shared, State::Failed, Event::Error(e));
         }
     }
 }
@@ -3635,12 +3697,15 @@ fn consume(rx: Receiver<Batch>, file: Arc<File>, path: PathBuf, shared: Arc<Shar
             failed = true;
             shared.discard.store(true, Ordering::SeqCst);
             shared.queued_rows.store(0, Ordering::SeqCst);
-            shared.state.store(State::Failed as u8, Ordering::SeqCst);
-            shared.events.push(Event::Error(
-                CoreError::new(IO_ERROR)
-                    .with("path", Value::from(path.to_string_lossy().to_string()))
-                    .with("osError", Value::from(e.raw_os_error().unwrap_or(0))),
-            ));
+            emit_terminal(
+                &shared,
+                State::Failed,
+                Event::Error(
+                    CoreError::new(IO_ERROR)
+                        .with("path", Value::from(path.to_string_lossy().to_string()))
+                        .with("osError", Value::from(e.raw_os_error().unwrap_or(0))),
+                ),
+            );
             continue;
         }
 

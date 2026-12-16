@@ -2849,6 +2849,34 @@ fn disk_failure_during_drain_is_terminal_error() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn disk_failure_event_precedes_terminal_state() {
+    let dir = temp_dir("disk-fail-order");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![b"keep".to_vec()]).unwrap();
+    wait_rows(&h, 1);
+    h.set_fail_writes(true);
+    h.hold_terminal_store();
+    h.feed(batch("fail", 3)).unwrap();
+    // 汇口被闸门拦在「事件发布后、状态存储前」：事件已可轮询，状态尚未到终态。
+    assert!(wait_until(|| h.terminal_store_waiting()));
+    let events = h.poll_events().unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e.is_terminal()).count(),
+        1,
+        "终态事件先于终态状态可轮询"
+    );
+    assert!(events.iter().any(|e| e.kind() == "error"));
+    assert_eq!(h.state(), State::Running, "状态尚未存储为失败态");
+    h.release_terminal_store();
+    assert!(wait_until(|| h.state() == State::Failed));
+    assert!(h.poll_events().unwrap().is_empty(), "终态事件不重发");
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ── 5.1 事件与进度 ──
 
 #[test]
