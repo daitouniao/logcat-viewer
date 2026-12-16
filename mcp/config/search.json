@@ -1,0 +1,20 @@
+{
+  "allowRoots": [],
+  "defaultExcludes": [
+    "node_modules/**",
+    "target/**",
+    "dist/**",
+    "build/**",
+    "bin/**",
+    "obj/**",
+    "out/**",
+    ".git/**",
+    ".svn/**",
+    ".hg/**",
+    ".idea/**",
+    ".vs/**",
+    "__pycache__/**",
+    "*.pyc"
+  ],
+  "timeoutMs": 20000
+}

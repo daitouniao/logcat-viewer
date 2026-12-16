@@ -19,8 +19,10 @@ import { z } from 'zod';
  * 0.5.0：新增 `close` 工具、rows/context 行级出参模式显式声明截断字段、
  * `info` 增补引擎运行时与缓存目录占用自述（向后兼容的增量；见 change
  * `mcp-hygiene-close-schema-info`）。
+ * 0.6.0：rgsearch 出参模式新增 `timedOut`（必填）与命中 `encoding`（可选），
+ * 工具面增补允许根 / 缺省排除 / 超时声明（见 change `rgsearch-robustness`）。
  */
-export const CONTRACT_VERSION = '0.5.0';
+export const CONTRACT_VERSION = '0.6.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';
@@ -51,6 +53,8 @@ export const ToolErrorCode = {
   Cancelled: 'TOOL_CANCELLED',
   /** 引用的文档标识不存在（或会话内无驻留文档）。 */
   DocNotFound: 'TOOL_DOC_NOT_FOUND',
+  /** 搜索路径越界：不在允许根白名单内，或允许根未配置而整体禁用。 */
+  PathForbidden: 'TOOL_PATH_FORBIDDEN',
   /** 文件代理不可用（未连接 / 拉起失败 / 超时 / 断线 / 协议不符）。 */
   ProxyUnavailable: 'TOOL_PROXY_UNAVAILABLE',
 } as const;

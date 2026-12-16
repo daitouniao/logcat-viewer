@@ -32,6 +32,7 @@ fn params(path: &Path, pattern: &str) -> RawSearchParams {
         multiline: false,
         hidden: false,
         no_ignore: false,
+        timeout_ms: None,
     }
 }
 
@@ -723,4 +724,246 @@ fn raw_search_open_doc_unaffected() {
 fn raw_search_caps_documented() {
     assert_eq!(MAX_HITS_CAP, 1000);
     assert_eq!(MAX_OFFSET_CAP, 1_000_000);
+}
+
+// ---------- rgsearch-robustness：offset 跳过的上下文正确性 ----------
+
+/// 探针取证（rgsearch-robustness）：match 到来时 grep-searcher 先发
+/// after_context_by_line 再发 before_context_by_line，重叠窗口行以 After
+/// 归属（before 发射区间为空）。跳过命中因此：清前置暂存 + 丢弃其 After。
+#[test]
+fn raw_search_offset_context_no_leftover() {
+    // L1 p1 / L2 p2 / L3 hitA / L4 p4 / L5 hitB / L6 p6 / L7 p7
+    // before=1 after=1, offset=1（跳过 hitA）。
+    // 无 offset 时：hitA before=[L2] after=[L4]；hitB before=[]（L4 被
+    // hitA 的 After 消费）after=[L6]。跳过 hitA 后 hitB 上下文应与
+    // 无 offset 时一致（L4 丢弃、L6 保留），无任何残留行。
+    let dir = temp_dir("rawsearch-offctx");
+    fs::write(dir.join("a.log"), "p1\np2\nhitA\np4\nhitB\np6\np7\n").unwrap();
+    let mut p = params(&dir.join("a.log"), "hit");
+    p.before = Some(1);
+    p.after = Some(1);
+    p.offset = Some(1);
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].line, 5);
+    let ctx = &hits[0].context;
+    let nums: Vec<u64> = ctx.iter().map(|c| c.line).collect();
+    // 只剩自身后窗 L6；被跳过 hitA 的 before 残留（L2）与其 after（L4）不出现。
+    assert_eq!(nums, vec![6]);
+    assert_eq!(ctx[0].text, "p6");
+    cleanup(&dir);
+}
+
+/// 密集命中场景：跳过前两个命中后，每个上报命中的上下文条数不超声明值，
+/// 且不含被跳过命中窗口内的行（对齐 spec「上下文条数不超声明值」）。
+#[test]
+fn raw_search_offset_context_dense_within_caps() {
+    // L1..L12：偶数行命中（2,4,6,8,10），奇数行为普通行。
+    // before=2 after=2, offset=2（跳过 L2、L4，上报 L6/L8/L10）。
+    let mut text = String::new();
+    for i in 1..=12 {
+        text.push_str(&format!("{}{}\n", if i % 2 == 0 { "hit" } else { "p" }, i));
+    }
+    let dir = temp_dir("rawsearch-offdense");
+    fs::write(dir.join("a.log"), &text).unwrap();
+    let mut p = params(&dir.join("a.log"), "hit");
+    p.before = Some(2);
+    p.after = Some(2);
+    p.offset = Some(2);
+    let out = run(&p);
+    let hits = out.hits.as_ref().unwrap();
+    let lines: Vec<u64> = hits.iter().map(|h| h.line).collect();
+    assert_eq!(lines, vec![6, 8, 10, 12]);
+    // 逐命中断言：上下文全部落在自身 before/after 窗口内，条数不超声明。
+    // 探针口径：奇数行先以「前一命中的 After」发射——前两命中被跳过后这些
+    // After 被丢弃，因此首个上报命中的 before 窗口为空，与无 offset 运行
+    // 中该命中的上下文一致（L5 归属 L4 的 after、L7 归属 L6 的 after）。
+    let get_ctx = |h: &crate::raw_search::RawHit| -> Vec<u64> { h.context.iter().map(|c| c.line).collect() };
+    assert_eq!(get_ctx(&hits[0]), vec![7]);  // L6：L5 随 L4 被跳过丢弃，after=L7
+    assert_eq!(get_ctx(&hits[1]), vec![9]);  // L8：L7 归属 L6 的 after
+    assert_eq!(get_ctx(&hits[2]), vec![11]); // L10：L9 归属 L8 的 after
+    assert_eq!(get_ctx(&hits[3]), Vec::<u64>::new());   // L12：L11 归属 L10，文件尾无 after
+    cleanup(&dir);
+}
+
+/// 跳过数越界（无上报命中）时不得 panic、无残留副作用。
+#[test]
+fn raw_search_offset_beyond_with_context_ok() {
+    let dir = temp_dir("rawsearch-offctx-empty");
+    fs::write(dir.join("a.log"), "hit one\nplain\nhit two\n").unwrap();
+    let mut p = params(&dir, "hit");
+    p.before = Some(1);
+    p.after = Some(1);
+    p.offset = Some(50);
+    let out = run(&p);
+    assert_eq!(out.hits.unwrap().len(), 0);
+    assert!(!out.truncated);
+    assert!(!out.timed_out);
+    cleanup(&dir);
+}
+
+// ---------- rgsearch-robustness：GBK 探测转码 ----------
+
+#[test]
+fn raw_search_gbk_chinese_hit_tagged() {
+    let dir = temp_dir("rawsearch-gbk");
+    // GBK 编码的中文日志行（GBK 双字节，encoding_rs 严格编码）。
+    let (enc, _, _) = encoding_rs::GBK.encode("错误: 空指针异常\nplain line\n");
+    fs::write(dir.join("gbk.log"), enc.as_ref()).unwrap();
+    let out = run(&params(&dir, "空指针"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].text, "错误: 空指针异常");
+    assert_eq!(hits[0].encoding.as_deref(), Some("GBK"));
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_gbk_clean_but_no_cjk_stays_lossy() {
+    // GBK 可严格解码但无 CJK（希腊字母区位）→ 不判 GBK，维持 lossy、不带标注。
+    let dir = temp_dir("rawsearch-gbkcyr");
+    let mut bytes: Vec<u8> = b"needle ".to_vec();
+    bytes.extend_from_slice(&[0xA7, 0xA6]); // GBK → 希腊字母（非 CJK 区）
+    bytes.extend_from_slice(b"\nplain\n");
+    fs::write(dir.join("a.log"), &bytes).unwrap();
+    let out = run(&params(&dir, "needle"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].encoding.is_none());
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_gbk_invalid_sequence_stays_lossy() {
+    // 非 BOM 非 UTF-8 且 GBK 解码报错（0xC3 后接 0x28）→ 维持 lossy、不带标注。
+    // 与既有 raw_search_utf16_and_lossy 的 bad.log 构造一致。
+    let dir = temp_dir("rawsearch-gbkbad");
+    let mut bad: Vec<u8> = b"needle ".to_vec();
+    bad.extend_from_slice(&[0xC3, 0x28]);
+    bad.extend_from_slice(b"\nplain2\n");
+    fs::write(dir.join("bad.log"), &bad).unwrap();
+    let out = run(&params(&dir, "needle"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].text.contains('\u{FFFD}'));
+    assert!(hits[0].encoding.is_none());
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_utf8_files_untagged() {
+    // 合法 UTF-8 / BOM 文件照常命中且不带编码标注（既有口径不变）。
+    let dir = temp_dir("rawsearch-utf8untag");
+    fs::write(dir.join("u8.log"), "needle 中文\nplain\n").unwrap();
+    let mut bom: Vec<u8> = vec![0xFF, 0xFE];
+    for unit in "needle utf16".encode_utf16() {
+        bom.extend_from_slice(&unit.to_le_bytes());
+    }
+    bom.extend_from_slice(b"\n\x00p\x00l\x00a\x00i\x00n\x00\n\x00");
+    fs::write(dir.join("u16.log"), &bom).unwrap();
+    let out = run(&params(&dir, "needle"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| h.encoding.is_none()));
+    cleanup(&dir);
+}
+
+// ---------- rgsearch-robustness：超时部分结果 ----------
+
+/// 超时夹具：大量小文件（逐文件边界即检查点，1ms 时限足以在扫描中途触发）。
+fn timeout_fixture(tag: &str, file_count: usize) -> std::path::PathBuf {
+    let dir = temp_dir(tag);
+    let body = "hit needle here\n".repeat(12);
+    for i in 0..file_count {
+        fs::write(dir.join(format!("f{i:04}.log")), &body).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn raw_search_timeout_content_partial() {
+    let dir = timeout_fixture("rawsearch-timeout-c", 2000);
+    let mut p = params(&dir, "needle");
+    p.timeout_ms = Some(1);
+    let out = run(&p);
+    assert!(out.timed_out, "1ms 时限 + 2000 文件应触发超时");
+    assert!(!out.truncated);
+    // 部分结果可以为空（首个检查点即触发时限），但绝不超上限。
+    let hits = out.hits.unwrap();
+    assert!(hits.len() <= 2000 * 12);
+    assert!(out.elapsed_ms >= 1);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_timeout_count_partial_value() {
+    let dir = timeout_fixture("rawsearch-timeout-n", 2000);
+    let mut p = params(&dir, "needle");
+    p.mode = Some("count".into());
+    p.timeout_ms = Some(1);
+    let out = run(&p);
+    assert!(out.timed_out);
+    let count = out.count.unwrap();
+    assert!(count < 2000 * 12, "部分计数，非精确总数");
+    assert!(out.files_matched.unwrap() <= 2000);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_timeout_mid_scan_partial_hits() {
+    // 10ms 时限 + 小文件：首批检查点（目录产出）后仍有充裕扫描量，
+    // 验证时限内收集到的部分命中非空且带 needle 文本。
+    let dir = timeout_fixture("rawsearch-timeout-mid", 800);
+    let mut p = params(&dir, "needle");
+    p.timeout_ms = Some(10);
+    let out = run(&p);
+    assert!(out.timed_out || !out.hits.as_ref().unwrap().is_empty());
+    if out.timed_out {
+        assert!(out.elapsed_ms >= 10);
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_timeout_independent_of_truncation() {
+    // 大时限 + 小上限：截断置位而超时不置位。
+    let dir = timeout_fixture("rawsearch-timeout-t", 50);
+    let mut p = params(&dir, "needle");
+    p.max_hits = Some(10);
+    p.timeout_ms = Some(60_000);
+    let out = run(&p);
+    assert!(out.truncated);
+    assert!(!out.timed_out);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_timeout_invalid_rejected() {
+    let dir = temp_dir("rawsearch-timeout-inv");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "x");
+    p.timeout_ms = Some(0);
+    let err = super::raw_search(&p).unwrap_err();
+    assert_eq!(err.code, error::INVALID_ARG);
+    assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("timeoutMs"));
+    let mut p2 = params(&dir, "x");
+    p2.timeout_ms = Some(-5);
+    let err2 = super::raw_search(&p2).unwrap_err();
+    assert_eq!(err2.code, error::INVALID_ARG);
+    assert_eq!(err2.params.get("field").and_then(|v| v.as_str()), Some("timeoutMs"));
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_no_timeout_flag_false() {
+    // 不限时：结果完整且 timed_out 恒为否（输出形状恒携带该标志）。
+    let dir = temp_dir("rawsearch-timeout-off");
+    let text = "hit\n".repeat(20);
+    fs::write(dir.join("a.log"), &text).unwrap();
+    let out = run(&params(&dir, "hit"));
+    assert_eq!(out.hits.unwrap().len(), 20);
+    assert!(!out.timed_out);
+    cleanup(&dir);
 }

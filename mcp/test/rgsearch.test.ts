@@ -60,15 +60,42 @@ describe('rgsearch 参数面', () => {
 });
 
 describe('rgsearch 输出模式', () => {
-  it('content 形态：hits（含上下文）+ truncated + elapsedMs', () => {
+  it('content 形态：hits（含上下文与可选编码标注）+ truncated + timedOut + elapsedMs', () => {
     const parsed = rgsearchOutputSchema.safeParse({
       hits: [
-        { path: 'sub/a.log', line: 3, text: 'error: disk full', context: [{ line: 2, text: 'pre' }] },
+        {
+          path: 'sub/a.log',
+          line: 3,
+          text: 'error: disk full',
+          encoding: 'GBK',
+          context: [{ line: 2, text: 'pre' }],
+        },
       ],
       truncated: false,
+      timedOut: false,
       elapsedMs: 12,
     });
     assert.equal(parsed.success, true);
+    // 缺 encoding 的命中同样合法（未探测转码不带标注）。
+    const bare = rgsearchOutputSchema.safeParse({
+      hits: [{ path: 'a.log', line: 1, text: 'x' }],
+      truncated: false,
+      timedOut: false,
+      elapsedMs: 1,
+    });
+    assert.equal(bare.success, true);
+  });
+
+  it('timedOut 为必填布尔：超时部分结果与截断标志并存', () => {
+    const missing = rgsearchOutputSchema.safeParse({ truncated: false, elapsedMs: 1 });
+    assert.equal(missing.success, false, 'timedOut 恒在（形状契约）');
+    const timeout = rgsearchOutputSchema.safeParse({
+      hits: [],
+      truncated: false,
+      timedOut: true,
+      elapsedMs: 25,
+    });
+    assert.equal(timeout.success, true);
   });
 
   it('count 形态：count + filesMatched', () => {
@@ -76,6 +103,7 @@ describe('rgsearch 输出模式', () => {
       count: 5000,
       filesMatched: 40,
       truncated: false,
+      timedOut: false,
       elapsedMs: 300,
     });
     assert.equal(parsed.success, true);
@@ -85,6 +113,7 @@ describe('rgsearch 输出模式', () => {
     const parsed = rgsearchOutputSchema.safeParse({
       files: [{ path: 'a.log', count: 5 }],
       truncated: false,
+      timedOut: false,
       elapsedMs: 3,
     });
     assert.equal(parsed.success, true);
@@ -156,7 +185,7 @@ describe('rgsearch 描述与标题断言', () => {
   it('描述声明 glob 的 rg 原生口径与单文件豁免', () => {
     assert.match(rgsearchToolDescription, /rg -g semantics/);
     assert.match(rgsearchToolDescription, /"!" exclusion taking precedence/);
-    assert.match(rgsearchToolDescription, /explicit files are always searched/);
+    assert.match(rgsearchToolDescription, /default exclusions never apply to an explicit single-file path/);
   });
 
   it('描述声明多行匹配与确定性遍历序', () => {
@@ -168,5 +197,43 @@ describe('rgsearch 描述与标题断言', () => {
   it('描述声明错误通道：路径错误与引擎权威', () => {
     assert.match(rgsearchToolDescription, /TOOL_FILE_NOT_FOUND/);
     assert.match(rgsearchToolDescription, /TOOL_FILE_UNREADABLE/);
+  });
+
+  it('描述声明允许根策略：白名单约束、未配置禁用、越界反馈与热加载', () => {
+    assert.match(rgsearchToolDescription, /ACCESS CONTROL/);
+    assert.match(rgsearchToolDescription, /allow-roots/);
+    assert.match(rgsearchToolDescription, /"allowRoots" in the search config file "search\.json" at the server deployment root/);
+    assert.match(rgsearchToolDescription, /entirely disabled and every call fails with TOOL_PATH_FORBIDDEN/);
+    assert.match(rgsearchToolDescription, /the error message explains how to configure it/);
+    assert.match(rgsearchToolDescription, /denied call lists the current allow-roots/);
+    assert.match(rgsearchToolDescription, /take effect on the next call \(no server restart needed\)/);
+  });
+
+  it('描述声明超时部分结果：软上限、timedOut 与截断独立、部分计数不精确', () => {
+    assert.match(rgsearchToolDescription, /TIME BOUND/);
+    assert.match(rgsearchToolDescription, /default 20000 ms, soft cap at checkpoint granularity/);
+    assert.match(rgsearchToolDescription, /"timedOut": true/);
+    assert.match(rgsearchToolDescription, /independent of "truncated", which only reflects the maxHits cap/);
+    assert.match(rgsearchToolDescription, /partial counts and distributions in that case are not exact/);
+  });
+
+  it('描述声明缺省排除注入：不可解除与单文件豁免、逃生口', () => {
+    assert.match(rgsearchToolDescription, /merges its configured default exclusion globs/);
+    assert.match(rgsearchToolDescription, /cannot be un-excluded by caller globs/);
+    assert.match(rgsearchToolDescription, /pass the directory itself as "path"/);
+    assert.match(rgsearchToolDescription, /default exclusions never apply to an explicit single-file path/);
+  });
+
+  it('描述声明 GBK 优先编码探测与命中编码标注', () => {
+    assert.match(rgsearchToolDescription, /GBK-first heuristic/);
+    assert.match(rgsearchToolDescription, /detected-encoding hits carry an "encoding" label/);
+    assert.match(rgsearchToolDescription, /undetectable files keep the lossy fallback/);
+  });
+
+  it('path 入参描述声明允许根约束与禁用行为', () => {
+    const pathDesc = rgsearchInputSchema.shape.path.description ?? '';
+    assert.match(pathDesc, /allow-roots/);
+    assert.match(pathDesc, /TOOL_PATH_FORBIDDEN/);
+    assert.match(pathDesc, /lists the current allow-roots/);
   });
 });

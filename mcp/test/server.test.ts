@@ -291,7 +291,7 @@ describe('自述工具', () => {
       'path',
     ]);
     assert.equal(output.serverVersion, '0.0.0-test');
-    assert.equal(output.contractVersion, '0.5.0');
+    assert.equal(output.contractVersion, '0.6.0');
     assert.equal(output.transport, 'stdio');
     assert.equal(
       output.protocolVersion,

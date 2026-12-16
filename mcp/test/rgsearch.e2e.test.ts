@@ -3,7 +3,9 @@
  *
  * koffi 驱动真实引擎（release 档优先）走 rgsearch 全链路：目录递归 content
  * 明细（相对路径 + 物理行号）、count 精确计数、glob 收窄、路径错误透传。
- * 契约层用例见 rgsearch.test.ts（不依赖引擎，必跑）。
+ * change `rgsearch-robustness` 增补：允许根策略（未配置禁用 / 越界拒绝附带
+ * 清单 / 热加载）、缺省排除注入与单文件豁免、超时部分结果、搜索不阻塞
+ * 引擎操作。契约层用例见 rgsearch.test.ts（不依赖引擎，必跑）。
  */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -41,6 +43,19 @@ const DLL_PATH = resolveDllForTests();
 const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e requires the library' } : {};
 
 let fixtureDir = '';
+let manyDir = '';
+let docDir = '';
+let cfgDir = '';
+let configPath = '';
+
+/** 超时夹具：count 个 ~2KB 文件（逐文件边界即超时检查点）。 */
+function writeManyFiles(dir: string, count: number): void {
+  mkdirSync(dir, { recursive: true });
+  const body = 'error needle here\n'.repeat(160);
+  for (let i = 0; i < count; i += 1) {
+    writeFileSync(path.join(dir, `f${String(i).padStart(4, '0')}.log`), body, 'utf8');
+  }
+}
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-'));
@@ -55,10 +70,33 @@ before(() => {
   // .ignore 排除 noise.log 验证缺省 ignore 口径。
   writeFileSync(path.join(fixtureDir, 'noise.log'), 'error: noise\n', 'utf8');
   writeFileSync(path.join(fixtureDir, '.ignore'), 'noise.log\n', 'utf8');
+  // 缺省排除注入的验证夹具：编译产物目录（内置排除清单含 node_modules/**）。
+  mkdirSync(path.join(fixtureDir, 'node_modules'));
+  writeFileSync(path.join(fixtureDir, 'node_modules', 'x.log'), 'error: hidden in excluded\n', 'utf8');
+
+  // 超时/并发验证夹具：大量文件（扫描耗时 >1ms，可稳定触发 1ms 时限）。
+  manyDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-many-'));
+  writeManyFiles(manyDir, 1500);
+
+  // 搜索不阻塞验证夹具：小体量 logcat 文档（引擎 worker 打开与取行）。
+  docDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-doc-'));
+  const docLines: string[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    docLines.push(`10-08 00:00:0${i % 10}.000 1000 2000 D Tag: routine event ${i}`);
+  }
+  writeFileSync(path.join(docDir, 'doc.log'), `${docLines.join('\n')}\n`, 'utf8');
+
+  // 搜索配置文件（热加载目标；缺省模板口径：白名单覆盖 tmpdir 根）。
+  cfgDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-cfg-'));
+  configPath = path.join(cfgDir, 'search.json');
+  writeFileSync(configPath, JSON.stringify({ allowRoots: [tmpdir()], timeoutMs: 20000 }), 'utf8');
 });
 
 after(() => {
   rmSync(fixtureDir, { recursive: true, force: true });
+  rmSync(manyDir, { recursive: true, force: true });
+  rmSync(docDir, { recursive: true, force: true });
+  rmSync(cfgDir, { recursive: true, force: true });
 });
 
 // ── 会话辅助 ──
@@ -86,14 +124,27 @@ async function callTool(server: ServerProcess, id: number, name: string, args: R
   return response.result as ToolResult;
 }
 
+/** rgsearch 用例统一拉起：注入 dll 与搜索配置文件路径（允许根覆盖 tmpdir 根）。 */
+function startRg(extraEnv?: Record<string, string>): ServerProcess {
+  return startServer({
+    LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+    LOGCAT_MCP_SEARCH_CONFIG: configPath,
+    ...(extraEnv ?? {}),
+  });
+}
+
+async function listTools(server: ServerProcess, id: number): Promise<Array<{ name: string; description: string }>> {
+  server.send(request(id, 'tools/list', {}));
+  const response = await server.waitForResponse(id);
+  return (response.result as { tools: Array<{ name: string; description: string }> }).tools;
+}
+
 describe('rgsearch 引擎端到端', () => {
   it('tools/list 注册 rgsearch 且入参属性携带描述', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    const server = startRg();
     try {
       await initialize(server, 1);
-      server.send(request(2, 'tools/list', {}));
-      const response = await server.waitForResponse(2);
-      const tools = (response.result as { tools: Array<{ name: string }> }).tools;
+      const tools = await listTools(server, 2);
       const rg = tools.find((t) => t.name === 'rgsearch');
       assert.ok(rg, '工具清单应含 rgsearch');
     } finally {
@@ -101,8 +152,70 @@ describe('rgsearch 引擎端到端', () => {
     }
   });
 
-  it('目录递归 content：相对路径 + 物理行号，ignore 文件缺省跳过', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+  it('未配置允许根：调用整体禁用、错误含自纠三要素、工具仍可列举', { ...dllGate, timeout: 60000 }, async () => {
+    // 显式指向不存在的配置文件 = 未配置口径（不依赖部署根缺省落位）。
+    const absentConfig = path.join(cfgDir, 'absent.json');
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '', LOGCAT_MCP_SEARCH_CONFIG: absentConfig });
+    try {
+      await initialize(server, 1);
+      const tools = await listTools(server, 2);
+      assert.ok(tools.find((t) => t.name === 'rgsearch'), '禁用态下 rgsearch 仍在工具清单');
+      const result = await callTool(server, 3, 'rgsearch', { path: fixtureDir, pattern: 'error' });
+      assert.equal(result.isError, true);
+      const message = String((result.structuredContent as { error: { code: string; message: string } }).error.message);
+      assert.match(message, /disabled/, '要素一：禁用原因');
+      assert.match(message, /search\.json/, '要素二：配置文件落位');
+      assert.match(message, /without restarting/, '要素三：重试即生效');
+      const code = (result.structuredContent as { error: { code: string } }).error.code;
+      assert.equal(code, 'TOOL_PATH_FORBIDDEN');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('白名单外路径拒绝：错误附带当前允许根清单', { ...dllGate, timeout: 60000 }, async () => {
+    const outside = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-rgsearch-out-'));
+    try {
+      // 允许根限定为 fixtureDir（覆盖默认 tmpdir 白名单），夹具外目录应拒。
+      const cfg = path.join(cfgDir, 'narrow.json');
+      writeFileSync(cfg, JSON.stringify({ allowRoots: [fixtureDir] }), 'utf8');
+      const narrow = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '', LOGCAT_MCP_SEARCH_CONFIG: cfg });
+      try {
+        await initialize(narrow, 1);
+        const result = await callTool(narrow, 2, 'rgsearch', { path: outside, pattern: 'error' });
+        assert.equal(result.isError, true);
+        // 直接断言 message 原文（JSON.stringify 会把反斜杠转义成 \\，正则需另行转义，不必）。
+        const err = (result.structuredContent as { error: { code: string; message: string } }).error;
+        assert.equal(err.code, 'TOOL_PATH_FORBIDDEN');
+        assert.match(err.message, new RegExp(fixtureDir.replace(/[\\/]/g, '[\\\\/]')), '错误描述附带允许根清单');
+      } finally {
+        narrow.kill();
+      }
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('配置热加载：改白名单后重试即生效（无需重启服务端）', { ...dllGate, timeout: 60000 }, async () => {
+    const cfg = path.join(cfgDir, 'hotreload.json');
+    writeFileSync(cfg, JSON.stringify({ allowRoots: [fixtureDir] }), 'utf8');
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '', LOGCAT_MCP_SEARCH_CONFIG: cfg });
+    try {
+      await initialize(server, 1);
+      const denied = await callTool(server, 2, 'rgsearch', { path: manyDir, pattern: 'needle', maxHits: 5 });
+      assert.equal(denied.isError, true);
+      // 编辑配置（保存即生效，无需重启），重试同一调用成功。
+      writeFileSync(cfg, JSON.stringify({ allowRoots: [fixtureDir, manyDir] }), 'utf8');
+      const allowed = await callTool(server, 3, 'rgsearch', { path: manyDir, pattern: 'needle', maxHits: 5 });
+      assert.equal(allowed.isError, undefined);
+      assert.equal((allowed.structuredContent as { timedOut: boolean }).timedOut, false);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('目录递归 content：相对路径 + 物理行号，ignore 与缺省排除均缺省生效', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
     try {
       await initialize(server, 1);
       const result = await callTool(server, 2, 'rgsearch', {
@@ -114,11 +227,14 @@ describe('rgsearch 引擎端到端', () => {
       const out = result.structuredContent as {
         hits: Array<{ path: string; line: number; text: string }>;
         truncated: boolean;
+        timedOut: boolean;
         elapsedMs: number;
       };
-      // noise.log 被 .ignore 排除；a.log、b.txt、sub/c.log 各 1 行命中。
+      // noise.log 被 .ignore 排除；node_modules/x.log 被缺省排除注入排除；
+      // a.log、b.txt、sub/c.log 各 1 行命中。
       assert.equal(out.hits.length, 3);
       assert.ok(out.hits.every((h) => !h.path.includes('noise.log')));
+      assert.ok(out.hits.every((h) => !h.path.includes('node_modules')), '缺省排除注入生效');
       const paths = out.hits.map((h) => h.path).sort();
       assert.deepEqual(paths, ['a.log', 'b.txt', 'sub/c.log']);
       const a = out.hits.find((h) => h.path === 'a.log')!;
@@ -127,14 +243,42 @@ describe('rgsearch 引擎端到端', () => {
       const c = out.hits.find((h) => h.path === 'sub/c.log')!;
       assert.equal(c.line, 1);
       assert.ok(out.truncated === false);
+      assert.ok(out.timedOut === false);
       assert.ok(out.elapsedMs >= 0);
     } finally {
       server.kill();
     }
   });
 
+  it('缺省排除不可解除，但单文件形态豁免', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      // 调用方 glob 无法解除缺省排除：node_modules 仍无命中。
+      const attempt = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        glob: ['**/*.log'],
+        maxHits: 50,
+      });
+      const hits = (attempt.structuredContent as { hits: Array<{ path: string }> }).hits;
+      assert.ok(hits.every((h) => !h.path.includes('node_modules')), '缺省排除不可被调用方包含模式解除');
+      // 单文件形态不受缺省排除影响（与引擎对显式文件参数的口径一致）。
+      const direct = await callTool(server, 3, 'rgsearch', {
+        path: path.join(fixtureDir, 'node_modules', 'x.log'),
+        pattern: 'error',
+      });
+      assert.equal(direct.isError, undefined);
+      const directHits = (direct.structuredContent as { hits: Array<{ path: string; text?: string }> }).hits;
+      assert.equal(directHits.length, 1);
+      assert.equal(directHits[0]!.text, 'error: hidden in excluded');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('count 形态：精确总数 + 命中文件数（全量，超 maxHits 不截断）', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    const server = startRg();
     try {
       await initialize(server, 1);
       // 命中 3 行 < maxHits 2 帽？count 全量：总数不受 maxHits 影响。
@@ -156,7 +300,7 @@ describe('rgsearch 引擎端到端', () => {
   });
 
   it('glob 收窄：仅 .log 产生命中，排除模式压过包含模式', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    const server = startRg();
     try {
       await initialize(server, 1);
       // rg 原生口径取证（NOTE-RG-DLL 附录二）：glob 白名单覆盖 ignore 排除
@@ -176,8 +320,57 @@ describe('rgsearch 引擎端到端', () => {
     }
   });
 
+  it('超时部分结果：时限触发返回部分命中并置 timedOut', { ...dllGate, timeout: 60000 }, async () => {
+    const cfg = path.join(cfgDir, 'timeout.json');
+    writeFileSync(cfg, JSON.stringify({ allowRoots: [tmpdir()], timeoutMs: 1 }), 'utf8');
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '', LOGCAT_MCP_SEARCH_CONFIG: cfg });
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', { path: manyDir, pattern: 'needle', maxHits: 1000 });
+      assert.equal(result.isError, undefined);
+      const out = result.structuredContent as {
+        hits?: Array<{ path: string }>;
+        truncated: boolean;
+        timedOut: boolean;
+        elapsedMs: number;
+      };
+      assert.equal(out.timedOut, true, '1ms 时限 + 1500 文件应在检查点触发超时');
+      assert.equal(out.truncated, false, '超时与截断标志独立');
+      assert.ok(out.elapsedMs >= 1);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('搜索不阻塞引擎操作：长搜索期间 rows 正常完成且先于搜索响应', { ...dllGate, timeout: 90000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      // 打开小体量文档（引擎 worker）。
+      const opened = await callTool(server, 2, 'list', { path: path.join(docDir, 'doc.log') });
+      assert.equal(opened.isError, undefined);
+      const docId = ((opened.structuredContent as { docs: Array<Record<string, unknown>> }).docs[0] as { docId: string }).docId;
+      // 发起长搜索（pattern 无命中 → 全量扫描 1500 文件，不提前截断），
+      // 不等待其响应；随后立即取行。
+      server.send(request(3, 'tools/call', { name: 'rgsearch', arguments: { path: manyDir, pattern: 'needle-xyz-absent', maxHits: 50 } }));
+      server.send(request(4, 'tools/call', { name: 'rows', arguments: { doc: docId, start: 1, count: 5 } }));
+      const rowsResp = await server.waitForResponse(4, 30000);
+      const rowsResult = rowsResp.result as { isError?: boolean };
+      assert.equal(rowsResult.isError, undefined, '搜索进行期间引擎取行调用正常完成');
+      // rows 响应先于搜索响应到达：搜索不占用引擎 worker。
+      const searchSettled = server.stdoutLines.some((l) => l.includes('"id":3') && l.includes('"result"'));
+      assert.ok(!searchSettled, 'rows 应答时长搜索仍在进行（未阻塞引擎操作）');
+      const searchResp = await server.waitForResponse(3, 60000);
+      const searchResult = searchResp.result as { isError?: boolean; structuredContent: { timedOut: boolean } };
+      assert.equal(searchResult.isError, undefined);
+      assert.equal(searchResult.structuredContent.timedOut, false, '缺省时限内全量扫描完成');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('路径错误透传：不存在路径返回 TOOL_FILE_NOT_FOUND 信封', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    const server = startRg();
     try {
       await initialize(server, 1);
       const result = await callTool(server, 2, 'rgsearch', {
@@ -192,7 +385,7 @@ describe('rgsearch 引擎端到端', () => {
   });
 
   it('取值域越帽透传引擎错误：maxHits 超引擎硬帽返回失败信封', { ...dllGate, timeout: 60000 }, async () => {
-    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    const server = startRg();
     try {
       await initialize(server, 1);
       const result = await callTool(server, 2, 'rgsearch', {

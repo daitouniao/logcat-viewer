@@ -31,6 +31,8 @@ export interface EngineRuntimeInfo {
 interface PendingRequest {
   resolve(value: unknown): void;
   reject(error: ToolError): void;
+  /** 该请求所属 worker（意外退出时只拒绝属于该 worker 的未决请求）。 */
+  worker: Worker;
 }
 
 export interface EngineFailure {
@@ -61,6 +63,15 @@ export class LogcoreEngine {
   private readonly pending = new Map<number, PendingRequest>();
   /** worker 就绪状态；unavailable 时后续调用直接失败，不重复拉起。 */
   private availability: 'idle' | 'starting' | 'available' | 'unavailable' = 'idle';
+  /**
+   * 搜索专用 worker（change rgsearch-robustness design D7）：rawSearch 在独立
+   * worker 线程同步执行 FFI，长搜索不再阻塞引擎 worker 上的文档解析与查询
+   * （spec「搜索不阻塞服务端消息处理」）。引擎错误 TLS 按线程隔离，搜索线程内
+   * 调用与错误读取自洽；两 worker 各自串行队列，搜索天然串行化（超时以
+   * 引擎 timeoutMs 入参自停，无需跨调用取消标志）。
+   */
+  private searchWorker: Worker | null = null;
+  private searchAvailability: 'idle' | 'starting' | 'available' | 'unavailable' = 'idle';
 
   /** 首次访问时拉起 worker 并加载 dll；不可用抛 `TOOL_ENGINE_UNAVAILABLE`。 */
   private async ensureWorker(): Promise<void> {
@@ -73,52 +84,81 @@ export class LogcoreEngine {
     }
 
     if (this.availability === 'idle') {
-      const workerScript = join(
-        dirname(fileURLToPath(import.meta.url)),
-        'engine-worker.js',
-      );
-      const worker = new Worker(workerScript);
-      // 不阻止进程自然退出：会话收尾经 dispose 显式终止。
-      worker.unref();
-      worker.on('exit', () => {
-        // worker 意外退出：所有未决请求以引擎不可用收场。
-        this.availability = 'unavailable';
-        for (const pending of this.pending.values()) {
-          pending.reject(
-            new ToolError(ToolErrorCode.EngineUnavailable, 'Logcore engine worker exited unexpectedly'),
-          );
-        }
-        this.pending.clear();
-        this.worker = null;
-      });
-      this.worker = worker;
-      // 请求/响应直接走 worker 自身的 parentPort 通道：worker 侧监听
-      // parentPort（见 engine-worker.ts），无需额外 MessageChannel。
-      worker.on('message', (message: { id: number; ok: boolean; value?: unknown; error?: EngineFailure }) => {
-        const pending = this.pending.get(message.id);
-        if (pending === undefined) return;
-        this.pending.delete(message.id);
-        if (message.ok) {
-          pending.resolve(message.value);
-        } else {
-          pending.reject(toToolError(message.error ?? { kind: 'internal', message: 'Unknown engine failure' }));
-        }
-      });
+      this.worker = this.launchWorker();
       this.availability = 'starting';
     }
 
-    await this.rawCall('load', {});
+    await this.rawCall(this.worker, 'load', {});
     this.availability = 'available';
   }
 
-  private rawCall(op: string, args: Record<string, unknown>): Promise<unknown> {
+  /** 搜索 worker 惰性拉起：仅承接 rawSearch 操作（design D7）。 */
+  private async ensureSearchWorker(): Promise<void> {
+    if (this.searchAvailability === 'available') return;
+    if (this.searchAvailability === 'unavailable') {
+      throw new ToolError(
+        ToolErrorCode.EngineUnavailable,
+        'Logcore engine is not available in this environment',
+      );
+    }
+    if (this.searchWorker === null) {
+      this.searchWorker = this.launchWorker();
+      this.searchAvailability = 'starting';
+    }
+    await this.rawCall(this.searchWorker, 'load', {});
+    this.searchAvailability = 'available';
+  }
+
+  /** 创建引擎 worker（主 worker 与搜索 worker 共用同一脚本与消息协议）。 */
+  private launchWorker(): Worker {
+    const workerScript = join(
+      dirname(fileURLToPath(import.meta.url)),
+      'engine-worker.js',
+    );
+    const worker = new Worker(workerScript);
+    // 不阻止进程自然退出：会话收尾经 dispose 显式终止。
+    worker.unref();
+    worker.on('exit', () => {
+      // worker 意外退出：属于该 worker 的未决请求以引擎不可用收场。
+      for (const [id, pending] of [...this.pending.entries()]) {
+        if (pending.worker === worker) {
+          pending.reject(
+            new ToolError(ToolErrorCode.EngineUnavailable, 'Logcore engine worker exited unexpectedly'),
+          );
+          this.pending.delete(id);
+        }
+      }
+      if (this.worker === worker) {
+        this.worker = null;
+        this.availability = 'unavailable';
+      }
+      if (this.searchWorker === worker) {
+        this.searchWorker = null;
+        this.searchAvailability = 'unavailable';
+      }
+    });
+    // 请求/响应直接走 worker 自身的 parentPort 通道：worker 侧监听
+    // parentPort（见 engine-worker.ts），无需额外 MessageChannel。
+    worker.on('message', (message: { id: number; ok: boolean; value?: unknown; error?: EngineFailure }) => {
+      const pending = this.pending.get(message.id);
+      if (pending === undefined) return;
+      this.pending.delete(message.id);
+      if (message.ok) {
+        pending.resolve(message.value);
+      } else {
+        pending.reject(toToolError(message.error ?? { kind: 'internal', message: 'Unknown engine failure' }));
+      }
+    });
+    return worker;
+  }
+
+  private rawCall(worker: Worker | null, op: string, args: Record<string, unknown>): Promise<unknown> {
     const id = this.nextRequestId++;
-    const worker = this.worker;
     if (worker === null) {
       return Promise.reject(new ToolError(ToolErrorCode.Failed, 'Engine worker is not running'));
     }
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, worker });
       worker.postMessage({ id, op, args });
     });
   }
@@ -126,7 +166,7 @@ export class LogcoreEngine {
   /** 执行引擎操作；失败已是带码 ToolError（映射在 worker 内完成）。 */
   async call<T>(op: string, args: Record<string, unknown> = {}): Promise<T> {
     await this.ensureWorker();
-    return (await this.rawCall(op, args)) as T;
+    return (await this.rawCall(this.worker, op, args)) as T;
   }
 
   /** mark_count：文档打开时从侧车恢复的标记行数（Loaded 后可用）。 */
@@ -230,10 +270,12 @@ export class LogcoreEngine {
    * raw_search：通用行级搜索（logcore/raw-search，不绑文档句柄）。
    *
    * 请求 JSON 原样透传引擎；路径错误 / 取值域硬帽 / 正则错误由引擎权威判定
-   * 并经既有映射上抛。引擎原语为一次性同步调用。
+   * 并经既有映射上抛。执行走搜索专用 worker（design D7）：与引擎 worker 的
+   * 文档解析/查询互不阻塞，搜索间串行；超时由请求内 timeoutMs 驱动引擎自停。
    */
-  rawSearch(requestJson: string): Promise<unknown> {
-    return this.call('rawSearch', { requestJson });
+  async rawSearch(requestJson: string): Promise<unknown> {
+    await this.ensureSearchWorker();
+    return (await this.rawCall(this.searchWorker, 'rawSearch', { requestJson })) as unknown;
   }
 
   /**
@@ -261,7 +303,7 @@ export class LogcoreEngine {
     let abi: { abiVersion: number; engineVersion: string } | null = null;
     if (loaded) {
       try {
-        const raw = (await this.rawCall('abiInfo', {})) as
+        const raw = (await this.rawCall(this.worker, 'abiInfo', {})) as
           | { abiVersion: number; engineVersion: string }
           | null;
         abi = raw;
@@ -291,7 +333,7 @@ export class LogcoreEngine {
   async dispose(): Promise<void> {
     if (this.worker !== null) {
       try {
-        await this.rawCall('disposeAll', {});
+        await this.rawCall(this.worker, 'disposeAll', {});
       } catch {
         // 收尾尽力而为。
       }
@@ -300,7 +342,7 @@ export class LogcoreEngine {
         // 进程退出阶段在 dll 拆卸路径上段错误（实测 5M 行取消场景复现）。
         // 收尾对整个 dll 全局生效且不可重入，进程内只发一次。
         if (!globalShutdownIssued) {
-          await this.rawCall('shutdown', {});
+          await this.rawCall(this.worker, 'shutdown', {});
           globalShutdownIssued = true;
         }
       } catch {
@@ -310,5 +352,8 @@ export class LogcoreEngine {
     this.worker?.terminate();
     this.worker = null;
     this.availability = 'unavailable';
+    this.searchWorker?.terminate();
+    this.searchWorker = null;
+    this.searchAvailability = 'unavailable';
   }
 }

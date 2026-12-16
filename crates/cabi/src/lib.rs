@@ -1000,11 +1000,13 @@ pub extern "C" fn logcore_take_last_error(out_json: *mut *mut c_char) -> i32 {
 
 /// 通用行级搜索：请求/响应均为 JSON（camelCase），不绑定任何句柄（design D3）。
 /// 请求 `{"path":"...","pattern":"...",...}`（参数面见 spec mcp/file-search）；
-/// 响应按形态三态：content → `hits`（path/line/text/context），count → `count` +
-/// `filesMatched`，files → `files`（path/count，按遍历序），另带 `truncated` 与
-/// `elapsedMs`。取值域硬帽由引擎权威判定（INVALID_ARG），路径错误 NOT_FOUND、
-/// 正则错误 REGEX_INVALID 原样上报。成功时由 `logcore_free_string` 释放，
-/// 失败不产出 JSON；同一进程上的调用由宿主串行发起。
+/// 响应按形态三态：content → `hits`（path/line/text/context，探测转码文件另带
+/// `encoding` 标注），count → `count` + `filesMatched`，files → `files`
+/// （path/count，按遍历序），另带 `truncated`、`timedOut`（超时部分结果）与
+/// `elapsedMs`；请求可携带 `timeoutMs`（正整数，缺省不限时）。取值域硬帽由引擎
+/// 权威判定（INVALID_ARG），路径错误 NOT_FOUND、正则错误 REGEX_INVALID 原样上报。
+/// 成功时由 `logcore_free_string` 释放，失败不产出 JSON；同一进程上的调用由
+/// 宿主串行发起。
 #[no_mangle]
 pub extern "C" fn logcore_raw_search(
     request_json: *const c_char,
@@ -2899,5 +2901,42 @@ mod tests {
             take_error()["params"]["path"].as_str(),
             Some("Z:/definitely/not/exists")
         );
+    }
+
+    #[test]
+    fn cabi_raw_search_timeout_invalid_rejected() {
+        // timeoutMs 取值域由引擎权威判定：非法值 INVALID_ARG 且字段归属透传。
+        let dir = raw_search_dir("ffi-rawsearch-timeout");
+        text_file(&dir, "a.log", &["needle\n"]);
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "needle",
+            "timeoutMs": 0,
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null());
+        assert_eq!(take_error()["params"]["field"], "timeoutMs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cabi_raw_search_timedout_and_encoding_in_shape() {
+        // 正常结果携带 timedOut 字段；UTF-8 命中不带 encoding 标注。
+        let dir = raw_search_dir("ffi-rawsearch-shape");
+        text_file(&dir, "a.log", &["needle here\n"]);
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "needle",
+            "timeoutMs": 60_000,
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, OK);
+        assert_eq!(value["timedOut"], false);
+        assert!(value["hits"][0]["encoding"].is_null());
+        assert_eq!(value["hits"][0]["text"], "needle here");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

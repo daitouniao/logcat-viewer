@@ -4,11 +4,13 @@
 //! ripgrep 原始遍历口径递归（ignore 规则 / 隐藏项各带开关），命中为
 //! 「相对路径 + 1 基物理行号 + 原始行文本」映射；结果三态（content / count / files）、
 //! offset 分页、glob 过滤（rg `-g` 同源 Override）、大小写三模式、多行匹配、
-//! 上限截断与上下文行。与已打开文档零耦合（无句柄、只读）。
+//! 上限截断与上下文行、超时部分结果（change rgsearch-robustness）、
+//! 非 BOM 非 UTF-8 文本的 GBK 探测转码。与已打开文档零耦合（无句柄、只读）。
 
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -27,6 +29,8 @@ pub const MAX_HITS_CAP: u64 = 1000;
 pub const MAX_CONTEXT_CAP: usize = 10;
 /// offset 宽松上限（防误传超大值引发长时间空扫描，design D7）。
 pub const MAX_OFFSET_CAP: u64 = 1_000_000;
+/// 编码探测读取的文件头部字节数（design D2：头部启发式，控制探测开销）。
+const ENCODING_PROBE_BYTES: usize = 64 * 1024;
 
 /// 结果形态三态（spec「结果形态三态」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +84,8 @@ pub struct RawSearchParams {
     /// 无视 ignore 规则（缺省尊重，rg 原始口径）。
     #[serde(default)]
     pub no_ignore: bool,
+    /// 超时时限（毫秒，必须为正整数；缺省不限时，change rgsearch-robustness）。
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +101,9 @@ pub struct RawHit {
     pub path: String,
     pub line: u64,
     pub text: String,
+    /// 命中来源编码（仅编码探测转码的文件携带，change rgsearch-robustness）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<RawContextLine>,
 }
@@ -112,16 +121,18 @@ pub struct RawSearchOutput {
     /// content 形态：命中列表。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hits: Option<Vec<RawHit>>,
-    /// count 形态：精确命中总数（全量扫描）。
+    /// count 形态：精确命中总数（全量扫描；超时置位时为部分值）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,
     /// count 形态：命中文件数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files_matched: Option<u64>,
-    /// files 形态：命中文件分布（按遍历产出顺序）。
+    /// files 形态：命中文件分布（按遍历产出顺序；超时置位时为部分分布）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<RawFileCount>>,
     pub truncated: bool,
+    /// 超时标志：时限触发、结果为已收集的部分结果（与截断标志独立）。
+    pub timed_out: bool,
     pub elapsed_ms: u64,
 }
 
@@ -133,6 +144,7 @@ impl RawSearchOutput {
             files_matched: None,
             files: None,
             truncated: false,
+            timed_out: false,
             elapsed_ms: 0,
         }
     }
@@ -185,6 +197,8 @@ fn build_matcher(pattern: &str, case: CaseMode, multiline: bool) -> CoreResult<g
 }
 
 /// searcher 构造（design D6）：行号 + 二进制 quit + 多行直通；上下文仅明细形态携带。
+/// （grep-searcher 的转码选项仅支持 UTF-8/UTF-16 族；GBK 探测命中走
+/// 「整读 + encoding_rs 解码 + search_slice」路径，见 probe_is_gbk 注释。）
 fn build_searcher(mode: Mode, before: usize, after: usize, multiline: bool) -> Searcher {
     let mut builder = SearcherBuilder::new();
     builder.line_number(true).binary_detection(BinaryDetection::quit(0)).multi_line(multiline);
@@ -192,6 +206,70 @@ fn build_searcher(mode: Mode, before: usize, after: usize, multiline: bool) -> S
         builder.before_context(before).after_context(after);
     }
     builder.build()
+}
+
+/// 非 BOM 非 UTF-8 文本的 GBK 探测（design D2：确定性启发式，零新增依赖）。
+///
+/// 读文件头部（至多 64KB）：命中 BOM（UTF-8 / UTF-16）、头部含 NUL（疑似二进制，
+/// 交由 searcher 的二进制 quit 口径处理）、文件超过探测上限、或头部整体为合法
+/// UTF-8 → 否；头部可被 GBK 严格解码（无错误）且含 CJK 字符 → 是。头部边界
+/// 截断多字节序列按解码失败处理回落原始口径，不影响正确性。
+///
+/// 探测命中的文件由调用方整读后以 GBK 解码为 UTF-8 再行搜索（grep-searcher
+/// 原生转码不支持 GBK），解码遇错（超出头部的非 GBK 序列）时回落原始字节
+/// lossy 口径且不携带编码标注。
+const ENCODING_PROBE_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+fn probe_is_gbk(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > ENCODING_PROBE_FILE_LIMIT {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; ENCODING_PROBE_BYTES];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return false,
+        }
+    }
+    let head = &head[..filled];
+    if head.starts_with(&[0xEF, 0xBB, 0xBF])
+        || head.starts_with(&[0xFF, 0xFE])
+        || head.starts_with(&[0xFE, 0xFF])
+        || head.contains(&0)
+    {
+        return false;
+    }
+    if std::str::from_utf8(head).is_ok() {
+        return false;
+    }
+    let (text, _, had_errors) = encoding_rs::GBK.decode(head);
+    if had_errors {
+        return false;
+    }
+    text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)      // CJK 统一表意
+            || ('\u{3000}'..='\u{303F}').contains(&c) // CJK 标点
+            || ('\u{FF00}'..='\u{FFEF}').contains(&c) // 全角形式
+    })
+}
+
+/// GBK 探测命中文件的搜索输入：整读 + GBK 解码为 UTF-8（行结构不变，GBK 尾
+/// 字节域不含 0x0A/0x0D，无虚假换行）。解码遇错回落 None（调用方按原始字节
+/// lossy 口径搜索，不带编码标注）。
+fn gbk_transcoded(path: &Path) -> Option<Vec<u8>> {
+    let raw = fs::read(path).ok()?;
+    let (text, _, had_errors) = encoding_rs::GBK.decode(&raw);
+    if had_errors {
+        return None;
+    }
+    Some(text.into_owned().into_bytes())
 }
 
 /// 相对路径呈现：相对起始路径 + 分隔符统一 `/`（spec「结果形状与文件行号映射」）。
@@ -225,18 +303,27 @@ struct SearchSink {
     file_index: HashMap<String, usize>,
     files_matched: u64,
     truncated: bool,
-    /// 跨文件停止标志（达上限后由 walk 循环 break）。
+    /// 跨文件停止标志（达上限或超时后由 walk 循环 break）。
     stop: bool,
     /// 当前文件的前置上下文暂存（grep-searcher 先回调 before 行再回调 matched）。
     pending_before: Vec<RawContextLine>,
     /// 当前文件的相对路径呈现（walk 循环逐文件赋值）。
     current_path: String,
+    /// 当前文件的探测编码标注（探测转码文件命中时携带；逐文件重置）。
+    current_encoding: Option<String>,
     /// 当前文件是否已计入 files_matched（逐文件重置）。
     file_matched_seen: bool,
+    /// 上一命中是否被 offset 跳过（其 After 上下文残留的丢弃依据）。
+    last_skipped: bool,
+    /// 超时检查基准（搜索起始时刻）与时限（None = 不限时）。
+    started_at: Instant,
+    timeout_ms: Option<u64>,
+    /// 超时标志（时限触发后置位并停止扫描）。
+    timed_out: bool,
 }
 
 impl SearchSink {
-    fn new(mode: Mode, offset: u64, max_hits: u64) -> Self {
+    fn new(mode: Mode, offset: u64, max_hits: u64, started_at: Instant, timeout_ms: Option<u64>) -> Self {
         Self {
             mode,
             offset,
@@ -250,15 +337,35 @@ impl SearchSink {
             stop: false,
             pending_before: Vec::new(),
             current_path: String::new(),
+            current_encoding: None,
             file_matched_seen: false,
+            last_skipped: false,
+            started_at,
+            timeout_ms,
+            timed_out: false,
         }
     }
 
     /// 每文件开始时重置（单文件与遍历两条路径共用）。
-    fn begin_file(&mut self, path: String) {
+    fn begin_file(&mut self, path: String, encoding: Option<String>) {
         self.current_path = path;
+        self.current_encoding = encoding;
         self.file_matched_seen = false;
         self.pending_before.clear();
+        self.last_skipped = false;
+    }
+
+    /// 超时检查点（回调入口与 walk 逐文件边界共用）：到点置停止与超时标志。
+    fn check_timeout(&mut self) {
+        if self.stop {
+            return;
+        }
+        if let Some(limit) = self.timeout_ms {
+            if self.started_at.elapsed().as_millis() as u64 >= limit {
+                self.stop = true;
+                self.timed_out = true;
+            }
+        }
     }
 
     /// 命中文件首次命中时登记（count 的 files_matched 与 files 分布共用）。
@@ -300,6 +407,10 @@ impl Sink for SearchSink {
         if self.stop {
             return Ok(false);
         }
+        self.check_timeout();
+        if self.stop {
+            return Ok(false);
+        }
         self.global_index += 1;
         match self.mode {
             Mode::Count => {
@@ -312,6 +423,11 @@ impl Sink for SearchSink {
             }
             Mode::Content => {
                 if self.global_index <= self.offset {
+                    // 被跳过命中：其前置暂存作废；其 After 上下文残留由
+                    // last_skipped 标志在 context 回调中丢弃（探针取证：
+                    // 重叠窗口以 After 归属，见 change rgsearch-robustness）。
+                    self.pending_before.clear();
+                    self.last_skipped = true;
                     return Ok(true);
                 }
                 if (self.hits.len() as u64) >= self.max_hits {
@@ -324,8 +440,10 @@ impl Sink for SearchSink {
                     path: self.current_path.clone(),
                     line,
                     text: strip_line_terminator(mat.bytes()),
+                    encoding: self.current_encoding.clone(),
                     context: std::mem::take(&mut self.pending_before),
                 };
+                self.last_skipped = false;
                 self.hits.push(hit);
                 if (self.hits.len() as u64) >= self.max_hits {
                     self.truncated = true;
@@ -341,15 +459,22 @@ impl Sink for SearchSink {
         if self.stop {
             return Ok(false);
         }
+        self.check_timeout();
+        if self.stop {
+            return Ok(false);
+        }
         let item = RawContextLine {
             line: ctx.line_number().unwrap_or(0),
             text: strip_line_terminator(ctx.bytes()),
         };
         match ctx.kind() {
-            // 前置上下文先于 matched 回调：暂存，命中到来时挂给该命中。
+            // 前置上下文先于 matched 回调：暂存，命中到来时挂给该命中
+            // （若该命中被 offset 跳过，matched 中清空作废）。
             SinkContextKind::Before => self.pending_before.push(item),
             SinkContextKind::After => {
-                if let Some(last) = self.hits.last_mut() {
+                if self.last_skipped {
+                    // 被跳过命中的后窗残留：丢弃，不挂给任何已上报命中。
+                } else if let Some(last) = self.hits.last_mut() {
                     last.context.push(item);
                 }
             }
@@ -359,7 +484,14 @@ impl Sink for SearchSink {
     }
 
     fn begin(&mut self, _searcher: &Searcher) -> Result<bool, Self::Error> {
-        Ok(!self.stop)
+        if self.stop {
+            return Ok(false);
+        }
+        self.check_timeout();
+        if self.stop {
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -390,6 +522,12 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
             &format!("must not exceed {MAX_CONTEXT_CAP}"),
         ));
     }
+    if let Some(t) = params.timeout_ms {
+        if t <= 0 {
+            return Err(invalid_arg("timeoutMs", "must be a positive integer"));
+        }
+    }
+    let timeout_ms = params.timeout_ms.map(|t| t as u64);
 
     let root = PathBuf::from(&params.path);
     let meta = fs::metadata(&root).map_err(|e| {
@@ -401,15 +539,26 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
     })?;
 
     let matcher = build_matcher(&params.pattern, case, params.multiline)?;
-    let mut searcher = build_searcher(mode, before, after, params.multiline);
-    let mut state = SearchSink::new(mode, offset, max_hits);
+    let mut state = SearchSink::new(mode, offset, max_hits, start, timeout_ms);
 
     if meta.is_file() {
         // 单文件直搜：路径呈现为输入路径本身（spec「路径受理与递归遍历」）。
-        state.begin_file(params.path.clone());
-        searcher
-            .search_path(&matcher, &root, &mut state)
-            .map_err(|e| error::io_error(params.path.clone(), &e))?;
+        let mut searcher = build_searcher(mode, before, after, params.multiline);
+        let gbk_bytes = if probe_is_gbk(&root) { gbk_transcoded(&root) } else { None };
+        match gbk_bytes {
+            Some(bytes) => {
+                state.begin_file(params.path.clone(), Some("GBK".to_string()));
+                searcher
+                    .search_slice(&matcher, &bytes, &mut state)
+                    .map_err(|e| error::io_error(params.path.clone(), &e))?;
+            }
+            None => {
+                state.begin_file(params.path.clone(), None);
+                searcher
+                    .search_path(&matcher, &root, &mut state)
+                    .map_err(|e| error::io_error(params.path.clone(), &e))?;
+            }
+        }
     } else {
         let mut walk = WalkBuilder::new(&root);
         // rg 原始口径：缺省跳过隐藏；`hidden` 入参开启搜索隐藏项。
@@ -429,7 +578,10 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
         }
         // 确定性遍历：按路径排序产出（design D5）。
         walk.sort_by_file_path(|a, b| a.cmp(b));
+        // 编码未探测命中文件的共用 searcher（惰性构造，避免逐文件重复构建）。
+        let mut plain_searcher: Option<Searcher> = None;
         for entry in walk.build() {
+            state.check_timeout();
             if state.stop {
                 break;
             }
@@ -441,14 +593,32 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
             if !entry.file_type().map_or(false, |t| t.is_file()) {
                 continue;
             }
-            state.begin_file(rel_path(&root, entry.path()));
-            // 单文件搜索失败：跳过继续，不整体报错。
-            let _ = searcher.search_path(&matcher, entry.path(), &mut state);
+            let gbk_bytes = if probe_is_gbk(entry.path()) { gbk_transcoded(entry.path()) } else { None };
+            match gbk_bytes {
+                Some(bytes) => {
+                    state.begin_file(rel_path(&root, entry.path()), Some("GBK".to_string()));
+                    let mut searcher = build_searcher(mode, before, after, params.multiline);
+                    // 单文件搜索失败：跳过继续，不整体报错。
+                    let _ = searcher.search_slice(&matcher, &bytes, &mut state);
+                }
+                None => {
+                    state.begin_file(rel_path(&root, entry.path()), None);
+                    if plain_searcher.is_none() {
+                        plain_searcher = Some(build_searcher(mode, before, after, params.multiline));
+                    }
+                    // 单文件搜索失败：跳过继续，不整体报错。
+                    let _ = plain_searcher
+                        .as_mut()
+                        .unwrap()
+                        .search_path(&matcher, entry.path(), &mut state);
+                }
+            }
         }
     }
 
     let mut out = RawSearchOutput::new();
     out.truncated = state.truncated;
+    out.timed_out = state.timed_out;
     out.elapsed_ms = start.elapsed().as_millis() as u64;
     match mode {
         Mode::Content => out.hits = Some(state.hits),
