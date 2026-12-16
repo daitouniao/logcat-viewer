@@ -1584,40 +1584,6 @@ mod tests {
     }
 
     #[test]
-    fn state_free_during_stopping_invalid() {
-        let dir = temp_dir("ffi-free-stopping");
-        let req = logcore_core::testutil::device_request(&dir);
-        let (code, handle, _) = plan(&req);
-        assert_eq!(code, OK);
-        assert_eq!(logcore_commit(handle), OK);
-        handle_ref(handle).set_slow_consume(true);
-        for i in 0..30 {
-            let lines: Vec<Vec<u8>> = (0..10)
-                .map(|j| format!("11-14 12:00:01.123  1  2 I Tag: {i}-{j}").into_bytes())
-                .collect();
-            let raw: Vec<LogcoreLine> = lines
-                .iter()
-                .map(|l| LogcoreLine {
-                    data: l.as_ptr(),
-                    len: l.len(),
-                })
-                .collect();
-            assert_eq!(logcore_feed(handle, raw.as_ptr(), raw.len()), OK);
-        }
-        let addr = handle as usize;
-        let stop = std::thread::spawn(move || logcore_stop(addr as *mut SourceHandle));
-        assert!(
-            wait_until(|| handle_ref(handle).state() == State::Stopping),
-            "未进入 Stopping，当前 {:?}",
-            handle_ref(handle).state()
-        );
-        assert_eq!(logcore_free_handle(handle), INVALID_STATE, "Stopping 不得释放");
-        assert_eq!(stop.join().unwrap(), OK);
-        assert_eq!(logcore_close(handle), OK);
-        assert_eq!(logcore_free_handle(handle), OK);
-    }
-
-    #[test]
     fn poll_after_close_returns_closed() {
         let dir = temp_dir("ffi-poll-closed");
         let file = text_file(&dir, "g.log", &["11-14 12:00:01.123  1  2 I Tag: x"]);

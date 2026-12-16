@@ -9,7 +9,7 @@
 | 面 | 命令 | 用例数 | 前置与备注 |
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **935** | 普通终端 935/935；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
-| rust | `cargo test --workspace -- --test-threads=1` | **core 1161 + cabi 77 = 1238 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
+| rust | `cargo test --workspace -- --test-threads=1` | **core 1162 + cabi 76 = 1238 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
 | next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **964** | 前置同上（装载层探测 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
 | mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **421**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 333 为 abi-info 套件级 skip 的既有行为 |
 
@@ -416,7 +416,7 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 
 - **必须串行**（`--test-threads=1`）：代理实例注册表与 `shutdown` 是进程全局状态，
   默认并行会出现互踩的伪失败。报告时写明「串行口径 N 条」。
-- **当前基线**：core **1161** + cabi **77** = **1238 过 / 2 ignored**（2026-12-16 实测；
+- **当前基线**：core **1162** + cabi **76** = **1238 过 / 2 ignored**（2026-12-16 实测；
   ignored 用例为双进程活性验证与真实样本探针，`--ignored` 单跑）。
 - **前置**：C# IT 要求先 `cargo build`（产出 `logcore/target/debug/logcore.dll` 与
   `logcore-test-proxy.exe`，探测顺序见 [`BUILDING.md`](BUILDING.md)）。缺 dll 时 IT 以
