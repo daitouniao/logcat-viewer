@@ -34,6 +34,18 @@ dotnet build logcat.slnx -c Release
 
 ### Rust core（`crates/`，Cargo workspace）
 
+**构建前置**：`crates/core` 以相对路径 path 依赖**仓库同级的 ripgrep clone**
+（change `rg-kernel-search` design D1/D2）。先取得它，再编译：
+
+```powershell
+git clone https://github.com/BurntSushi/ripgrep.git <仓库根的上一级>/ripgrep
+git -C <仓库根的上一级>/ripgrep checkout 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
+```
+
+即 `ripgrep/` 与 `logcat/` 同级（`crates/core` 的 `../../../ripgrep` 指向它）。
+CI 的 rust 与 mcp 作业各有一致的固定 rev checkout 步骤。clone 不入本仓 git；
+跟随上游变更时 pull 后跑全量 rust 回归并刷新 `Cargo.lock`（design D2，手动触发）。
+
 `logcore` 是 cdylib + rlib，走 C ABI + JSON 字符串与宿主通信；它**不在 `logcat.slnx` 里**，
 `dotnet build` 不会构建它，需单独编译。仓库根是 Cargo workspace：`crates/core`（解析 / 索引 /
 sidecar / 编排内核）、`crates/cabi`（C ABI 薄面，包名与产物名仍为 `logcore`）、`crates/cli`

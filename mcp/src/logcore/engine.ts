@@ -227,6 +227,16 @@ export class LogcoreEngine {
   }
 
   /**
+   * raw_search：通用行级搜索（logcore/raw-search，不绑文档句柄）。
+   *
+   * 请求 JSON 原样透传引擎；路径错误 / 取值域硬帽 / 正则错误由引擎权威判定
+   * 并经既有映射上抛。引擎原语为一次性同步调用。
+   */
+  rawSearch(requestJson: string): Promise<unknown> {
+    return this.call('rawSearch', { requestJson });
+  }
+
+  /**
    * 启动维护（可选能力，design D3）。
    *
    * 引擎未提供维护原语时返回 null（调用方按「跳过」处理）；调用失败抛带码

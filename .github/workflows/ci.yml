@@ -94,6 +94,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # core 以相对路径 path 依赖仓库同级的 ripgrep clone（change rg-kernel-search
+      # design D1）。actions/checkout 的 path 不能跳出 workspace，故用 git clone
+      # 落到工作区外的同级目录；rev 与 docs/BUILDING.md 的构建前置一致。
+      - name: Clone ripgrep (sibling path dependency)
+        run: |
+          git clone https://github.com/BurntSushi/ripgrep.git ../ripgrep
+          git -C ../ripgrep checkout 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
+
       - name: Rust UT (serial)
         run: cargo test --workspace -- --test-threads=1
 
@@ -120,6 +128,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # 引擎构建前置：core 以相对路径 path 依赖仓库同级的 ripgrep clone
+      # （change rg-kernel-search design D1）；rev 与 docs/BUILDING.md 一致。
+      - name: Clone ripgrep (sibling path dependency)
+        run: |
+          git clone https://github.com/BurntSushi/ripgrep.git ../ripgrep
+          git -C ../ripgrep checkout 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
 
       # 数据面端到端需要真实引擎：只建 cdylib 一个 crate（debug 档，快）。
       # 工具链由仓库根 rust-toolchain.toml 钉住，runner 自带 rustup 自动安装；

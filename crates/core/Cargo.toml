@@ -16,6 +16,12 @@ aho-corasick = "1"
 arc-swap = "1"
 encoding_rs = "0.8"
 flate2 = "1"
+# ripgrep 搜索内核：path 依赖指向仓库同级 clone（BurntSushi/ripgrep，HEAD 见
+# docs/BUILDING.md 构建前置），跟随上游变更；详见 change rg-kernel-search design D1/D2。
+# 遍历与 glob 过滤（rg -g 同源 Override）由 ignore crate 承担（上游已并入 grep-walker 能力）
+grep-regex = { path = "../../../ripgrep/crates/regex" }
+grep-searcher = { path = "../../../ripgrep/crates/searcher" }
+ignore = { path = "../../../ripgrep/crates/ignore" }
 regex = "1.13"
 regex-syntax = "0.8"
 serde = { version = "1", features = ["derive"] }

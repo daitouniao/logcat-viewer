@@ -36,6 +36,7 @@ const ABI_CAPABILITIES: &[&str] = &[
     "exportFormats",
     "queryAggregate",
     "queryCrashes",
+    "rawSearch",
     "startupMaintain",
     "timeRange",
 ];
@@ -997,6 +998,42 @@ pub extern "C" fn logcore_take_last_error(out_json: *mut *mut c_char) -> i32 {
     })
 }
 
+/// 通用行级搜索：请求/响应均为 JSON（camelCase），不绑定任何句柄（design D3）。
+/// 请求 `{"path":"...","pattern":"...",...}`（参数面见 spec mcp/file-search）；
+/// 响应按形态三态：content → `hits`（path/line/text/context），count → `count` +
+/// `filesMatched`，files → `files`（path/count，按遍历序），另带 `truncated` 与
+/// `elapsedMs`。取值域硬帽由引擎权威判定（INVALID_ARG），路径错误 NOT_FOUND、
+/// 正则错误 REGEX_INVALID 原样上报。成功时由 `logcore_free_string` 释放，
+/// 失败不产出 JSON；同一进程上的调用由宿主串行发起。
+#[no_mangle]
+pub extern "C" fn logcore_raw_search(
+    request_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        if !out_json.is_null() {
+            unsafe { *out_json = std::ptr::null_mut() };
+        }
+        if out_json.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        let result = (|| -> CoreResult<Value> {
+            let text = unsafe { request_text(request_json)? };
+            let params: logcore_core::raw_search::RawSearchParams =
+                serde_json::from_str(&text).map_err(|_| CoreError::invalid_arg("request"))?;
+            serde_json::to_value(logcore_core::raw_search::raw_search(&params)?)
+                .map_err(|_| CoreError::new(INTERNAL))
+        })();
+        match result {
+            Ok(value) => match write_json_out(out_json, &value) {
+                Ok(()) => OK,
+                Err(e) => record(e),
+            },
+            Err(e) => record(e),
+        }
+    })
+}
+
 #[cfg(test)]
 #[no_mangle]
 pub extern "C" fn logcore_test_panic() -> i32 {
@@ -1006,7 +1043,7 @@ pub extern "C" fn logcore_test_panic() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logcore_core::error::{CLOSED, DLT_DECODE_FAILED, INVALID_ARG};
+    use logcore_core::error::{CLOSED, DLT_DECODE_FAILED, INVALID_ARG, NOT_FOUND, REGEX_INVALID};
     use logcore_core::testutil::{file_request, temp_dir, text_file, wait_until};
     use std::ffi::CString;
 
@@ -1139,6 +1176,7 @@ mod tests {
                 "exportFormats",
                 "queryAggregate",
                 "queryCrashes",
+                "rawSearch",
                 "startupMaintain",
                 "timeRange"
             ]
@@ -2740,5 +2778,118 @@ mod tests {
         assert_eq!(logcore_free_query(query), OK);
         assert_eq!(logcore_close(handle), OK);
         assert_eq!(logcore_free_handle(handle), OK);
+    }
+
+    // ---------- raw_search（change rg-kernel-search） ----------
+
+    fn raw_search_call(request: &str) -> (i32, Value) {
+        let text = CString::new(request).unwrap();
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let code = logcore_raw_search(text.as_ptr(), &mut out);
+        let value = if out.is_null() { Value::Null } else { take(out) };
+        (code, value)
+    }
+
+    #[test]
+    fn cabi_raw_search_roundtrip() {
+        let dir = temp_dir("ffi-rawsearch-rt");
+        text_file(&dir, "a.log", &["plain", "needle one", "plain"]);
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "needle",
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, OK);
+        let hits = value["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]["path"].as_str().unwrap().ends_with("a.log"));
+        assert_eq!(hits[0]["line"], 2);
+        assert_eq!(hits[0]["text"], "needle one");
+        assert_eq!(value["truncated"], false);
+        assert!(value["elapsedMs"].is_u64());
+        assert_eq!(logcore_free_string(std::ptr::null_mut()), ());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cabi_raw_search_modes() {
+        let dir = temp_dir("ffi-rawsearch-modes");
+        text_file(&dir, "a.log", &["needle", "needle"]);
+        // count 形态。
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "needle",
+            "mode": "count",
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, OK);
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["filesMatched"], 1);
+        assert!(value["hits"].is_null());
+        // files 形态。
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "needle",
+            "mode": "files",
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, OK);
+        let files = value["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["count"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cabi_raw_search_invalid_json() {
+        let (code, value) = raw_search_call("{not json");
+        assert_eq!(code, INVALID_ARG);
+        assert!(value.is_null(), "失败不产出 JSON");
+        assert_eq!(take_error()["params"]["field"], "request");
+    }
+
+    #[test]
+    fn cabi_raw_search_error_codes() {
+        let dir = temp_dir("ffi-rawsearch-err");
+        text_file(&dir, "a.log", &["plain"]);
+        // 取值域硬帽：引擎权威拒绝（INVALID_ARG）。
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "x",
+            "maxHits": 0,
+        })
+        .to_string();
+        let (code, _) = raw_search_call(&req);
+        assert_eq!(code, INVALID_ARG);
+        assert_eq!(take_error()["params"]["field"], "maxHits");
+        // 非法正则。
+        let req = serde_json::json!({
+            "path": dir.to_string_lossy(),
+            "pattern": "[unclosed",
+        })
+        .to_string();
+        let (code, _) = raw_search_call(&req);
+        assert_eq!(code, REGEX_INVALID);
+        assert!(take_error()["params"]["reason"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cabi_raw_search_path_error() {
+        let req = serde_json::json!({
+            "path": "Z:/definitely/not/exists",
+            "pattern": "x",
+        })
+        .to_string();
+        let (code, value) = raw_search_call(&req);
+        assert_eq!(code, NOT_FOUND);
+        assert!(value.is_null());
+        assert_eq!(
+            take_error()["params"]["path"].as_str(),
+            Some("Z:/definitely/not/exists")
+        );
     }
 }

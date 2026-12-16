@@ -192,6 +192,11 @@ export class LogcoreBinding {
       queryCrashes: this.tryBind(
         'int32_t logcore_query_crashes(QueryHandle *query, const char *request, _Out_ LogcoreStr *out_json)',
       ),
+      // 通用行级搜索（logcore/raw-search）：JSON 入参 / JSON 出参，不绑句柄；
+      // 出参由引擎分配、经 logcore_free_string 释放（沿 LogcoreStr 约定）。
+      rawSearch: this.tryBind(
+        'int32_t logcore_raw_search(const char *request_json, _Out_ LogcoreStr *out_json)',
+      ),
     };
   }
 
@@ -749,6 +754,35 @@ export class LogcoreBinding {
       code: ToolErrorCode.Failed,
       message: `The logcore engine artifact does not provide the analysis primitives (${capability})`,
     });
+  }
+
+  /**
+   * 通用行级搜索（logcore/raw-search）：请求 JSON 文本 → 响应 JSON 值。
+   *
+   * 引擎侧契约（logcore/raw-search）：请求 `{"path":"...","pattern":"...",...}`
+   * （camelCase 参数面），响应按形态三态：content → `hits`，count → `count` +
+   * `filesMatched`，files → `files`，另带 `truncated` 与 `elapsedMs`。
+   * 不绑定任何句柄；符号缺失或调用失败按带码失败上抛（路径错误 / 取值域
+   * 硬帽 / 正则错误由引擎权威判定，经 mapEngineError 映射对外码）。
+   */
+  rawSearch(requestJson: string): unknown {
+    const fn = this.optionalFns['rawSearch'];
+    if (fn === undefined) {
+      throw new EngineOpError(-1, {
+        code: ToolErrorCode.Failed,
+        message: 'The logcore engine artifact does not provide the raw search primitive',
+      });
+    }
+    const out = [null];
+    const rc = fn(requestJson, out) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(
+        taken?.engineCode ?? rc,
+        taken?.mapped ?? mapEngineError(null),
+      );
+    }
+    return JSON.parse(String(out[0]));
   }
 
   // ── ABI 自省（可选能力） ──

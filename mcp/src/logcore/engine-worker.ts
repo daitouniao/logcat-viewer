@@ -118,6 +118,8 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
         a['querySlot'] as SlotId,
         a['requestJson'] as string,
       );
+    case 'rawSearch':
+      return binding.rawSearch(a['requestJson'] as string);
     case 'queryExport':
       return binding.queryExport(
         a['querySlot'] as SlotId,

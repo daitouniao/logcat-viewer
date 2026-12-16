@@ -2,7 +2,8 @@
 
 logcat 的 MCP 服务端壳层：stdio 传输、契约信封（结果信封 + `TOOL_` 错误码族）、
 自述工具与日志数据工具（`list` / `search` / `rows` / `context` / `export` / `marks` /
-`crashes` / `summarize` / `close`）。
+`crashes` / `summarize` / `close`），以及通用文件检索工具 `rgsearch`
+（ripgrep 内核，任意路径 / 目录树的正则行级搜索，不绑定驻留文档——详见工具描述）。
 
 `info` 自述除身份五项（服务端版本、协议版本、契约版本、能力集、传输形态）外，
 还含引擎运行时信息（可用性、ABI 版本、引擎版本、引擎库路径与加载状态）与缓存

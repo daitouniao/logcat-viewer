@@ -27,6 +27,7 @@ import {
 } from './tools/info.js';
 import { createListTool } from './tools/list.js';
 import { createSearchTool } from './tools/search.js';
+import { createRgsearchTool } from './tools/rgsearch.js';
 import { createRowsTool } from './tools/rows.js';
 import { createContextTool } from './tools/context.js';
 import { createExportTool } from './tools/export.js';
@@ -345,6 +346,7 @@ export function createAppServer(options: ServerOptions): AppServer {
         createMarksTool(manager),
         createCrashesTool(manager),
         createSummarizeTool(manager),
+        createRgsearchTool(engine),
       );
     }
     if (options.includeInfoTool !== false) {

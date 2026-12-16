@@ -34,6 +34,7 @@ import { exportInputSchema, exportOutputSchema } from '../src/tools/export.js';
 import { infoInputSchema, infoOutputSchema } from '../src/tools/info.js';
 import { listInputSchema, listOutputSchema } from '../src/tools/list.js';
 import { marksInputSchema, marksOutputSchema } from '../src/tools/marks.js';
+import { rgsearchInputSchema, rgsearchOutputSchema } from '../src/tools/rgsearch.js';
 import { rowsInputSchema, rowsOutputSchema } from '../src/tools/rows.js';
 import { searchInputSchema, searchOutputSchema } from '../src/tools/search.js';
 import { summarizeInputSchema, summarizeOutputSchema } from '../src/tools/summarize.js';
@@ -73,6 +74,7 @@ const REGISTERED_TOOLS = [
   'info',
   'list',
   'marks',
+  'rgsearch',
   'rows',
   'search',
   'summarize',
@@ -87,6 +89,7 @@ const DECLARED_OUTPUT_SCHEMAS: Record<string, z.ZodType> = {
   info: infoOutputSchema,
   list: listOutputSchema,
   marks: marksOutputSchema,
+  rgsearch: rgsearchOutputSchema,
   rows: rowsOutputSchema,
   search: searchOutputSchema,
   summarize: summarizeOutputSchema,
@@ -100,6 +103,7 @@ const DECLARED_INPUT_SCHEMAS: Record<string, z.ZodType> = {
   info: infoInputSchema,
   list: listInputSchema,
   marks: marksInputSchema,
+  rgsearch: rgsearchInputSchema,
   rows: rowsInputSchema,
   search: searchInputSchema,
   summarize: summarizeInputSchema,
