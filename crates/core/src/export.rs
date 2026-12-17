@@ -628,7 +628,7 @@ enum CellValue<'a> {
     Str(&'a str),
     /// 数值时间戳（秒, 微秒）：按 `秒.微秒` 六位零填充写出。
     Timestamp(u64, u32),
-    /// DLT 相对时间戳（0.1 毫秒计数）：按 `分:秒.百分秒` 写出（design D1）。
+    /// DLT 相对时间戳（0.1 毫秒计数）：按 `分:秒.四位小数` 写出（design D2）。
     Tm(u32),
 }
 
@@ -673,7 +673,7 @@ fn cell_value<'a>(entry: &'a PageEntry, id: &str) -> CellValue<'a> {
         }
         "ecu" => option_str(row.ecu.as_deref()),
         "timestamp" => {
-            // 与界面同形：有相对时间戳按 `分:秒.百分秒`（二进制 DLT 源），
+            // 与界面同形：有相对时间戳按 `分:秒.四位小数`（二进制 DLT 源），
             // 否则数值时间戳 `秒.微秒`（外部导出文本源）；两者皆无为空
             if row.has_tm {
                 CellValue::Tm(row.tm)
@@ -709,13 +709,14 @@ fn timestamp_text(secs: u64, micros: u32) -> String {
     format!("{secs}.{micros:06}")
 }
 
-/// DLT 相对时间戳换算（design D1）：分不封顶、秒两位、百分秒两位；
-/// 1 百分秒 = 100 计数。例：计数 72453 → `0:07.24`，54000000 → `90:00.00`。
+/// DLT 相对时间戳换算（design D2）：分不封顶、秒两位、小数四位；
+/// 1 计数 = 0.1 毫秒 = 0.0001 秒，四位小数与计数的原生分辨率一一对应（零信息损失）。
+/// 例：计数 72453 → `0:07.2453`，54000000 → `90:00.0000`。
 pub(crate) fn tm_text(tm: u32) -> String {
     let minutes = tm / 600_000;
     let seconds = (tm / 10_000) % 60;
-    let centis = (tm % 10_000) / 100;
-    format!("{minutes}:{seconds:02}.{centis:02}")
+    let frac = tm % 10_000;
+    format!("{minutes}:{seconds:02}.{frac:04}")
 }
 
 fn write_csv_header<W: Write>(writer: &mut W, columns: &[&str]) -> io::Result<()> {
@@ -2030,10 +2031,10 @@ mod tests {
 
     #[test]
     fn export_dlt_timestamp_formats_tm() {
-        // D1 换算：1 百分秒 = 100 计数，分不封顶
-        assert_eq!(tm_text(72_453), "0:07.24");
-        assert_eq!(tm_text(54_000_000), "90:00.00");
-        assert_eq!(tm_text(0), "0:00.00");
+        // D2 换算：四位小数与 0.1 毫秒计数一一对应，分不封顶
+        assert_eq!(tm_text(72_453), "0:07.2453");
+        assert_eq!(tm_text(54_000_000), "90:00.0000");
+        assert_eq!(tm_text(0), "0:00.0000");
         // 列取值判序：有 tm 出相对时间形态，否则数值时间戳，皆无为空
         let mut row = crate::page::PageRow::default();
         let entry = PageEntry { row: row.clone(), text: Vec::new(), time_start: 0, time_len: 0 };

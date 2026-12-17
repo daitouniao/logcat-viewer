@@ -1279,7 +1279,7 @@ export function descriptorColumns(descriptor: Record<string, unknown>): Array<Re
  * - logcat：保持既有形状（line / level / pid / tid / tag / text + 崩溃字段）。
  * - DLT：列池十二列语义——省略 pid / tid / tag，平铺八个 DLT 字段
  *   （缺失为 null，mcnt / noar 为 0；session 0 是有效值）与 `timestamp`
- *   （`分:秒.百分秒`，源自标准头扩展相对时间戳；未携带时缺省不下发）。字段恒下发，不因宿主列显隐变化。
+ *   （`分:秒.四位小数`，源自标准头扩展相对时间戳；未携带时缺省不下发）。字段恒下发，不因宿主列显隐变化。
  */
 export function presentRow(
   row: Record<string, unknown>,

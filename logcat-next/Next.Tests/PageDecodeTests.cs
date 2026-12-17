@@ -205,14 +205,24 @@ public class PageDecodeTests
         Assert.Equal("42.000007", row.Timestamp);
     }
 
-    /// <summary>相对时间戳按 D2 公式呈现 分:秒.百分秒（本 change 任务 4.2）。</summary>
+    /// <summary>相对时间戳按 D2 公式呈现 分:秒.四位小数（四位与 0.1 毫秒计数一一对应）。</summary>
     [Fact]
-    public void DecodePage_v4_dlt_row_tm_mm_ss_ff()
+    public void DecodePage_v4_dlt_row_tm_mm_ss_ffff()
     {
         var row = LogcorePageDecoder.DecodePage(BuildPage(
             rowCount: 1, dltRow: 0, tm: 72_453, hasTm: true)).Rows[0];
 
-        Assert.Equal("0:07.24", row.Timestamp);
+        Assert.Equal("0:07.2453", row.Timestamp);
+    }
+
+    /// <summary>计数为零时四位小数补零。</summary>
+    [Fact]
+    public void DecodePage_v4_dlt_row_tm_zero_counts_zero_padded()
+    {
+        var row = LogcorePageDecoder.DecodePage(BuildPage(
+            rowCount: 1, dltRow: 0, tm: 0, hasTm: true)).Rows[0];
+
+        Assert.Equal("0:00.0000", row.Timestamp);
     }
 
     /// <summary>分超 59 不进位不折算，原样呈现（本 change 任务 4.2）。</summary>
@@ -222,7 +232,7 @@ public class PageDecodeTests
         var row = LogcorePageDecoder.DecodePage(BuildPage(
             rowCount: 1, dltRow: 0, tm: 54_000_000, hasTm: true)).Rows[0];
 
-        Assert.Equal("90:00.00", row.Timestamp);
+        Assert.Equal("90:00.0000", row.Timestamp);
     }
 
     /// <summary>无相对时间戳且数值时间戳缺省（二进制 DLT 源 ts 清零）时单元格留空。</summary>

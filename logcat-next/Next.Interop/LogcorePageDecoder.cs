@@ -158,12 +158,14 @@ public static class LogcorePageDecoder
         seconds == 0 && micros == 0 ? null : $"{seconds}.{micros:D6}";
 
     /// <summary>
-    /// 时间戳列取值判序（design D1）：有相对时间戳按 `分:秒.百分秒`（分不封顶，秒两位，
-    /// 百分秒两位，1 百分秒 = 100 计数）；否则数值时间戳 `秒.微秒`（外部导出文本源）；
-    /// 两者皆无为空。
+    /// 时间戳列取值判序（design D2）：有相对时间戳按 `分:秒.四位小数`（分不封顶，秒两位，
+    /// 小数四位；1 计数 = 0.1 毫秒 = 0.0001 秒，四位小数与计数的原生分辨率一一对应）；
+    /// 否则数值时间戳 `秒.微秒`（外部导出文本源）；两者皆无为空。
     /// </summary>
     public static string? DecodeTimestamp(bool hasTm, uint tm, ulong seconds, uint micros) =>
-        hasTm ? $"{tm / 600_000}:{(tm / 10_000) % 60:D2}.{tm % 10_000 / 100:D2}" : FormatTimestamp(seconds, micros);
+        hasTm
+            ? $"{tm / 600_000}:{(tm / 10_000) % 60:D2}.{tm % 10_000:D4}"
+            : FormatTimestamp(seconds, micros);
 
     static string Slice(ReadOnlySpan<byte> raw, int start, int len)
     {

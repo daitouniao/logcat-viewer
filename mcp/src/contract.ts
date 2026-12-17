@@ -21,8 +21,12 @@ import { z } from 'zod';
  * `mcp-hygiene-close-schema-info`）。
  * 0.6.0：rgsearch 出参模式新增 `timedOut`（必填）与命中 `encoding`（可选），
  * 工具面增补允许根 / 缺省排除 / 超时声明（见 change `rgsearch-robustness`）。
+ * 0.7.0：DLT 行的 `timestamp` 字段取值形态由 `分:秒.百分秒`（两位小数）改为
+ * `分:秒.四位小数`——四位小数与 0.1 毫秒计数的一一对应，无精度损失；
+ * 既有客户端若按固定两位小数解析该字段会受影响，属不向后兼容变更
+ * （见 change `dlt-timestamp-precision`）。
  */
-export const CONTRACT_VERSION = '0.6.0';
+export const CONTRACT_VERSION = '0.7.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';

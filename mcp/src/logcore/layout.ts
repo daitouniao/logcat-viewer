@@ -65,7 +65,7 @@ export interface DecodedRow {
   /** 相对时间戳存在标志；与 tm 并列承载（design D3）。 */
   hasTm: boolean;
   /**
-   * 时间戳列文本（design D1）：有相对时间戳为 `分:秒.百分秒`（分不封顶），
+   * 时间戳列文本（design D2）：有相对时间戳为 `分:秒.四位小数`（分不封顶），
    * 否则数值时间戳 `秒.微秒`（外部导出文本源）；两者皆无取 null，由调用方不下发。
    */
   timestamp: string | null;
@@ -134,14 +134,15 @@ function deriveTimestamp(secs: number, micros: number): string | null {
 }
 
 /**
- * DLT 相对时间戳换算（design D1）：`分:秒.百分秒`，分不封顶、秒两位、百分秒两位；
- * 1 百分秒 = 100 计数。例：计数 72453 → `0:07.24`，54000000 → `90:00.00`。
+ * DLT 相对时间戳换算（design D2）：`分:秒.四位小数`，分不封顶、秒两位、小数四位；
+ * 1 计数 = 0.1 毫秒 = 0.0001 秒，四位小数与计数的原生分辨率一一对应（零信息损失）。
+ * 例：计数 72453 → `0:07.2453`，54000000 → `90:00.0000`。
  */
 export function deriveTmTimestamp(tm: number): string {
   const minutes = Math.floor(tm / 600_000);
   const seconds = Math.floor(tm / 10_000) % 60;
-  const centis = Math.floor((tm % 10_000) / 100);
-  return `${minutes}:${String(seconds).padStart(2, '0')}.${String(centis).padStart(2, '0')}`;
+  const frac = tm % 10_000;
+  return `${minutes}:${String(seconds).padStart(2, '0')}.${String(frac).padStart(4, '0')}`;
 }
 
 /**

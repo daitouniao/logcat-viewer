@@ -67,7 +67,8 @@ export const contextToolDescription =
   'and a field that is not available is absent rather than null; DLT documents omit ' +
   '"pid"/"tid"/"tag" and carry "ecu" / "session" / "mcnt" / "noar" / "type" / "subtype" / ' +
   '"apid" / "ctid" instead (null / 0 when a segment is missing), plus "timestamp" — the row ' +
-  'time as "minutes:seconds.centiseconds" derived from the DLT standard-header relative ' +
+  'time as "minutes:seconds.fraction" with four fraction digits derived from the DLT ' +
+  'standard-header relative ' +
   'timestamp (0.1 ms counts, minutes unbounded; independent of the storage-header wall-clock ' +
   'time text; absent when the row carries no relative timestamp). ' +
   'Column visibility is a host concern, so every DLT field is always returned no matter ' +

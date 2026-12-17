@@ -6,7 +6,7 @@
  * v3 起的两件事实——行记录 96 字节、版本校验，尾部数值时间戳字段派生的
  * `timestamp`（`秒.微秒`，微秒六位零填充，无值不下发）——以及 v4 的新增
  * 事实：原 4 字节填充槽改承载 DLT 相对时间戳 tm（flags bit3 置存在位），
- * 有 tm 时 `timestamp` 为 `分:秒.百分秒`（分不封顶），与数值时间戳口径互斥。
+ * 有 tm 时 `timestamp` 为 `分:秒.四位小数`（分不封顶），与数值时间戳口径互斥。
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
@@ -138,26 +138,35 @@ describe('页布局 v3 承接：数值时间戳字段', () => {
 });
 
 describe('页布局 v4：相对时间戳 tm', () => {
-  it('timestamp_formats_tm_mm_ss_ff：flags 置位时为 分:秒.百分秒', () => {
+  it('timestamp_formats_tm_mm_ss_ffff：flags 置位时为 分:秒.四位小数', () => {
     const rows = decodePage(
       encodeV4Page([
-        // 72453 计数 = 7.2453 秒 → 0:07.24
+        // 72453 计数 = 7.2453 秒 → 0:07.2453
         { tsSecs: 0, tsMicros: 0, tm: 72_453, hasTm: true, text: 'seconds' },
       ]),
     );
     assert.equal(rows[0]?.hasTm, true);
     assert.equal(rows[0]?.tm, 72_453);
-    assert.equal(rows[0]?.timestamp, '0:07.24');
+    assert.equal(rows[0]?.timestamp, '0:07.2453');
   });
 
   it('timestamp_minutes_exceed_sixty：分超 60 不进位不折算', () => {
     const rows = decodePage(
       encodeV4Page([
-        // 54000000 计数 = 90 分钟整 → 90:00.00
+        // 54000000 计数 = 90 分钟整 → 90:00.0000
         { tsSecs: 0, tsMicros: 0, tm: 54_000_000, hasTm: true, text: 'minutes' },
       ]),
     );
-    assert.equal(rows[0]?.timestamp, '90:00.00');
+    assert.equal(rows[0]?.timestamp, '90:00.0000');
+  });
+
+  it('timestamp_zero_counts_zero_padded：计数为零时四位小数补零', () => {
+    const rows = decodePage(
+      encodeV4Page([
+        { tsSecs: 0, tsMicros: 0, tm: 0, hasTm: true, text: 'zero' },
+      ]),
+    );
+    assert.equal(rows[0]?.timestamp, '0:00.0000');
   });
 
   it('WTMS 缺省（flags 未置位）不下发：tm 槽值被忽略', () => {

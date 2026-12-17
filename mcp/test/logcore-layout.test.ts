@@ -267,7 +267,7 @@ describe('页布局 v4 解码', () => {
     assert.match(row?.text ?? '', /\[MGUL\] \[100\]/);
   });
 
-  it('decodePage v4：携带 tm 的行按 分:秒.百分秒 下发', () => {
+  it('decodePage v4：携带 tm 的行按 分:秒.四位小数 下发', () => {
     const rows = decodePage(encodePage([
       {
         docRow: 0,
@@ -307,11 +307,11 @@ describe('页布局 v4 解码', () => {
       },
     ]));
 
-    // 72453 计数 = 7.2453 秒 → 0:07.24；54000000 计数 = 90 分钟整 → 90:00.00。
+    // 72453 计数 = 7.2453 秒 → 0:07.2453；54000000 计数 = 90 分钟整 → 90:00.0000。
     assert.equal(rows[0]?.hasTm, true);
     assert.equal(rows[0]?.tm, 72_453);
-    assert.equal(rows[0]?.timestamp, '0:07.24');
-    assert.equal(rows[1]?.timestamp, '90:00.00');
+    assert.equal(rows[0]?.timestamp, '0:07.2453');
+    assert.equal(rows[1]?.timestamp, '90:00.0000');
   });
 
   it('decodePage v4：flags 未置 tm 位时 tm 值被忽略', () => {

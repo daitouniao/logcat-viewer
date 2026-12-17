@@ -39,13 +39,17 @@ describe('list 出参模式：defaultVisible', () => {
 describe('工具描述：时间戳与缺省可见', () => {
   it('rows 描述披露 timestamp 形态与来源', () => {
     assert.match(rowsToolDescription, /"timestamp"/);
-    assert.match(rowsToolDescription, /"minutes:seconds\.centiseconds"/);
+    assert.match(rowsToolDescription, /"minutes:seconds\.fraction"/);
+    assert.match(rowsToolDescription, /four fraction digits/);
     assert.match(rowsToolDescription, /0\.1 ms counts/);
     assert.match(rowsToolDescription, /minutes are/);
     assert.match(rowsToolDescription, /unbounded/);
     assert.match(rowsToolDescription, /official DLT viewer/);
     assert.match(rowsToolDescription, /independent of the row's time text/);
     assert.match(rowsToolDescription, /absent when the row carries no relative timestamp/);
+    // 旧形态已退役：不得再出现百分秒两位表述
+    assert.doesNotMatch(rowsToolDescription, /centiseconds/);
+    assert.doesNotMatch(rowsToolDescription, /floor\(\(counts % 10000\)\/100\)/);
   });
 
   it('rows 与 context 描述声明列显隐不影响字段形状', () => {
@@ -56,9 +60,11 @@ describe('工具描述：时间戳与缺省可见', () => {
 
   it('context 描述披露 timestamp 形态', () => {
     assert.match(contextToolDescription, /"timestamp"/);
+    assert.match(contextToolDescription, /four fraction digits/);
     assert.match(contextToolDescription, /0\.1 ms counts/);
     assert.match(contextToolDescription, /minutes unbounded/);
     assert.match(contextToolDescription, /absent when the row carries no relative timestamp/);
+    assert.doesNotMatch(contextToolDescription, /centiseconds/);
   });
 
   it('list 描述披露 defaultVisible 与列池口径', () => {

@@ -49,7 +49,7 @@ describe('端到端链路', () => {
       const text = called.content[0]?.text ?? '';
       assert.ok(text.length > 0);
       assert.deepEqual(JSON.parse(text), called.structuredContent);
-      assert.equal(called.structuredContent.contractVersion, '0.6.0');
+      assert.equal(called.structuredContent.contractVersion, '0.7.0');
       assert.equal(called.structuredContent.transport, 'stdio');
     } finally {
       server.kill();
