@@ -271,6 +271,59 @@ fn raw_search_glob_exclude_pattern() {
     cleanup(&dir);
 }
 
+/// 白名单 glob 覆盖隐藏项与 ignore 排除（rg 原生口径）：被白名单匹配的文件即便
+/// 是隐藏文件、或被目录内 ignore 规则排除，也参与搜索。取证见 NOTE-GLOB-OVERRIDE。
+#[test]
+fn raw_search_glob_whitelist_overrides_hidden_and_ignore() {
+    let dir = temp_dir("rawsearch-globwhite");
+    fs::write(dir.join("a.txt"), "needle\n").unwrap();
+    fs::write(dir.join(".hidden.txt"), "needle\n").unwrap();
+    fs::write(dir.join("ignored.txt"), "needle\n").unwrap();
+    fs::write(dir.join(".ignore"), "ignored.txt\n").unwrap();
+    let mut p = params(&dir, "needle");
+    p.glob = Some(vec!["*.txt".into()]);
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    // 普通文件、隐藏文件、被 ignore 排除的文件三者均命中。
+    assert_eq!(hits.len(), 3);
+    cleanup(&dir);
+}
+
+/// 仅提供 `!` 排除模式时不存在白名单：隐藏项判定与 ignore 规则照常生效。
+#[test]
+fn raw_search_glob_negate_only_keeps_hidden_and_ignore_excluded() {
+    let dir = temp_dir("rawsearch-globneg");
+    fs::write(dir.join("a.txt"), "needle\n").unwrap();
+    fs::write(dir.join(".hidden.txt"), "needle\n").unwrap();
+    fs::write(dir.join("ignored.txt"), "needle\n").unwrap();
+    fs::write(dir.join(".ignore"), "ignored.txt\n").unwrap();
+    let mut p = params(&dir, "needle");
+    p.glob = Some(vec!["!b.txt".into()]);
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].path.ends_with("a.txt"));
+    cleanup(&dir);
+}
+
+/// 同一文件被多个模式命中时以靠后的模式为准（rg 实测口径，非"排除永远优先"）。
+#[test]
+fn raw_search_glob_last_pattern_wins() {
+    let dir = temp_dir("rawsearch-globorder");
+    fs::write(dir.join("a.txt"), "needle\n").unwrap();
+    // 排除在前、包含在后：靠后的包含模式胜出，文件照常被搜到。
+    let mut p = params(&dir, "needle");
+    p.glob = Some(vec!["!a.txt".into(), "*.txt".into()]);
+    let out = run(&p);
+    assert_eq!(out.hits.unwrap().len(), 1);
+    // 顺序反转：靠后的排除模式胜出，文件被排除。
+    let mut p2 = params(&dir, "needle");
+    p2.glob = Some(vec!["*.txt".into(), "!a.txt".into()]);
+    let out2 = run(&p2);
+    assert_eq!(out2.hits.unwrap().len(), 0);
+    cleanup(&dir);
+}
+
 /// 单文件输入的过滤参数适用性：断言口径以 2.4 探针取证为准（见 NOTE-RG-DLL 附录）。
 /// 当前按「rg 显式路径不受 glob 过滤」的取证预期落断言；探针结果不同时同步改写。
 #[test]

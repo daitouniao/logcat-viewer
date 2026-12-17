@@ -568,6 +568,13 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
             walk.ignore(false).git_ignore(false).git_global(false).git_exclude(false).parents(false);
         }
         // glob 过滤 = rg -g 同源 Override（相对路径匹配，`!` 排除优先）。
+        //
+        // rg 原生口径（勿当缺陷"修正"）：
+        // - 白名单 glob 命中后，ignore 规则与隐藏项判定对该文件不再生效——被匹配
+        //   的隐藏文件、被 .ignore/.gitignore 排除的文件都会参与搜索；
+        // - 同一文件被多个模式命中时以靠后的模式为准（不是"排除永远优先"）；
+        // - 仅提供 `!` 排除模式时不存在白名单，ignore 与隐藏项判定照常生效。
+        // 取证见探索笔记 NOTE-GLOB-OVERRIDE（以真实 rg 实测比对）。
         if let Some(globs) = &params.glob {
             let mut overrides = OverrideBuilder::new(&root);
             for g in globs {

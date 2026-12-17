@@ -68,7 +68,7 @@ export const rgsearchInputSchema = z
     glob: z
       .array(z.string().min(1)).optional()
       .describe(
-        'Glob patterns (rg -g semantics, matched against the path relative to the search root): a pattern like *.log narrows the search to log files; prefix ! to exclude, e.g. a pair of *.log plus !node_modules/**; exclude patterns take precedence. The server additionally merges its configured default exclusion globs (common build-artifact directories) into directory searches and those cannot be un-excluded - to search inside an excluded directory, pass the directory itself as "path". Ignored when "path" is a single file (explicit files are always searched, matching rg behavior)',
+        'Glob patterns (rg -g semantics, matched against the path relative to the search root): a pattern like *.log narrows the search to log files; prefix ! to exclude, e.g. a pair of *.log plus !node_modules/**. A whitelist glob (one WITHOUT "!") overrides any other ignore logic (ripgrep wording: "This always overrides any other ignore logic"): files it matches are searched even when they are hidden or excluded by .gitignore/.ignore, and the "hidden"/"noIgnore" switches then have no effect on them. When several patterns match the same file the LAST one wins: ["!a.txt", "*.txt"] still searches a.txt, while ["*.txt", "!a.txt"] excludes it. To narrow without widening, put the exclusion AFTER the inclusion, e.g. ["*.txt", "!.hidden.txt"]. The server additionally merges its configured default exclusion globs (common build-artifact directories) into directory searches and those cannot be un-excluded - to search inside an excluded directory, pass the directory itself as "path". Ignored when "path" is a single file (explicit files are always searched, matching rg behavior)',
       ),
     /** 大小写三模式：sensitive（缺省）/ insensitive / smart。 */
     case: z
@@ -142,7 +142,12 @@ export const rgsearchToolDescription =
   'files in "files" mode; the engine hard cap is 1000 and exceeding it is rejected by the ' +
   'engine (value-domain validation is the engine\'s authority — the server validates ' +
   'argument shape only). Globs follow rg -g semantics matched against the path relative ' +
-  'to the search root with "!" exclusion taking precedence; the server merges its ' +
+  'to the search root with "!" exclusion taking precedence; a whitelist glob (one without ' +
+  '"!") overrides any other ignore logic (ripgrep wording: "This always overrides any ' +
+  'other ignore logic"), so files it matches are searched even when they are hidden or ' +
+  'excluded by .gitignore/.ignore - the "hidden"/"noIgnore" switches do not apply to them; ' +
+  'when several patterns match one file the LAST one wins, so to narrow without widening ' +
+  'put the exclusion after the inclusion, e.g. ["*.txt", "!.hidden.txt"]; the server merges its ' +
   'configured default exclusion globs (common build-artifact directories: node_modules, ' +
   'target, dist, build, bin, obj, .git, ...) into every directory search and they cannot ' +
   'be un-excluded by caller globs — to search inside an excluded directory, pass the ' +

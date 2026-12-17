@@ -188,6 +188,26 @@ describe('rgsearch 描述与标题断言', () => {
     assert.match(rgsearchToolDescription, /default exclusions never apply to an explicit single-file path/);
   });
 
+  it('描述声明白名单 glob 覆盖 ignore 逻辑与模式顺序靠后优先', () => {
+    assert.match(rgsearchToolDescription, /overrides any other ignore logic/);
+    assert.match(rgsearchToolDescription, /This always overrides any other ignore logic/);
+    assert.match(rgsearchToolDescription, /even when they are hidden or excluded by \.gitignore\/\.ignore/);
+    assert.match(rgsearchToolDescription, /"hidden"\/"noIgnore" switches do not apply to them/);
+    assert.match(rgsearchToolDescription, /when several patterns match one file the LAST one wins/);
+    assert.match(rgsearchToolDescription, /put the exclusion after the inclusion/);
+    assert.match(rgsearchToolDescription, /\["\*\.txt", "!\.hidden\.txt"\]/);
+  });
+
+  it('参数描述声明白名单 glob 覆盖口径与顺序语义', () => {
+    const globParam = rgsearchInputSchema.shape.glob;
+    assert.ok(globParam);
+    const described = globParam.description ?? '';
+    assert.match(described, /overrides any other ignore logic/);
+    assert.match(described, /the "hidden"\/"noIgnore" switches then have no effect on them/);
+    assert.match(described, /the LAST one wins/);
+    assert.match(described, /To narrow without widening, put the exclusion AFTER the inclusion/);
+  });
+
   it('描述声明多行匹配与确定性遍历序', () => {
     assert.match(rgsearchToolDescription, /like rg --multiline/);
     assert.match(rgsearchToolDescription, /traversed in sorted order/);
