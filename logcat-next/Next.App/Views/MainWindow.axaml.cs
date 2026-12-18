@@ -2457,12 +2457,22 @@ public partial class MainWindow : Window
         await _vm.RetryCaptureRecoveryAsync();
 
     /// <summary>
-    /// 重建「最近打开」子菜单（design D5/D10）：可见性、省略与禁用都由无 UI 依赖的
-    /// 构建函数决定；本地缺失条目上报后从记录中移除，网络路径不探测存在性。
+    /// 重建「最近打开」子菜单（design D5/D10，next-recent-menu-fit D4）：
+    /// 按当前窗口与屏幕可用宽度同源推导菜单限宽与省略预算；可见性、省略与禁用都由无 UI
+    /// 依赖的构建函数决定；本地缺失条目上报后从记录中移除，网络路径不探测存在性。
     /// </summary>
     void RebuildRecentMenu()
     {
-        var model = RecentFilesMenu.Build(AppStorage.Settings.RecentFiles, File.Exists);
+        var scale = Math.Max(1.0, RenderScaling);
+        var screen = Screens.ScreenFromVisual(this);
+        var screenLogicalWidth = screen is not null ? screen.WorkingArea.Width / scale : 1280.0;
+        var leftLogical = Math.Max(0.0, Position.X / scale);
+        var maxAllowedWidth = Math.Max(RecentFilesMenu.MinMenuWidth, screenLogicalWidth - leftLogical - 24.0);
+        var availableWidth = Math.Max(RecentFilesMenu.MinMenuWidth, Bounds.Width - 48.0);
+        var layout = RecentFilesMenu.DeriveLayout(availableWidth, maxAllowedWidth);
+        RecentFilesSubmenu.MaxWidth = layout.MenuMaxWidth;
+
+        var model = RecentFilesMenu.Build(AppStorage.Settings.RecentFiles, File.Exists, layout.DisplayWidthBudget);
         if (model.MissingLocalPaths.Count > 0)
         {
             AppStorage.Settings.RemoveRecentFiles(model.MissingLocalPaths);   // 事件会触发下一次重建
@@ -2471,12 +2481,20 @@ public partial class MainWindow : Window
         RecentFilesSubmenu.IsEnabled = model.IsEnabled;
         foreach (var entry in model.Entries)
         {
-            var item = new MenuItem { Header = entry.DisplayText, Tag = entry.FullPath };
+            var header = new TextBlock
+            {
+                Text = entry.DisplayText,
+                MaxWidth = layout.HeaderMaxWidth,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            var item = new MenuItem { Header = header, Tag = entry.FullPath };
             ToolTip.SetTip(item, entry.FullPath);
             item.Click += OnRecentFileClick;
             RecentFilesSubmenu.Items.Add(item);
         }
     }
+
+    void OnRecentFilesSubmenuOpened(object? sender, RoutedEventArgs e) => RebuildRecentMenu();
 
     async void OnRecentFileClick(object? sender, RoutedEventArgs e)
     {

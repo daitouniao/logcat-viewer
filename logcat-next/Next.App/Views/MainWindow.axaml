@@ -79,7 +79,8 @@
         </MenuItem>
         <MenuItem Header="{loc:Loc Key=Menu.ReloadFile}" Click="OnReloadFileClick"
                   IsEnabled="{Binding CanReloadFile}" InputGesture="F5" />
-        <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}" IsEnabled="False" />
+        <MenuItem x:Name="RecentFilesSubmenu" Header="{loc:Loc Key=Menu.RecentFiles}"
+                  IsEnabled="False" SubmenuOpened="OnRecentFilesSubmenuOpened" />
         <Separator />
         <MenuItem Header="{loc:Loc Key=Capture.SaveAs}" Click="OnSaveAsClick" IsEnabled="{Binding CanSaveAs}" />
         <MenuItem Header="{loc:Loc Key=Menu.ExportMarked}" Click="OnExportMarkedClick" IsEnabled="{Binding CanExportMarked}" />
