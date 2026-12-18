@@ -37,6 +37,7 @@ const ABI_CAPABILITIES: &[&str] = &[
     "queryAggregate",
     "queryCrashes",
     "rawSearch",
+    "regexDiagnostics",
     "startupMaintain",
     "timeRange",
 ];
@@ -1179,6 +1180,7 @@ mod tests {
                 "queryAggregate",
                 "queryCrashes",
                 "rawSearch",
+                "regexDiagnostics",
                 "startupMaintain",
                 "timeRange"
             ]

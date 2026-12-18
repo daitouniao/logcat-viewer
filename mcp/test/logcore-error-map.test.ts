@@ -145,6 +145,52 @@ describe('binding error map', () => {
     assert.equal(mapped.code, ToolErrorCode.Failed);
     assert.equal(mapped.message, 'Logcore operation failed (engine code 6 InvalidArg)');
   });
+
+  it('正则语法拒绝走专用形态：pattern 原文 + 位置 + 诊断原文，且不套通用前缀', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.RegexInvalid,
+      params: {
+        reason: 'syntax',
+        diagnosticPattern: '(abc',
+        diagnosticOffset: 0,
+        diagnosticLine: 1,
+        diagnosticColumn: 1,
+        diagnostic: 'regex parse error:\n    (abc\n    ^\nerror: unclosed group',
+      },
+    });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /Invalid regex: \(abc/, '须指出出错 pattern 原文');
+    assert.match(mapped.message, /byte offset 0/, '须给出字节偏移');
+    assert.match(mapped.message, /line 1, column 1/, '须给出行列号');
+    assert.match(mapped.message, /\^/, '须含带指示符的诊断原文');
+    assert.doesNotMatch(mapped.message, /Logcore operation failed/, '不得套通用失败前缀');
+  });
+
+  it('过滤路径的多条正则拒绝形态带出错取值索引', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.RegexInvalid,
+      params: {
+        reason: 'syntax',
+        index: 2,
+        diagnosticPattern: 'a(b',
+        diagnosticOffset: 1,
+        diagnosticLine: 1,
+        diagnosticColumn: 2,
+        diagnostic: 'regex parse error:\n    a(b\n     ^\nerror: unclosed group',
+      },
+    });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /Value index: 2/);
+    assert.match(mapped.message, /Invalid regex: a\(b/);
+  });
+
+  it('诊断附注键缺失（引擎不同代）时降级为不含位置的形态，且仍为 TOOL_FAILED', () => {
+    const mapped = mapEngineError({ code: EngineCode.RegexInvalid, params: { reason: 'syntax' } });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /Invalid regex/);
+    assert.match(mapped.message, /syntax/);
+    assert.doesNotMatch(mapped.message, /byte offset/);
+  });
 });
 
 describe('open engine error message', () => {

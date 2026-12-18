@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::encoding::Encoding;
 use crate::error::{
-    io_error, CoreError, CoreResult, PANIC, REGEX_ERROR_INDEX_KEY, REGEX_INVALID,
-    SUBSTR_ERROR_INDEX_KEY, SUBSTR_INVALID,
+    io_error, with_regex_diagnostic, CoreError, CoreResult, PANIC, REGEX_ERROR_INDEX_KEY,
+    REGEX_INVALID, SUBSTR_ERROR_INDEX_KEY, SUBSTR_INVALID,
 };
 use crate::identity::read_exact_at;
 use crate::marks::Marks;
@@ -587,7 +587,7 @@ impl CompiledMsg {
                 return Err(regex_invalid("too_long", Some(index)));
             }
             let hir = regex_syntax::parse(value)
-                .map_err(|_| regex_invalid("syntax", Some(index)))?;
+                .map_err(|_| with_regex_diagnostic(regex_invalid("syntax", Some(index)), value))?;
             // 折叠口径只有一套：短路档用原始字节包含，必须与「区分大小写按码点求值」同义
             if case {
                 if let Some(literal) = pure_literal(&hir) {

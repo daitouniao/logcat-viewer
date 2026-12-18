@@ -191,8 +191,11 @@ fn build_matcher(pattern: &str, case: CaseMode, multiline: bool) -> CoreResult<g
             builder.case_smart(true);
         }
     }
-    builder.build(pattern).map_err(|e| {
-        CoreError::new(error::REGEX_INVALID).with("reason", Value::from(e.to_string()))
+    builder.build(pattern).map_err(|_| {
+        // 判定权威仍是 grep-regex（接受集不变）；`reason` 恒为语义枚举，
+        // 诊断由 regex-syntax 以提交原文为基准重算，作为附注键成组附带。
+        let error = CoreError::new(error::REGEX_INVALID).with("reason", Value::from("syntax"));
+        error::with_regex_diagnostic(error, pattern)
     })
 }
 

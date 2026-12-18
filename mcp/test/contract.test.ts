@@ -138,8 +138,8 @@ describe('契约常量', () => {
     assert.match(CONTRACT_VERSION, /^\d+\.\d+\.\d+$/);
   });
 
-  it('契约版本随 DLT 时间戳形态变更递增至 0.7.0', () => {
-    assert.equal(CONTRACT_VERSION, '0.7.0');
+  it('契约版本随正则诊断专用形态变更递增至 0.8.0', () => {
+    assert.equal(CONTRACT_VERSION, '0.8.0');
   });
 
   it('传输形态标识为标准输入输出', () => {

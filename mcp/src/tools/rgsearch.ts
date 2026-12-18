@@ -50,7 +50,9 @@ export const rgsearchInputSchema = z
       'File or directory path to search. The path must be inside one of the configured search allow-roots; when no allow-roots are configured the tool is entirely disabled and every call fails with TOOL_PATH_FORBIDDEN (the error message explains how to configure it). A denied call lists the current allow-roots so you can pick a valid path',
     ),
     /** Rust 正则语法（引擎正则语法口径）。 */
-    pattern: z.string().min(1).describe('Rust regex syntax pattern'),
+    pattern: z.string().min(1).describe(
+      'Rust regex syntax pattern (the engine regex dialect). A syntactically invalid pattern is rejected with TOOL_FAILED; the error message reports the offending pattern, its byte offset and line/column, and the engine diagnostic with a caret pointing at the offending character',
+    ),
     /** 结果形态三态：content（缺省）/ count / files。 */
     mode: z
       .union([z.literal('content'), z.literal('count'), z.literal('files')])
@@ -125,7 +127,10 @@ export const rgsearchToolDescription =
   '"path" may be any file or directory inside the configured allow-roots and no "doc" routing is involved. Hit text is the RAW ' +
   'line content with 1-based PHYSICAL line numbers: lines are never re-mapped to parsed ' +
   'document rows, no log parsing or folding is applied, and physical line numbers have no ' +
-  'mapping to document row numbers. Regular expressions use Rust regex syntax. Directory ' +
+  'mapping to document row numbers. Regular expressions use Rust regex syntax; a ' +
+  'syntactically invalid pattern is rejected with TOOL_FAILED and the error message ' +
+  'reports the offending pattern, its byte offset and line/column, and the engine ' +
+  'diagnostic with a caret pointing at the offending character. Directory ' +
   'searches follow rg traversal semantics: ignore rules (.gitignore / .ignore / .rgignore) ' +
   'are respected and hidden files are skipped by default (toggle with "noIgnore" / ' +
   '"hidden"); binary files (NUL bytes) are silently skipped; UTF-16 files are transcoded ' +

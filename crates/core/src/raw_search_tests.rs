@@ -5,6 +5,8 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::error;
 use crate::raw_search::{RawSearchParams, RawSearchOutput, MAX_HITS_CAP, MAX_OFFSET_CAP};
 use crate::testutil::temp_dir as testutil_temp_dir;
@@ -748,7 +750,52 @@ fn raw_search_invalid_regex_rejected() {
     fs::write(dir.join("a.log"), "x\n").unwrap();
     let err = super::raw_search(&params(&dir, "[unclosed")).unwrap_err();
     assert_eq!(err.code, error::REGEX_INVALID);
-    assert!(err.params.contains_key("reason"));
+    // `reason` 恒为语义枚举（不再承载 caret 长文本）。
+    assert_eq!(err.params.get("reason").and_then(Value::as_str), Some("syntax"));
+    // 诊断附注键成组出现，且以调用方提交的原文为基准。
+    let diag = err
+        .params
+        .get("diagnostic")
+        .and_then(Value::as_str)
+        .expect("语法拒绝应带诊断原文");
+    assert!(diag.contains("[unclosed"), "诊断原文应含 pattern：{diag}");
+    assert!(diag.contains('^'), "诊断原文应带指示符：{diag}");
+    assert!(
+        !diag.contains("(?:"),
+        "诊断不应指向引擎内部包装形态：{diag}"
+    );
+    assert_eq!(
+        err.params.get("diagnosticPattern").and_then(Value::as_str),
+        Some("[unclosed")
+    );
+    assert!(err.params.contains_key("diagnosticOffset"));
+    assert!(err.params.contains_key("diagnosticLine"));
+    assert!(err.params.contains_key("diagnosticColumn"));
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_regex_diagnostic_offset_points_at_submitted_pattern() {
+    // 诊断位置以提交原文为基准（引擎包装形态会系统性偏移 3 字节）。
+    let dir = temp_dir("rawsearch-badre-off");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let err = super::raw_search(&params(&dir, "a[b")).unwrap_err();
+    let offset = err
+        .params
+        .get("diagnosticOffset")
+        .and_then(Value::as_u64)
+        .expect("应带字节偏移");
+    assert!(offset <= 3, "偏移应落在提交原文内：{offset}");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_accepts_pattern_rejected_by_other_dialect() {
+    // 诊断重算不改变接受集：搜索路径的判定权威仍是 grep-regex。
+    let dir = temp_dir("rawsearch-dialect");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let out = super::raw_search(&params(&dir, r"(?-u:\W)")).expect("该 pattern 在搜索路径应被接受");
+    assert!(out.hits.is_some());
     cleanup(&dir);
 }
 

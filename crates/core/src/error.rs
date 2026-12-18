@@ -134,6 +134,69 @@ pub const REGEX_ERROR_INDEX_KEY: &str = "index";
 /// 附加在子串规模拒绝上的「第几条取值触发」索引（与正则档同形）。
 pub const SUBSTR_ERROR_INDEX_KEY: &str = "index";
 
+/// 附加在正则语法拒绝上的诊断原文（带指示符的 caret 形态）。
+///
+/// 与下列位置附注键**成组出现**：仅 `reason="syntax"` 的拒绝携带；
+/// 规模类拒绝（`too_long` / `too_many` / `too_size`）不携带。
+pub const REGEX_DIAGNOSTIC_KEY: &str = "diagnostic";
+/// 附加在正则语法拒绝上的「出错 pattern 原文」（诊断位置的基准文本）。
+pub const REGEX_DIAGNOSTIC_PATTERN_KEY: &str = "diagnosticPattern";
+/// 附加在正则语法拒绝上的「出错位置的字节偏移」（0 基，相对 pattern 原文）。
+pub const REGEX_DIAGNOSTIC_OFFSET_KEY: &str = "diagnosticOffset";
+/// 附加在正则语法拒绝上的「出错位置的行号」（1 基，相对 pattern 原文）。
+pub const REGEX_DIAGNOSTIC_LINE_KEY: &str = "diagnosticLine";
+/// 附加在正则语法拒绝上的「出错位置的列号」（1 基，相对 pattern 原文）。
+pub const REGEX_DIAGNOSTIC_COLUMN_KEY: &str = "diagnosticColumn";
+
+/// 正则语法诊断结果（位置以**调用方提交的原文**为基准）。
+#[derive(Debug, Clone)]
+pub struct RegexDiagnostic {
+    /// 带指示符的诊断原文（caret 形态）。
+    pub text: String,
+    /// 出错位置的字节偏移（0 基）。
+    pub offset: usize,
+    /// 出错位置的行号（1 基）。
+    pub line: usize,
+    /// 出错位置的列号（1 基）。
+    pub column: usize,
+}
+
+/// 重算正则语法诊断（不改变任何路径的接受集）。
+///
+/// 以提交原文为基准解析：解析通过则无诊断（`None`）；失败则给出诊断原文与位置。
+/// `regex_syntax::Error` 的两个变体（AST 阶段 / HIR 阶段）都提供 `span()`，
+/// 故两者都能定位；未知变体（`regex_syntax` 为 `#[non_exhaustive]`）不产出诊断。
+pub fn regex_diagnostic(pattern: &str) -> Option<RegexDiagnostic> {
+    let err = regex_syntax::parse(pattern).err()?;
+    let span = match &err {
+        regex_syntax::Error::Parse(e) => e.span(),
+        regex_syntax::Error::Translate(e) => e.span(),
+        _ => return None,
+    };
+    Some(RegexDiagnostic {
+        text: err.to_string(),
+        offset: span.start.offset,
+        line: span.start.line,
+        column: span.start.column,
+    })
+}
+
+/// 给正则拒绝补上诊断附注键（成组出现）。
+///
+/// 诊断不可得时（如搜索路径的判定引擎与诊断引擎方言分歧）保持原错误不变，
+/// 由宿主按「附注键缺失即降级」处理。
+pub fn with_regex_diagnostic(error: CoreError, pattern: &str) -> CoreError {
+    match regex_diagnostic(pattern) {
+        Some(diag) => error
+            .with(REGEX_DIAGNOSTIC_KEY, Value::from(diag.text))
+            .with(REGEX_DIAGNOSTIC_PATTERN_KEY, Value::from(pattern))
+            .with(REGEX_DIAGNOSTIC_OFFSET_KEY, Value::from(diag.offset as u64))
+            .with(REGEX_DIAGNOSTIC_LINE_KEY, Value::from(diag.line as u64))
+            .with(REGEX_DIAGNOSTIC_COLUMN_KEY, Value::from(diag.column as u64)),
+        None => error,
+    }
+}
+
 /// 源文件读取失败：分页与过滤共用同一 `path` / `osError` 形状。
 pub(crate) fn io_error(path: String, e: &std::io::Error) -> CoreError {
     CoreError::new(IO_ERROR)
@@ -228,9 +291,30 @@ mod tests {
         assert_eq!(DIRECT_OPEN_ERROR_KEY, "directOpenError");
         assert_eq!(REGEX_ERROR_INDEX_KEY, "index");
         assert_eq!(SUBSTR_ERROR_INDEX_KEY, "index");
+        assert_eq!(REGEX_DIAGNOSTIC_KEY, "diagnostic");
+        assert_eq!(REGEX_DIAGNOSTIC_PATTERN_KEY, "diagnosticPattern");
+        assert_eq!(REGEX_DIAGNOSTIC_OFFSET_KEY, "diagnosticOffset");
+        assert_eq!(REGEX_DIAGNOSTIC_LINE_KEY, "diagnosticLine");
+        assert_eq!(REGEX_DIAGNOSTIC_COLUMN_KEY, "diagnosticColumn");
+        // 诊断附注键不进 `param_keys` 表（必选参数形状不变）。
+        assert!(!param_keys(REGEX_INVALID).contains(&REGEX_DIAGNOSTIC_KEY));
+        assert!(!param_keys(REGEX_INVALID).contains(&REGEX_DIAGNOSTIC_OFFSET_KEY));
 
         let e = CoreError::invalid_arg("options.tempDir");
         assert_eq!(e.code, INVALID_ARG);
         assert_eq!(e.params.get("field").and_then(|v| v.as_str()), Some("options.tempDir"));
+    }
+
+    #[test]
+    fn regex_diagnostic_points_at_submitted_pattern() {
+        // 诊断以提交原文为基准：位置与指示符都落在原文内。
+        let diag = regex_diagnostic("(abc").expect("非法正则应有诊断");
+        assert_eq!(diag.offset, 0);
+        assert_eq!(diag.line, 1);
+        assert_eq!(diag.column, 1);
+        assert!(diag.text.contains('^'), "诊断原文应带指示符：{}", diag.text);
+        assert!(diag.text.contains("(abc"), "诊断原文应含 pattern：{}", diag.text);
+        // 合法正则无诊断。
+        assert!(regex_diagnostic("abc").is_none());
     }
 }

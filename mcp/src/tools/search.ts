@@ -62,7 +62,10 @@ export const searchToolDescription =
   'matches no open document fails with TOOL_DOC_NOT_FOUND. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
-  '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax; ' +
+  '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax, ' +
+  'and a syntactically invalid regex is rejected with TOOL_FAILED whose message reports ' +
+  'the offending pattern, its byte offset and line/column, and the engine diagnostic ' +
+  'with a caret pointing at the offending character; ' +
   '"op" combines multiple values within the column; "case" defaults to false, i.e. ' +
   'matching is case-insensitive by default; "msg" matches the message body column ' +
   'ONLY — the tag column is NOT scanned); "tags" — same shape with ' +

@@ -810,3 +810,57 @@ fn regex_non_unicode_property_class_rejected() {
     let err = reject(&regex_condition(&[r"(?-u:\W)"], ""));
     assert_eq!(reason(&err), "syntax");
 }
+
+#[test]
+fn regex_syntax_reject_carries_diagnostic() {
+    // 语法拒绝携带定位诊断（附注键成组出现）。
+    let err = reject(&regex_condition(&["(unclosed"], ""));
+    assert_eq!(reason(&err), "syntax");
+    let diag = err
+        .params
+        .get("diagnostic")
+        .and_then(Value::as_str)
+        .expect("语法拒绝应带诊断原文");
+    assert!(diag.contains("(unclosed"), "诊断原文应含 pattern：{diag}");
+    assert!(diag.contains('^'), "诊断原文应带指示符：{diag}");
+    assert_eq!(
+        err.params.get("diagnosticPattern").and_then(Value::as_str),
+        Some("(unclosed")
+    );
+    assert_eq!(err.params.get("diagnosticOffset").and_then(Value::as_u64), Some(0));
+    assert_eq!(err.params.get("diagnosticLine").and_then(Value::as_u64), Some(1));
+    assert_eq!(err.params.get("diagnosticColumn").and_then(Value::as_u64), Some(1));
+}
+
+#[test]
+fn regex_scale_reject_omits_diagnostic() {
+    // 规模类拒绝不带诊断附注键（附注键成组出现或成组缺失）。
+    let long = "k".repeat(2001);
+    let err = reject(&regex_condition(&[&long], ""));
+    assert_eq!(reason(&err), "too_long");
+    assert!(!err.params.contains_key("diagnostic"));
+    assert!(!err.params.contains_key("diagnosticPattern"));
+    assert!(!err.params.contains_key("diagnosticOffset"));
+
+    let err = reject(&regex_condition(&[r"(\w+\s?){200}"], ""));
+    assert_eq!(reason(&err), "too_size");
+    assert!(!err.params.contains_key("diagnostic"));
+}
+
+#[test]
+fn regex_diagnostic_points_to_offending_entry() {
+    // 多条正则时诊断定位到出错的那一条。
+    let err = reject(&regex_condition(&["ok1", "ok2", "a(b"], ""));
+    assert_eq!(reason(&err), "syntax");
+    assert_eq!(index(&err), Some(2));
+    assert_eq!(
+        err.params.get("diagnosticPattern").and_then(Value::as_str),
+        Some("a(b")
+    );
+    let offset = err
+        .params
+        .get("diagnosticOffset")
+        .and_then(Value::as_u64)
+        .expect("应带字节偏移");
+    assert!(offset <= 3, "偏移应落在提交原文内：{offset}");
+}

@@ -78,7 +78,9 @@ export function layoutVersionMismatchMessage(
  * - 文件系统与格式类映射到 spec 冻结的专用码，描述保留引擎给的 path/format。
  * - 句柄类（状态错、已关闭、内部 panic）归 `TOOL_ENGINE_HANDLE_INVALID`：
  *   句柄不可再信任，文档需重新打开。
- * - 其余（未知码、参数类、正则/子串拒绝、代理类）一律归 `TOOL_FAILED`。
+ * - 其余（未知码、参数类、子串拒绝、代理类）一律归 `TOOL_FAILED`。
+ * - 正则拒绝单独一支（design D8）：专用形态给出 pattern 原文、出错位置与
+ *   带指示符的诊断原文，不套用通用失败前缀。
  * - 参数类拒绝另有一条口径（design D2/D3）：引擎已把失败归因到具体字段时，
  *   描述指明该字段名，且不外露引擎原始错误码；无字段归属时沿用既有文案。
  */
@@ -162,6 +164,27 @@ export function mapEngineError(info: EngineErrorInfo | null): {
         code: ToolErrorCode.EngineHandleInvalid,
         message: `Logcore handle is no longer usable (engine code ${info.code} ${codeName}); reopen the document`,
       };
+    case EngineCode.RegexInvalid: {
+      // 正则拒绝的专用形态（design D8）：指出出错 pattern 原文、给出位置
+      // （字节偏移 + 行列号）并附上带指示符的诊断原文；不以通用失败前缀掩盖
+      // 定位信息。诊断附注键缺失（引擎不同代）时降级为不含位置的形态。
+      const reason = typeof params.reason === 'string' ? params.reason : 'syntax';
+      const pattern = typeof params.diagnosticPattern === 'string' ? params.diagnosticPattern : '';
+      const diagnostic = typeof params.diagnostic === 'string' ? params.diagnostic : '';
+      const offset = typeof params.diagnosticOffset === 'number' ? params.diagnosticOffset : null;
+      const line = typeof params.diagnosticLine === 'number' ? params.diagnosticLine : null;
+      const column = typeof params.diagnosticColumn === 'number' ? params.diagnosticColumn : null;
+      const valueIndex = typeof params.index === 'number' ? params.index : null;
+      const lines: string[] = [];
+      lines.push(pattern === '' ? 'Invalid regex' : `Invalid regex: ${pattern}`);
+      if (valueIndex !== null) lines.push(`Value index: ${valueIndex}`);
+      lines.push(`Reason: ${reason}`);
+      if (offset !== null && line !== null && column !== null) {
+        lines.push(`Position: byte offset ${offset} (line ${line}, column ${column})`);
+      }
+      if (diagnostic !== '') lines.push(diagnostic);
+      return { code: ToolErrorCode.Failed, message: lines.join('\n') };
+    }
     default: {
       const field = typeof params.field === 'string' ? params.field : '';
       if (field !== '') {

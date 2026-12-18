@@ -25,8 +25,12 @@ import { z } from 'zod';
  * `分:秒.四位小数`——四位小数与 0.1 毫秒计数的一一对应，无精度损失；
  * 既有客户端若按固定两位小数解析该字段会受影响，属不向后兼容变更
  * （见 change `dlt-timestamp-precision`）。
+ * 0.8.0：正则语法拒绝的错误描述改为专用形态（pattern 原文 + 出错位置 + 带
+ * 指示符的诊断原文）；引擎侧 `reason` 恒为语义枚举（`syntax` 等），不再承载
+ * caret 长文本。既有客户端若按 `reason` 文本解析正则失败详情会受影响，属不
+ * 向后兼容变更（见 change `regex-error-diagnostics`）。
  */
-export const CONTRACT_VERSION = '0.7.0';
+export const CONTRACT_VERSION = '0.8.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';

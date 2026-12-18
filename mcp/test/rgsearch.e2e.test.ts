@@ -384,6 +384,28 @@ describe('rgsearch 引擎端到端', () => {
     }
   });
 
+  it('非法正则以专用形态拒绝：含 pattern 原文、位置与带指示符的诊断', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: '[unclosed',
+      });
+      assert.equal(result.isError, true);
+      const body = JSON.stringify(result.structuredContent);
+      assert.match(body, /TOOL_FAILED/);
+      const message = String((result.structuredContent as { error: { code: string; message: string } }).error.message);
+      assert.match(message, /Invalid regex: \[unclosed/, '须指出出错 pattern 原文');
+      assert.match(message, /byte offset \d+/, '须给出字节偏移');
+      assert.match(message, /line \d+, column \d+/, '须给出行列号');
+      assert.match(message, /\^/, '须含带指示符的诊断原文');
+      assert.doesNotMatch(message, /Logcore operation failed/, '不得套通用失败前缀');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('取值域越帽透传引擎错误：maxHits 超引擎硬帽返回失败信封', { ...dllGate, timeout: 60000 }, async () => {
     const server = startRg();
     try {

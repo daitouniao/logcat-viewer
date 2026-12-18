@@ -779,7 +779,7 @@ describe('log access e2e', () => {
     }
   });
 
-  it('无效正则返回 TOOL_FAILED 且描述保留引擎拒绝原因', dllGate, async () => {
+  it('无效正则返回 TOOL_FAILED 且描述为正则诊断专用形态', dllGate, async () => {
     const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
     try {
       await initialize(server, 1);
@@ -793,8 +793,12 @@ describe('log access e2e', () => {
       const message = String(
         (result.structuredContent as { error?: { message?: string } }).error?.message ?? '',
       );
-      // 引擎 reason 为 "syntax"（REGEX_INVALID 的拒绝原因），映射层保留原文。
-      assert.equal(message, 'Logcore operation failed: syntax');
+      // 正则拒绝走专用形态：pattern 原文 + 位置 + 带指示符的诊断原文。
+      assert.match(message, /Invalid regex: \(abc/, '须指出出错 pattern 原文');
+      assert.match(message, /byte offset 0/, '须给出字节偏移');
+      assert.match(message, /line 1, column 1/, '须给出行列号');
+      assert.match(message, /\^/, '须含带指示符的诊断原文');
+      assert.doesNotMatch(message, /Logcore operation failed/, '不得套通用失败前缀');
     } finally {
       server.kill();
     }
