@@ -55,11 +55,12 @@ static partial class LocTable
         ["传输未完成：预期 {0} 字节，实际 {1} 字节"] = "Transfer incomplete: expected {0} bytes, got {1}",
         ["读取 {0} 需要 root 权限或进入 run-as 模式"] = "Reading {0} requires root privileges or run-as mode",
         ["写入 {0} 需要 root 权限或进入 run-as 模式"] = "Writing {0} requires root privileges or run-as mode",
-        ["{0} {1} 需要 root 权限或进入 run-as 模式"] =
-            "{0} {1} requires root privileges or run-as mode",
-        ["该应用不可调试，run-as 不可用，需要 root 权限才能{0} {1}"] =
-            "That app is not debuggable, so run-as is unavailable; root privileges are required to {0} {1}",
+        ["该应用不可调试，run-as 不可用，需要 root 权限才能读取 {0}"] =
+            "That app is not debuggable, so run-as is unavailable; root privileges are required to read {0}",
+        ["该应用不可调试，run-as 不可用，需要 root 权限才能写入 {0}"] =
+            "That app is not debuggable, so run-as is unavailable; root privileges are required to write {0}",
         ["设备端文件不存在：{0}"] = "File not found on device: {0}",
-        ["设备端{0}失败：{1}{2}"] = "Device-side {0} failed: {1}{2}",
+        ["设备端读取失败：{0}{1}"] = "Device-side read failed: {0}{1}",
+        ["设备端写入失败：{0}{1}"] = "Device-side write failed: {0}{1}",
     };
 }

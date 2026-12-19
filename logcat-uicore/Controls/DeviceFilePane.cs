@@ -918,14 +918,18 @@ public class DeviceFilePane : FilePane
         var failure = TransferFailureClassifier.Classify(deviceText);
         return failure switch
         {
-            TransferFailure.PackageNotDebuggable => new PermissionException(
-                Loc.F("该应用不可调试，run-as 不可用，需要 root 权限才能{0} {1}", isWrite ? "写入" : "读取", remotePath)),
+            TransferFailure.PackageNotDebuggable => new PermissionException(isWrite
+                ? Loc.F("该应用不可调试，run-as 不可用，需要 root 权限才能写入 {0}", remotePath)
+                : Loc.F("该应用不可调试，run-as 不可用，需要 root 权限才能读取 {0}", remotePath)),
             TransferFailure.NotFound => new FileNotFoundException(
                 Loc.F("设备端文件不存在：{0}", remotePath)),
-            TransferFailure.PermissionDenied => new PermissionException(
-                Loc.F("{0} {1} 需要 root 权限或进入 run-as 模式", isWrite ? "写入" : "读取", remotePath)),
-            _ => new IOException(
-                Loc.F("设备端{0}失败：{1}{2}", isWrite ? "写入" : "读取", remotePath,
+            TransferFailure.PermissionDenied => new PermissionException(isWrite
+                ? Loc.F("写入 {0} 需要 root 权限或进入 run-as 模式", remotePath)
+                : Loc.F("读取 {0} 需要 root 权限或进入 run-as 模式", remotePath)),
+            _ => isWrite
+                ? new IOException(Loc.F("设备端写入失败：{0}{1}", remotePath,
+                    string.IsNullOrWhiteSpace(deviceText) ? "" : "：" + deviceText.Trim()))
+                : new IOException(Loc.F("设备端读取失败：{0}{1}", remotePath,
                     string.IsNullOrWhiteSpace(deviceText) ? "" : "：" + deviceText.Trim())),
         };
     }

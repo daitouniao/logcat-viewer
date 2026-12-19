@@ -61,7 +61,7 @@ public class ViewportTests
 
         // 模拟跳转：滚动到最大偏移后的视口（最后 50 行）
         provider.Prefetch(total - 50, 50);
-        await WaitAsync(() => fetcher.Requests.Count > 0);
+        await WaitAsync(() => provider.TryGetRow(total - 1) != null);
         var requests = fetcher.Requests.Select(r => (r.Start, r.Count)).ToArray();
         Assert.Single(requests);
         Assert.Equal((8192, 808), requests[0]);

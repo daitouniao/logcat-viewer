@@ -13,8 +13,9 @@ namespace logcat.Tests;
 /// - 非 root 的 run-as 走流式通道，流式不可用时退到固定候选目录中转；
 /// - 无提权能力时直接失败并引导，不盲试直连；
 /// - 失败分类依据设备端输出文本（预检阶段的输出）。
-/// 文案断言一律与 <see cref="Loc"/> 输出对比（本地 zh / CI en 均成立），不硬编码中文。
+/// 文案断言用 <see cref="LangScope"/> 在 InZh / InEn 下各断言一遍（本地 zh / CI en 均成立）。
 /// </summary>
+[Collection(LangCollection.Name)]
 public class TransferChannelPolicyTests
 {
     const string Restricted = "/data/data/com.example.app/files/notes.txt";
@@ -173,19 +174,39 @@ public class TransferChannelPolicyTests
     [Fact]
     public void 失败说明_按类别给出可行动文案()
     {
-        var notDebuggable = DeviceFilePane.BuildFailure(
-            "run-as: package not debuggable: com.example.app", Restricted, isWrite: false);
-        Assert.IsType<PermissionException>(notDebuggable);
-        Assert.Equal(Loc.F("该应用不可调试，run-as 不可用，需要 root 权限才能{0} {1}", "读取", Restricted),
-            notDebuggable.Message);
+        LangScope.InZh(() =>
+        {
+            var notDebuggable = DeviceFilePane.BuildFailure(
+                "run-as: package not debuggable: com.example.app", Restricted, isWrite: false);
+            Assert.IsType<PermissionException>(notDebuggable);
+            Assert.Equal("该应用不可调试，run-as 不可用，需要 root 权限才能读取 " + Restricted,
+                notDebuggable.Message);
 
-        var notFound = DeviceFilePane.BuildFailure("No such file or directory", Restricted, isWrite: false);
-        Assert.IsType<FileNotFoundException>(notFound);
-        Assert.Equal(Loc.F("设备端文件不存在：{0}", Restricted), notFound.Message);
+            var notFound = DeviceFilePane.BuildFailure("No such file or directory", Restricted, isWrite: false);
+            Assert.IsType<FileNotFoundException>(notFound);
+            Assert.Equal("设备端文件不存在：" + Restricted, notFound.Message);
 
-        var denied = DeviceFilePane.BuildFailure("Permission denied", Restricted, isWrite: true);
-        Assert.IsType<PermissionException>(denied);
-        Assert.Equal(Loc.F("写入 {0} 需要 root 权限或进入 run-as 模式", Restricted), denied.Message);
+            var denied = DeviceFilePane.BuildFailure("Permission denied", Restricted, isWrite: true);
+            Assert.IsType<PermissionException>(denied);
+            Assert.Equal("写入 " + Restricted + " 需要 root 权限或进入 run-as 模式", denied.Message);
+        });
+
+        LangScope.InEn(() =>
+        {
+            var notDebuggable = DeviceFilePane.BuildFailure(
+                "run-as: package not debuggable: com.example.app", Restricted, isWrite: false);
+            Assert.IsType<PermissionException>(notDebuggable);
+            Assert.Equal("That app is not debuggable, so run-as is unavailable; root privileges are required to read " + Restricted,
+                notDebuggable.Message);
+
+            var notFound = DeviceFilePane.BuildFailure("No such file or directory", Restricted, isWrite: false);
+            Assert.IsType<FileNotFoundException>(notFound);
+            Assert.Equal("File not found on device: " + Restricted, notFound.Message);
+
+            var denied = DeviceFilePane.BuildFailure("Permission denied", Restricted, isWrite: true);
+            Assert.IsType<PermissionException>(denied);
+            Assert.Equal("Writing " + Restricted + " requires root privileges or run-as mode", denied.Message);
+        });
     }
 
     // ── 流式阶段编排 ──
@@ -193,23 +214,31 @@ public class TransferChannelPolicyTests
     [Fact]
     public void 流式阶段_准备后字节且设备端不产生中转()
     {
-        var progress = new RecordingProgress();
-        var calls = new List<string>();
+        void AssertStages(string prepareMessage, string expectedMessage)
+        {
+            var progress = new RecordingProgress();
+            var calls = new List<string>();
 
-        DeviceFilePane.RunStreamStagesAsync(progress, Loc.T("正在准备传输：正在经流式通道读取…"),
-            prepare: () => { calls.Add("prepare"); return Task.CompletedTask; },
-            bytes: () =>
-            {
-                progress.Report((25.0, ""));
-                calls.Add("bytes");
-                return Task.CompletedTask;
-            }).GetAwaiter().GetResult();
+            DeviceFilePane.RunStreamStagesAsync(progress, prepareMessage,
+                prepare: () => { calls.Add("prepare"); return Task.CompletedTask; },
+                bytes: () =>
+                {
+                    progress.Report((25.0, ""));
+                    calls.Add("bytes");
+                    return Task.CompletedTask;
+                }).GetAwaiter().GetResult();
 
-        Assert.Equal(["prepare", "bytes"], calls);
-        Assert.Equal(2, progress.Events.Count);
-        Assert.True(double.IsNaN(progress.Events[0].pct), "准备阶段应报不确定态");
-        Assert.Equal(Loc.T("正在准备传输：正在经流式通道读取…"), progress.Events[0].msg);
-        Assert.Equal(25.0, progress.Events[1].pct);
+            Assert.Equal(["prepare", "bytes"], calls);
+            Assert.Equal(2, progress.Events.Count);
+            Assert.True(double.IsNaN(progress.Events[0].pct), "准备阶段应报不确定态");
+            Assert.Equal(expectedMessage, progress.Events[0].msg);
+            Assert.Equal(25.0, progress.Events[1].pct);
+        }
+
+        LangScope.InZh(() => AssertStages(
+            Loc.T("正在准备传输：正在经流式通道读取…"), "正在准备传输：正在经流式通道读取…"));
+        LangScope.InEn(() => AssertStages(
+            Loc.T("正在准备传输：正在经流式通道读取…"), "Preparing transfer: reading over the streaming channel…"));
     }
 
     sealed class RecordingProgress : IProgress<(double pct, string msg)>
