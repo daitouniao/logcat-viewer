@@ -17,6 +17,11 @@ export const listOutputSchema = z.object({
       path: z.string(),
       rowCount: z.number().int().nonnegative(),
       encoding: z.string(),
+      /**
+       * 该文档是否为会话的活跃文档（`doc` 缺省时各文档访问工具作用的文档；
+       * 会话内恰一条为 true，无驻留文档时列表为空）。
+       */
+      active: z.boolean(),
       /** 当前标记总数：打开时从侧车恢复的标记加上本会话经 marks 写入后的实时值。 */
       markedCount: z.number().int().nonnegative(),
       identity: z.union([z.null(), z.record(z.string(), z.unknown())]),
@@ -44,14 +49,14 @@ export const listOutputSchema = z.object({
 export type ListOutput = z.infer<typeof listOutputSchema>;
 
 /**
- * 打开路径：可选参数，显式声明供客户端内省；缺省 = 查询当前驻留文档。
+ * 打开路径：可选参数，显式声明供客户端内省；缺省 = 查询会话内全部驻留文档。
  * 不设 min(1)：空串属于「打开请求缺少路径」，须穿透到 handler 以
  * `TOOL_PATH_REQUIRED` 报错（spec 锁定的错误码），不能被 schema 校验拦下。
  * strict 拒绝未知键：挡住调用方拼错参数名后静默失效。
  */
 export const listInputSchema = z
   .object({
-    path: z.string().optional().describe('要打开的日志文件绝对路径；省略则查询当前驻留文档'),
+    path: z.string().optional().describe('要打开的日志文件绝对路径；省略则查询会话内全部驻留文档'),
     encoding: z
       .enum(EXPLICIT_ENCODINGS)
       .optional()
@@ -71,13 +76,23 @@ export const listToolTitle = 'Open or inspect the log document (optional explici
  * （不是乱码）。只读边界一并声明，避免模型尝试写入类操作。标记口径与
  * search/marks 一致：markedCount 为当前总数（打开恢复 + 本会话写入的实时
  * 回填值）。源描述元信息（format/columns/loadMode/sourcePath）原样取自引擎
- * 描述符，供调用方按列标识构造查询与导出。
+ * 描述符，供调用方按列标识构造查询与导出。多文档会话口径（design D5/D9）：
+ * 驻留上限、最近打开在前的排序、活跃标记与 LRU 淘汰语义都在此处披露。
  */
 export const listToolDescription =
-  'Open a log file by absolute path and return its metadata (document id, path, total row ' +
-  'count, encoding, current mark count, file identity, source format, declared columns, ' +
+  'Open a log file by absolute path and return the metadata of every document resident ' +
+  'in this session (document id, path, total row count, encoding, whether it is the ' +
+  'active document, current mark count, file identity, source format, declared columns, ' +
   'load mode and the engine\'s source path), or omit "path" to inspect the ' +
-  'currently open document. The mark count ("markedCount") is the current total of rows ' +
+  'resident documents without opening anything. Opening a path keeps the previously ' +
+  'opened documents resident and makes the new one the active document; the most recently ' +
+  'opened document comes first, and exactly one entry carries "active": true — that is the ' +
+  'document every other tool addresses when its optional "doc" is omitted. The session ' +
+  'keeps up to 4 documents resident by default (config.json "maxResidentDocs" raises or ' +
+  'lowers the limit); when opening another document would exceed it, the least recently ' +
+  'used document is evicted and its engine handle freed without failing the open, and its ' +
+  'id then fails with TOOL_DOC_NOT_FOUND (call "list" any time to see what is resident). ' +
+  'The mark count ("markedCount") is the current total of rows ' +
   'marked in the document — marks restored from the companion mark file at open plus any ' +
   'marks written via the "marks" tool in this session; query them with "rows" using a ' +
   'filter {"markedOnly": true}. Files are opened ' +
@@ -137,6 +152,7 @@ function toDocEntry(meta: DocMeta): ListOutput['docs'][number] {
     path: meta.path,
     rowCount: meta.rowCount,
     encoding: meta.encoding,
+    active: meta.active,
     markedCount: meta.markedCount,
     identity: (meta.identity as Record<string, unknown> | null) ?? null,
     format: meta.format,
@@ -172,8 +188,7 @@ export function createListTool(manager: DocumentManager): {
       };
 
       if (path === undefined) {
-        const current = manager.current();
-        return { docs: current === null ? [] : [toDocEntry(current)] };
+        return { docs: manager.list().map(toDocEntry) };
       }
 
       if (path === '') {
@@ -189,8 +204,9 @@ export function createListTool(manager: DocumentManager): {
         );
       }
 
-      const meta = await manager.open(path, openCtx);
-      return { docs: [toDocEntry(meta)] };
+      await manager.open(path, openCtx);
+      // 打开成功后返回会话全景（最近打开在前，含活跃标记），而非仅新开项。
+      return { docs: manager.list().map(toDocEntry) };
     },
   };
 }

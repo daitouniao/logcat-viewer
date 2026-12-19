@@ -21,6 +21,15 @@ export const CONFIG_FILE_NAME = 'config.json';
 export const DEFAULT_ENTRY_LIMIT_BYTES = 1 << 30;
 export const DEFAULT_DIR_LIMIT_BYTES = 1 << 30;
 
+/**
+ * 默认驻留文档数上限。
+ *
+ * 约束的是「会话内同时驻留」的文档数，与侧车缓存容量上限无关。驻留一份
+ * 文档的列索引约为源文件体积的 0.75 倍，4 份已能覆盖「两份对比 + 临时打开」，
+ * 再往上靠调用方显式 close 释放。
+ */
+export const DEFAULT_MAX_RESIDENT_DOCS = 4;
+
 /** 配置文件可承载的取值（解析后的结果；未提供或非法时该键缺省）。 */
 export interface McpConfig {
   /** 缓存目录覆盖（绝对路径）。 */
@@ -29,6 +38,8 @@ export interface McpConfig {
   entryLimitBytes?: number;
   /** 缓存目录总量上限（字节）。 */
   dirLimitBytes?: number;
+  /** 会话同时驻留文档数上限（正整数；缺省 {@link DEFAULT_MAX_RESIDENT_DOCS}）。 */
+  maxResidentDocs?: number;
   /** 图形界面宿主的设置文件路径（相对路径按配置目录解析）；显式提供才启用文件代理复用。 */
   settingsPath?: string;
 }
@@ -116,6 +127,15 @@ export function readConfig(configDir: string): ConfigReadResult {
       config.dirLimitBytes = dirLimit;
     } else {
       diagnostics.push(`MCP config field "dirLimitBytes" must be a positive integer; ignored`);
+    }
+  }
+
+  const maxResidentDocs = raw['maxResidentDocs'];
+  if (maxResidentDocs !== undefined) {
+    if (isPositiveInteger(maxResidentDocs)) {
+      config.maxResidentDocs = maxResidentDocs;
+    } else {
+      diagnostics.push(`MCP config field "maxResidentDocs" must be a positive integer; ignored`);
     }
   }
 

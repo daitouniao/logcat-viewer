@@ -594,6 +594,41 @@ describe('doc session lifecycle', () => {
     }
   });
 
+  it('打开新路径保留既有驻留文档：两档按标识各取各的，关闭一档不影响另一档', dllGate, async () => {
+    const secondPath = path.join(fixtureDir, 'second-doc.log');
+    writeFileSync(
+      secondPath,
+      '10-08 00:00:00.000 1000 2000 I ActivityManager: second doc only line\n',
+      'utf8',
+    );
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const first = assertSuccess(await callTool(server, 2, 'list', { path: fixturePath }));
+      const aId = ((first.docs as Array<Record<string, unknown>>)[0] as { docId: string }).docId;
+
+      const second = assertSuccess(await callTool(server, 3, 'list', { path: secondPath }));
+      const docs = second.docs as Array<Record<string, unknown>>;
+      assert.equal(docs.length, 2, '打开新路径后两档同时驻留');
+      assert.deepEqual(docs.map((doc) => doc.path), [secondPath, fixturePath], '最近打开在前');
+      assert.deepEqual(docs.map((doc) => doc.active), [true, false], '活跃标记唯一');
+
+      const onA = assertSuccess(await callTool(server, 4, 'rows', { doc: aId, count: 1 }));
+      const rowA = (onA.rows as Array<Record<string, unknown>>)[0];
+      assert.equal(rowA?.line, 1);
+      assert.doesNotMatch(String(rowA?.text), /second doc only line/, 'A 的标识取到的是 A 的内容');
+
+      // 按标识关闭 A：B 仍可用，A 的标识走既有文档不存在通道。
+      assertSuccess(await callTool(server, 5, 'close', { doc: aId }));
+      assertFailure(await callTool(server, 6, 'rows', { doc: aId, count: 1 }), 'TOOL_DOC_NOT_FOUND');
+      const onB = assertSuccess(await callTool(server, 7, 'rows', { count: 1 }));
+      assert.match(String((onB.rows as Array<Record<string, unknown>>)[0]?.text), /second doc only line/);
+    } finally {
+      server.kill();
+      rmSync(secondPath, { force: true });
+    }
+  });
+
   it('会话退出先关文档再走既有退出路径（stdin 关闭后以 0 退出）', dllGate, async () => {
     const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
     try {

@@ -7,10 +7,17 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import type { ZodType } from 'zod';
 
-import { contextToolDescription } from '../src/tools/context.js';
+import { closeToolDescription } from '../src/tools/close.js';
+import { contextInputSchema, contextToolDescription } from '../src/tools/context.js';
+import { crashesInputSchema, crashesToolDescription } from '../src/tools/crashes.js';
+import { exportInputSchema, exportToolDescription } from '../src/tools/export.js';
 import { listOutputSchema, listToolDescription } from '../src/tools/list.js';
-import { rowSchema, rowsToolDescription } from '../src/tools/rows.js';
+import { marksInputSchema, marksToolDescription } from '../src/tools/marks.js';
+import { rowSchema, rowsInputSchema, rowsToolDescription } from '../src/tools/rows.js';
+import { searchInputSchema, searchToolDescription } from '../src/tools/search.js';
+import { summarizeInputSchema, summarizeToolDescription } from '../src/tools/summarize.js';
 
 describe('行记录 schema：timestamp', () => {
   it('timestamp 为可选字符串（缺失即不下发）', () => {
@@ -71,5 +78,59 @@ describe('工具描述：时间戳与缺省可见', () => {
     assert.match(listToolDescription, /"defaultVisible"/);
     assert.match(listToolDescription, /column pool/);
     assert.match(listToolDescription, /default visible set/);
+  });
+});
+
+describe('多文档会话的描述面（mcp-multi-doc-session）', () => {
+  /** 八个带 doc 的入参模式（字段级说明的断言来源）。 */
+  const DOC_SCHEMAS: Array<[string, ZodType]> = [
+    ['search', searchInputSchema],
+    ['rows', rowsInputSchema],
+    ['context', contextInputSchema],
+    ['marks', marksInputSchema],
+    ['export', exportInputSchema],
+    ['crashes', crashesInputSchema],
+    ['summarize', summarizeInputSchema],
+  ];
+
+  it('带 doc 的工具字段说明改为「活跃文档」口径', () => {
+    for (const [name, schema] of DOC_SCHEMAS) {
+      const shape = (schema as unknown as { shape: Record<string, { description?: string }> }).shape;
+      const description = shape['doc']?.description ?? '';
+      assert.match(description, /活跃文档/, `${name}.doc 应说明作用于活跃文档`);
+      assert.match(description, /最近打开的文档/, `${name}.doc 应说明活跃文档的口径`);
+      assert.doesNotMatch(description, /当前驻留文档/, `${name}.doc 旧表述已退役`);
+    }
+  });
+
+  it('list 描述披露全景、活跃标记、驻留上限与淘汰口径', () => {
+    assert.match(listToolDescription, /active document/);
+    assert.match(listToolDescription, /most recently opened document comes first/);
+    assert.match(listToolDescription, /"active": true/);
+    assert.match(listToolDescription, /maxResidentDocs/, '容量配置项披露');
+    assert.match(listToolDescription, /evicted/, '淘汰口径披露');
+    assert.match(listToolDescription, /TOOL_DOC_NOT_FOUND/, '失效标识口径披露');
+  });
+
+  it('close 描述披露按标识关闭与其余文档保留', () => {
+    assert.match(closeToolDescription, /optional "doc"/);
+    assert.match(closeToolDescription, /other resident documents stay resident/);
+    assert.match(closeToolDescription, /active document/);
+  });
+
+  it('全部工具描述不再出现「当前打开的文档」单文档表述', () => {
+    for (const description of [
+      listToolDescription,
+      closeToolDescription,
+      searchToolDescription,
+      rowsToolDescription,
+      contextToolDescription,
+      marksToolDescription,
+      exportToolDescription,
+      crashesToolDescription,
+      summarizeToolDescription,
+    ]) {
+      assert.doesNotMatch(description, /currently open document/);
+    }
   });
 });

@@ -54,26 +54,33 @@ class FakeEngine {
 }
 
 function installLoadHandlers(engine: FakeEngine, rowCount = 40, planDelayMs = 0): void {
+  // 每次 plan 递增分配 slot（多档并存的夹具前提，change design D13）。
+  let nextSlot = 1;
   engine.on('plan', async () => {
     if (planDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, planDelayMs));
-    return { slot: 1, planJson: {} };
+    return { slot: nextSlot++, planJson: {} };
   });
   engine.on('commit', () => null);
   engine.on('getDescriptor', () => ({ encoding: 'Utf8', identity: { headHash: 'aa', tailHash: 'bb' } }));
   engine.on('markCount', () => 0);
   engine.on('rowCount', () => rowCount);
   engine.on('pollEvents', () => []);
+  engine.on('page', () => [{ engineRow: 0, level: 3, pid: 1, tid: 2, tag: 'T', text: 'line 1' }]);
 }
 
 // ── 夹具 ──
 
 let fixtureDir: string;
 let fixturePath: string;
+/** 第二份夹具：多档并存用例用（与 fixturePath 不同路径、不同行数）。 */
+let secondPath: string;
 
 before(() => {
   fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-close-info-'));
   fixturePath = path.join(fixtureDir, 'fixture.log');
   writeFileSync(fixturePath, Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
+  secondPath = path.join(fixtureDir, 'second.log');
+  writeFileSync(secondPath, Array.from({ length: 7 }, (_, i) => `second ${i + 1}`).join('\n') + '\n');
 });
 
 after(() => {
@@ -94,11 +101,11 @@ describe('close tool contract', () => {
     installLoadHandlers(engine);
     const manager = makeManager(engine);
     await manager.open(fixturePath);
-    assert.notEqual(manager.current(), null);
+    assert.equal(manager.list().length, 1);
 
     const result = await createCloseTool(manager).handle();
     assert.deepEqual(result, { closed: true });
-    assert.equal(manager.current(), null);
+    assert.equal(manager.list().length, 0);
     const closeCalls = engine.calls.filter((entry) => entry.op === 'closeAndFree');
     assert.equal(closeCalls.length, 1);
     assert.equal(closeCalls[0]?.args['slot'], 1);
@@ -144,7 +151,7 @@ describe('close tool contract', () => {
     const closeIndex = ops.indexOf('closeAndFree');
     assert.notEqual(closeIndex, -1, 'closeAndFree must be called');
     assert.ok(closeIndex > ops.indexOf('commit'), 'close must be queued after the in-flight open completes');
-    assert.equal(manager.current(), null);
+    assert.equal(manager.list().length, 0);
   });
 
   it('导出作业进行中关闭不中断作业', async () => {
@@ -186,7 +193,71 @@ describe('close tool contract', () => {
     const exportResult = await exportPromise;
     assert.equal(exportResult.rows, 40);
     assert.ok(exportPolls >= 3, `export polled to completion (polls=${exportPolls})`);
-    assert.equal(manager.current(), null);
+    assert.equal(manager.list().length, 0);
+  });
+
+  it('按标识关闭指定文档：其余保留、活跃切到剩余最近打开者、只释放该档句柄', async () => {
+    const engine = new FakeEngine();
+    installLoadHandlers(engine);
+    const manager = makeManager(engine);
+    const a = await manager.open(fixturePath);
+    const b = await manager.open(secondPath);
+    assert.deepEqual(
+      manager.list().map((doc) => [doc.docId, doc.active]),
+      [
+        [b.docId, true],
+        [a.docId, false],
+      ],
+      '打开 B 后 B 在前且为活跃文档',
+    );
+
+    const result = await createCloseTool(manager).handle({ doc: a.docId });
+    assert.deepEqual(result, { closed: true });
+
+    const rest = manager.list();
+    assert.deepEqual(rest.map((doc) => doc.docId), [b.docId], 'A 关闭后只剩 B');
+    assert.equal(rest[0]?.active, true, '剩余文档成为活跃文档');
+    const closeCalls = engine.calls.filter((entry) => entry.op === 'closeAndFree');
+    assert.deepEqual(closeCalls.map((entry) => entry.args['slot']), [1], '只释放 A 的引擎句柄');
+    // B 仍可查询（不携带标识即作用于活跃文档 B）。
+    const page = await manager.rows({ start: 1, count: 1 });
+    assert.equal(page.returned, 1);
+  });
+
+  it('关闭不存在的标识返回 TOOL_DOC_NOT_FOUND 且驻留文档不受影响', async () => {
+    const engine = new FakeEngine();
+    installLoadHandlers(engine);
+    const manager = makeManager(engine);
+    const a = await manager.open(fixturePath);
+
+    await assert.rejects(
+      () => createCloseTool(manager).handle({ doc: 'doc-999' }),
+      (error: unknown) => error instanceof ToolError && error.code === ToolErrorCode.DocNotFound,
+    );
+    assert.deepEqual(manager.list().map((doc) => doc.docId), [a.docId]);
+    assert.equal(engine.calls.filter((entry) => entry.op === 'closeAndFree').length, 0);
+  });
+
+  it('省略标识关闭活跃文档：另一份保留并成为活跃，不携带标识的查询随之切换', async () => {
+    const engine = new FakeEngine();
+    installLoadHandlers(engine);
+    const manager = makeManager(engine);
+    const a = await manager.open(fixturePath);
+    const b = await manager.open(secondPath);
+
+    const result = await createCloseTool(manager).handle();
+    assert.deepEqual(result, { closed: true });
+
+    const rest = manager.list();
+    assert.deepEqual(rest.map((doc) => [doc.docId, doc.active]), [[a.docId, true]], 'A 成为活跃文档');
+    assert.deepEqual(
+      engine.calls.filter((entry) => entry.op === 'closeAndFree').map((entry) => entry.args['slot']),
+      [2],
+      '关闭的是 B（第二个 slot）',
+    );
+    const page = await manager.rows({ start: 1, count: 1 });
+    assert.equal(page.returned, 1);
+    assert.notEqual(a.docId, b.docId);
   });
 
   it('close 出参模式接受 closed 形状并拒绝未知入参键', async () => {
@@ -195,6 +266,10 @@ describe('close tool contract', () => {
     assert.ok(!closeOutputSchema.safeParse({}).success);
     const parsed = closeInputSchema.safeParse({ extra: 1 });
     assert.equal(parsed.success, false);
+    // 单文档调用方零改参：无入参与仅带 doc 都合法。
+    assert.ok(closeInputSchema.safeParse({}).success);
+    assert.ok(closeInputSchema.safeParse({ doc: 'doc-1' }).success);
+    assert.equal(closeInputSchema.safeParse({ doc: 1 }).success, false);
   });
 });
 
@@ -313,6 +388,15 @@ describe('description surface', () => {
     assert.ok(closeToolDescription.includes('Pending export jobs are not interrupted'), 'export jobs survive close');
     assert.ok(closeToolDescription.includes('best-effort'), 'mark flush disclosure');
     assert.ok(closeToolDescription.includes('does not shut down the server or unload the engine'), 'server stays alive');
+  });
+
+  it('close 描述披露多文档口径（按标识关闭、活跃文档、失效标识错误码、活跃切换）', () => {
+    assert.match(closeToolDescription, /optional "doc"/, 'doc parameter advertised');
+    assert.match(closeToolDescription, /active document/, 'active document default');
+    assert.match(closeToolDescription, /other resident documents stay resident/, 'other documents survive');
+    assert.match(closeToolDescription, /TOOL_DOC_NOT_FOUND/, 'failure code disclosed');
+    assert.match(closeToolDescription, /most recently opened of the remaining documents/, 'active switch');
+    assert.doesNotMatch(closeToolDescription, /currently open log document/, '旧单文档表述已退役');
   });
 
   it('info 描述关键句在位（引擎运行时与缓存占用、不加载引擎）', () => {

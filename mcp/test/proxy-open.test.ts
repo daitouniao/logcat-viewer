@@ -144,7 +144,7 @@ describe('proxy-aware open', () => {
     await manager.open(missing);
 
     // 本地路径不存在；代理文档的 ensureFresh 不得 stat，否则会 FileUnreadable。
-    const result = await manager.marksWrite('clearMarks', {}, {} as OpenContext);
+    const result = await manager.marksWrite('clearMarks', {}, undefined, {} as OpenContext);
     assert.equal(result.markedCount, 0);
   });
 
@@ -157,7 +157,7 @@ describe('proxy-aware open', () => {
     rmSync(file, { force: true });
 
     await assert.rejects(
-      () => manager.marksWrite('clearMarks', {}, {} as OpenContext),
+      () => manager.marksWrite('clearMarks', {}, undefined, {} as OpenContext),
       (error: unknown) =>
         error instanceof ToolError
         && (error.code === ToolErrorCode.FileNotFound

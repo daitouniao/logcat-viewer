@@ -358,9 +358,57 @@ describe('未知入参键的拒绝', () => {
   });
 });
 
+describe('多文档会话的声明面（mcp-multi-doc-session）', () => {
+  interface ObjectSchemaJson {
+    properties?: Record<string, { type?: string; description?: string }>;
+    required?: string[];
+  }
+
+  function asObjectSchema(schema: z.ZodType): ObjectSchemaJson {
+    return z.toJSONSchema(schema) as ObjectSchemaJson;
+  }
+
+  it('close 的 doc 为可选字符串，list 出参每条含 active 布尔', () => {
+    const closeJson = asObjectSchema(closeInputSchema);
+    assert.equal(closeJson.properties?.['doc']?.type, 'string', 'close.doc 声明为字符串');
+    assert.equal(
+      (closeJson.required ?? []).includes('doc'),
+      false,
+      'close.doc 必须可选（单文档调用方零改参）',
+    );
+
+    const listJson = z.toJSONSchema(listOutputSchema) as {
+      properties?: {
+        docs?: { items?: { properties?: Record<string, unknown>; required?: string[] } };
+      };
+    };
+    const item = listJson.properties?.docs?.items;
+    assert.ok(item?.properties?.['active'], 'list 出参项须声明 active');
+    assert.ok((item?.required ?? []).includes('active'), 'active 为必填字段');
+    const activeSchema = item?.properties?.['active'] as { type?: string } | undefined;
+    assert.equal(activeSchema?.type, 'boolean', 'active 声明为布尔');
+  });
+
+  it('其余八个工具的 doc 入参形状不变（可选字符串）', () => {
+    const docSchemas: Record<string, z.ZodType> = {
+      search: searchInputSchema,
+      rows: rowsInputSchema,
+      context: contextInputSchema,
+      marks: marksInputSchema,
+      export: exportInputSchema,
+      crashes: crashesInputSchema,
+      summarize: summarizeInputSchema,
+    };
+    for (const [name, schema] of Object.entries(docSchemas)) {
+      const json = asObjectSchema(schema);
+      assert.equal(json.properties?.['doc']?.type, 'string', `${name}.doc 仍为字符串`);
+      assert.equal((json.required ?? []).includes('doc'), false, `${name}.doc 仍为可选`);
+    }
+  });
+});
+
 describe('出参模式转换失败的收敛', () => {
-  it('出参模式根非对象时列举整体失败，而非静默跳过该工具', async () => {
-    const server = createServerWithTools(
+  it('出参模式根非对象时列举整体失败，而非静默跳过该工具', async () => {    const server = createServerWithTools(
       () => [
         {
           name: 'bad-output',

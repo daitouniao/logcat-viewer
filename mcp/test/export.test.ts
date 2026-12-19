@@ -355,7 +355,7 @@ describe('export orchestration contract', () => {
     // 不会产生作业；本用例验证作业已受理后的取消传播。
     const timer = setTimeout(() => controller.abort(), 10);
     await assert.rejects(
-      () => manager.export({ path: TARGET, overwrite: false }, { signal: controller.signal }),
+      () => manager.export({ path: TARGET, overwrite: false }, undefined, { signal: controller.signal }),
       (error: unknown) => {
         assert.ok(error instanceof ToolError);
         assert.equal(error.code, ToolErrorCode.Cancelled);
@@ -378,7 +378,7 @@ describe('export orchestration contract', () => {
       ],
     ]);
     const progress: Array<{ stage: string; value: number; total: number | null }> = [];
-    await manager.export({ path: TARGET, overwrite: false }, {
+    await manager.export({ path: TARGET, overwrite: false }, undefined, {
       progress: (stage, value, total) => progress.push({ stage, value, total }),
     });
     assert.deepEqual(progress, [

@@ -1,8 +1,8 @@
 /**
  * 统计分布聚合工具（mcp/analysis；design D2/D5/D8/D10/D11）。
  *
- * 答「什么分布」：返回当前驻留文档按指定维度的分布计数。数据取自引擎分析
- * 原语（`query_aggregate`），宿主不做全量扫描（design D1）。
+ * 答「什么分布」：返回请求作用文档（`doc` 缺省为活跃文档）按指定维度的分布
+ * 计数。数据取自引擎分析原语（`query_aggregate`），宿主不做全量扫描（design D1）。
  */
 import { z } from 'zod';
 
@@ -54,8 +54,8 @@ export type SummarizeOutput = z.infer<typeof summarizeOutputSchema>;
 
 export const summarizeInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /** 聚合维度（必填）：级别 / 标签 / 进程标识 / 分钟，及 DLT 的 ecu / apid / type。 */
     groupBy: z
       .enum(AGGREGATE_DIMENSIONS)
@@ -100,8 +100,10 @@ export const summarizeToolDescription =
   'document) are reported as a separate ' +
   '"missing" item instead of being folded into any value, so the counts add ' +
   'up to the number of covered rows. The optional "doc" names the document ' +
-  'to summarize — it defaults to the currently open document, and an ' +
-  'identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
+  'to summarize — it defaults to the active document (the one opened most recently in ' +
+  'this session; several documents can stay resident and are listed by "list"), and an ' +
+  'identifier that matches no resident document (closed, evicted, or never opened) fails ' +
+  'with TOOL_DOC_NOT_FOUND. ' +
   'The optional "filter" takes the same column-keyed object as the "search" ' +
   'tool\'s "query" (including the "timeRange" interval condition ' +
   '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval on the row ' +
@@ -142,17 +144,13 @@ export function createSummarizeTool(manager: DocumentManager): {
         );
       }
 
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const dimension = args['groupBy'] as (typeof AGGREGATE_DIMENSIONS)[number];
       const topN = typeof args['topN'] === 'number' ? args['topN'] : 100;
       const openCtx: OpenContext = { signal: ctx.signal };
 
-      const result = await manager.aggregate({ dimension, topN, filter }, openCtx);
+      const result = await manager.aggregate({ dimension, topN, filter }, docId, openCtx);
       return {
         items: result.items,
         totalDistinct: result.totalDistinct,

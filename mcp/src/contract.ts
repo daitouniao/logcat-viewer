@@ -29,8 +29,13 @@ import { z } from 'zod';
  * 指示符的诊断原文）；引擎侧 `reason` 恒为语义枚举（`syntax` 等），不再承载
  * caret 长文本。既有客户端若按 `reason` 文本解析正则失败详情会受影响，属不
  * 向后兼容变更（见 change `regex-error-diagnostics`）。
+ * 0.9.0：会话文档模型由单文档改为多文档——`list` 无路径返回全部驻留文档
+ * （新增 `active` 标记）、打开新路径不再释放既有文档、`close` 增可选 `doc`、
+ * 失效标识统一返回 `TOOL_DOC_NOT_FOUND`。既有客户端若依赖「打开新路径后旧
+ * 标识失效」或「无路径元信息恰为一项」会受影响，属不向后兼容变更（见 change
+ * `mcp-multi-doc-session`）。
  */
-export const CONTRACT_VERSION = '0.8.0';
+export const CONTRACT_VERSION = '0.9.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';
