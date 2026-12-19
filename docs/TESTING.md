@@ -303,7 +303,7 @@ TSTRUN_FAIL_FAST=1 dotnet run           # 首败即停（变异测试脚本用�
 | 面 | 条数（沙箱内） | 用例 | 不可环境修复的原因 |
 | -- | ---- | ---- | ---- |
 | cs | 9~10 | `SourceAcquireStartupMaintainIT`、`LogDocumentProxiedTests.Close_*`、`SpoolCleanupTests`、`SpoolLivenessTests`、`FileProxyLoopbackTests` | 断言引擎或宿主删目录（进程内 dll / 引擎进程），该 syscall 形态区内区外都拦 |
-| next | 9 | 导出清理 / 维护类 | TMP 根必须区内（MSVC 链接器直写 TMP 根 + 存在直写 TMP 根级文件的用例，换区净负收益） |
+| next | 9~10 | 导出清理 / 维护类、`WindowGeometrySettingsTests.ConcurrentSavesNeverLeaveHalfWrittenSettingsFile`（偶发，仅在 `finally` 删区内自建临时目录时被拦；默认 `%TEMP%` 单跑可过） | TMP 根必须区内（MSVC 链接器直写 TMP 根 + 存在直写 TMP 根级文件的用例，换区净负收益） |
 | rust | 1–2 | `proxy_spawn_uses_derived_pipe_name`（稳定）、`descriptor_readable_after_failure`（偶发） | proxy 用例子进程 argv 记录直写 `%TEMP%` 根（TMP 区内可过）；后者为删除拦截间歇性；cargo 的 TMP 亦不可外迁（链接器约束） |
 
 **判定口径**：沙箱结果按「失败用例是否属于上表已知类」判断，不看总数；普通终端与 CI 无沙箱，必然全绿。
