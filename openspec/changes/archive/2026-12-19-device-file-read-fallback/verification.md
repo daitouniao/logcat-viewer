@@ -18,7 +18,7 @@
 
 ## 2. adb 通道层面（已由探针取证覆盖）
 
-事实依据见 `openspec/notes/2026-12-19-DEVICE-FILE-READ-FALLBACK-PROBE.md`：
+事实依据见 `openspec/notes/archive/2026-12-19-DEVICE-FILE-READ-FALLBACK-PROBE.md`：
 
 | 能力 | 证据 |
 | --- | --- |
