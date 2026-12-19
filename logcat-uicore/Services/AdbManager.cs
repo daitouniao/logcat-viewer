@@ -453,6 +453,194 @@ public class AdbManager : IDisposable
     public Task PushAsync(string serial, string localPath, string remotePath, IProgress<(double pct, string msg)>? progress = null) =>
         Task.Run(() => Push(serial, localPath, remotePath, progress));
 
+    // ── 流式传输（exec-out / exec-in）──
+
+    /// <summary>流式通道能力探测结果缓存（序列号 → 是否可用）。</summary>
+    readonly Dictionary<string, bool> _execSupport = new();
+
+    /// <summary>
+    /// 流式通道（exec-out / exec-in）是否可用。
+    /// 走功能探测而非解析 <c>adb help</c>——本机 adb 的帮助文本并不列出 exec 子命令。
+    /// 结果按设备缓存，避免每个文件重复探测。
+    /// </summary>
+    public async Task<bool> SupportsExecStreamAsync(string serial, CancellationToken ct = default)
+    {
+        lock (_execSupport)
+            if (_execSupport.TryGetValue(serial, out var cached)) return cached;
+
+        bool ok;
+        try
+        {
+            var (exit, text) = await RunAdbTextAsync(serial, ["exec-out", "echo", ExecProbeMarker], ct);
+            ok = exit == 0 && text.Contains(ExecProbeMarker, StringComparison.Ordinal);
+        }
+        catch
+        {
+            ok = false;
+        }
+
+        lock (_execSupport) _execSupport[serial] = ok;
+        return ok;
+    }
+
+    /// <summary>流式能力探测用的标记串。</summary>
+    const string ExecProbeMarker = "__LC_EXEC_OK__";
+
+    /// <summary>
+    /// 跑一条 adb 子命令并回收退出码与合并输出文本（stdout + stderr）。
+    /// 供预检与探测使用：预检命令的输出就是要解析的设备端文本，stderr 是否合并无妨。
+    /// </summary>
+    public static async Task<(int Exit, string Text)> RunAdbTextAsync(string serial, string[] args, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo("adb")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        if (!string.IsNullOrEmpty(serial)) { psi.ArgumentList.Add("-s"); psi.ArgumentList.Add(serial); }
+        foreach (var a in args) psi.ArgumentList.Add(a);
+
+        Process p;
+        try
+        {
+            p = Process.Start(psi) ?? throw new InvalidOperationException("adb 启动失败");
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"未能启动 adb 可执行文件（请确认 adb 已加入 PATH）：{ex.Message}");
+        }
+
+        using (p)
+        using (ct.Register(() => { try { p.Kill(entireProcessTree: true); } catch { } }))
+        {
+            var stdoutTask = p.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = p.StandardError.ReadToEndAsync(ct);
+            await p.WaitForExitAsync(ct);
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+            var text = string.IsNullOrEmpty(stderr) ? stdout : stdout + "\n" + stderr;
+            return (p.ExitCode, text);
+        }
+    }
+
+    /// <summary>
+    /// 流式读取：<c>adb exec-out &lt;命令…&gt;</c> 的 stdout 原始字节直写目标流。
+    /// 不做任何字符解码（二进制保真）；按字节数上报进展，不自行折算百分比。
+    /// <para>
+    /// 命令必须<b>逐参数</b>传入（<paramref name="deviceArgs"/>）：adb 的 exec 服务不经设备 shell，
+    /// 而是自行逐参数转义后交给设备执行；把整条命令塞进单个参数会被当成一个词，命令不会生效。
+    /// 设备端错误文本会混入本流，故调用方须在搬运前完成预检、搬运后按字节数校验。
+    /// </para>
+    /// </summary>
+    /// <returns>实际写入字节数、adb 自身 stderr 文本与 adb 退出码。</returns>
+    public static async Task<(long Bytes, string Stderr, int Exit)> ExecOutToStreamAsync(
+        string serial, string[] deviceArgs, Stream target, Action<long>? onBytes, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo("adb")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        if (!string.IsNullOrEmpty(serial)) { psi.ArgumentList.Add("-s"); psi.ArgumentList.Add(serial); }
+        psi.ArgumentList.Add("exec-out");
+        foreach (var a in deviceArgs) psi.ArgumentList.Add(a);
+
+        Process p;
+        try
+        {
+            p = Process.Start(psi) ?? throw new InvalidOperationException("adb 启动失败");
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"未能启动 adb 可执行文件（请确认 adb 已加入 PATH）：{ex.Message}");
+        }
+
+        using (p)
+        using (ct.Register(() => { try { p.Kill(entireProcessTree: true); } catch { } }))
+        {
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            long total = 0;
+            var buffer = new byte[64 * 1024];
+            var source = p.StandardOutput.BaseStream;   // 原始字节，不经字符解码
+            int n;
+            while ((n = await source.ReadAsync(buffer.AsMemory(), ct)) > 0)
+            {
+                await target.WriteAsync(buffer.AsMemory(0, n), ct);
+                total += n;
+                onBytes?.Invoke(total);
+            }
+            await p.WaitForExitAsync(ct);
+            var stderr = await stderrTask;
+            return (total, stderr, p.ExitCode);
+        }
+    }
+
+    /// <summary>
+    /// 流式写入：<c>adb exec-in &lt;命令…&gt;</c> 的 stdin 灌入本机字节。
+    /// 写完关闭 stdin，设备端命令读到 EOF 后结束。
+    /// 命令同样必须逐参数传入（见 <see cref="ExecOutToStreamAsync"/> 的说明）。
+    /// </summary>
+    /// <returns>adb 自身 stderr 文本（设备端错误文本会混入 stdout，故本方法不返回 stdout）。</returns>
+    public static async Task<string> ExecInFromStreamAsync(
+        string serial, string[] deviceArgs, Stream source, CancellationToken ct = default)
+    {
+        var psi = new ProcessStartInfo("adb")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        if (!string.IsNullOrEmpty(serial)) { psi.ArgumentList.Add("-s"); psi.ArgumentList.Add(serial); }
+        psi.ArgumentList.Add("exec-in");
+        foreach (var a in deviceArgs) psi.ArgumentList.Add(a);
+
+        Process p;
+        try
+        {
+            p = Process.Start(psi) ?? throw new InvalidOperationException("adb 启动失败");
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"未能启动 adb 可执行文件（请确认 adb 已加入 PATH）：{ex.Message}");
+        }
+
+        using (p)
+        using (ct.Register(() => { try { p.Kill(entireProcessTree: true); } catch { } }))
+        {
+            var stdoutTask = p.StandardOutput.ReadToEndAsync();
+            var stderrTask = p.StandardError.ReadToEndAsync();
+            var copyTask = source.CopyToAsync(p.StandardInput.BaseStream, 81920, ct);
+            await copyTask;
+            await p.StandardInput.BaseStream.FlushAsync(ct);
+            p.StandardInput.Close();      // 关闭 stdin，设备端命令才能读到 EOF 并结束
+            await p.WaitForExitAsync(ct);
+            await stdoutTask;              // 设备端 stdout 丢弃（错误文本会混入，无解析价值）
+            return await stderrTask;
+        }
+    }
+
+    /// <summary>
+    /// 跑一条设备端命令并取回其输出文本（exec-out 通道）。
+    /// 用于取回 <c>stat</c> / <c>mv</c> 等命令的结果。
+    /// 注意：exec-out 的设备端退出码不传递给 adb（失败时 adb 仍返回 0），
+    /// 判定成败须看输出文本或另行复核结果。
+    /// </summary>
+    public static async Task<(int Exit, string Text)> ExecOutTextAsync(
+        string serial, string[] deviceArgs, CancellationToken ct = default)
+    {
+        using var buffer = new MemoryStream();
+        var (bytes, _, exit) = await ExecOutToStreamAsync(serial, deviceArgs, buffer, null, ct);
+        return (exit, Encoding.UTF8.GetString(buffer.ToArray(), 0, (int)bytes));
+    }
+
     // ── 设备监控 ──
 
     public virtual void StartMonitor()
