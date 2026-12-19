@@ -23,9 +23,6 @@ public class DeviceFilePane : FilePane
     /// <summary>当前 run-as 包名，null 表示未启用。</summary>
     public string? RunAsPackage { get; private set; }
 
-    /// <summary>run-as 模式的中转目录，默认放 Download，可在 run-as 对话框中修改。</summary>
-    public string RunAsRelayDir { get; private set; } = logcat.Services.AndToolsSettings.Default.LastRunAsRelayDir;
-
     public DeviceFilePane(AdbManager manager, string serial, RootMode rootMode)
         : base(Loc.F("Android 设备 — {0}{1}", serial, rootMode != RootMode.None ? "  [root]" : ""))
     {
@@ -350,30 +347,23 @@ public class DeviceFilePane : FilePane
     /// </summary>
     async Task ApplyRunAsAsync(string? targetPath)
     {
-        using var dlg = new RunAsDialog(FavoritesStore.Default.RunAsPackages, RunAsRelayDir);
+        using var dlg = new RunAsDialog(FavoritesStore.Default.RunAsPackages);
         if (dlg.ShowDialog(this) != DialogResult.OK)
             return;
 
         RunAsPackage = dlg.Package;
-        RunAsRelayDir = dlg.RelayDir;
         RememberRunAs(dlg.Package);
         UpdateRunAsUi();
         NavigateTo(targetPath ?? $"/data/data/{dlg.Package}");
     }
 
-    /// <summary>记住包名收藏（置顶）与中转目录，下次直接复用。</summary>
+    /// <summary>记住包名收藏（置顶）。</summary>
     void RememberRunAs(string pkg)
     {
         var fav = FavoritesStore.Default;
         fav.RemoveRunAsPackage(pkg);   // 先移除再插入，让最近用的包排最前
         if (fav.AddRunAsPackage(pkg))
             fav.Save();
-        var s = logcat.Services.AndToolsSettings.Default;
-        if (s.LastRunAsRelayDir != RunAsRelayDir)
-        {
-            s.LastRunAsRelayDir = RunAsRelayDir;
-            s.Save();
-        }
     }
 
     // ── 文件操作 ──
@@ -471,40 +461,36 @@ public class DeviceFilePane : FilePane
 
     // ── 传输通道 ──
 
-    /// <summary>root 模式的中转目录：shell 用户必定可读写。</summary>
+    /// <summary>su 型 root 的中转目录：shell 用户必定可读写。</summary>
     const string RootRelayDir = "/data/local/tmp";
 
     /// <summary>
-    /// 当前生效的中转目录。run-as 模式下应用无法写 /data/local/tmp（SELinux 拒绝），
-    /// 改用 sdcard 下用户指定的目录（默认 Download）：应用属主可写，sync 通道也能直接收发。
+    /// 当前身份：决定受限路径的可用通道。
+    /// su 型 root 优先于 run-as（与 <see cref="ShellCmd"/> 的提权包裹顺序一致：
+    /// 两者的命令都经同一条 shell 通道，先到先得）。
     /// </summary>
-    string RelayDir => RunAsPackage != null ? RunAsRelayDir : RootRelayDir;
+    TransferIdentity CurrentIdentity =>
+        _rootMode == RootMode.Su ? TransferIdentity.Su :
+        _rootMode == RootMode.Adbd ? TransferIdentity.Adbd :
+        RunAsPackage != null ? TransferIdentity.RunAs :
+        TransferIdentity.None;
 
     /// <summary>
     /// sync 通道（push/pull）能直接收发的路径前缀。
     /// 其他位置（/data/data、/system 等）shell 连目录遍历权限都没有，
     /// 必须先由 su / run-as 复制到中转目录，否则必然报 Permission denied。
+    /// 判定口径统一在 <see cref="TransferChannelPolicy"/>。
     /// </summary>
-    static readonly string[] SyncDirectPrefixes = ["/sdcard", "/storage", RootRelayDir];
+    static bool IsSyncDirect(string remotePath) => TransferChannelPolicy.IsSyncDirect(remotePath);
 
     int _relaySeq;
 
-    static bool IsSyncDirect(string remotePath) =>
-        SyncDirectPrefixes.Any(p => remotePath.Equals(p, StringComparison.OrdinalIgnoreCase) ||
-                                    remotePath.StartsWith(p + "/", StringComparison.Ordinal));
-
-    /// <summary>
-    /// adb 的 sync 服务固定以 shell 身份运行，与设备上是否已 root 无关：
-    /// su 只能提升 shell 命令的权限，提升不了 push/pull。
-    /// </summary>
-    bool NeedsRelay(string remotePath) =>
-        !IsSyncDirect(remotePath) && (_rootMode != RootMode.None || RunAsPackage != null);
-
-    string NextRelayPath(string remotePath)
+    /// <summary>设备端中转文件名（同一目录内唯一）。</summary>
+    string NextRelayPath(string remotePath, string relayDir)
     {
         var name = remotePath.Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
         if (string.IsNullOrEmpty(name)) name = "file";
-        return $"{RelayDir}/_adb_{Interlocked.Increment(ref _relaySeq)}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}_{name}";
+        return $"{relayDir}/_adb_{Interlocked.Increment(ref _relaySeq)}_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}_{name}";
     }
 
     /// <summary>
@@ -547,35 +533,30 @@ public class DeviceFilePane : FilePane
         var dir = Path.GetDirectoryName(localFile);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        if (!NeedsRelay(remotePath))
+        var channel = await ResolveChannelAsync(TransferDirection.Read, remotePath);
+        switch (channel)
         {
-            using var fs = OpenDownloadTarget(localFile);
-            await _manager.PullAsync(_serial, remotePath, fs, progress);
-            return;
-        }
+            case TransferChannel.SyncDirect:
+            case TransferChannel.SyncAdbdDirect:
+                // adbd 型 root 的 sync 本身就是 root，受限路径可直接拉取，无需设备端中转
+                using (var fs = OpenDownloadTarget(localFile))
+                    await _manager.PullAsync(_serial, remotePath, fs, progress);
+                return;
 
-        var tmp = NextRelayPath(remotePath);
-        try
-        {
-            await RunPullStagesAsync(progress,
-                prepare: async () =>
-                {
-                    await ShellOkAsync($"cp '{remotePath}' '{tmp}'", Loc.F("无法读取 {0}", remotePath), elevated: true);
-                    // cp 落地的中转文件沿用源权限（常为 0600），属主是提权身份（root 或应用），
-                    // 不放开读权限的话 sync 依旧取不到；chmod 与清理也必须用同样的身份执行。
-                    await ShellBestEffortAsync($"chmod a+r '{tmp}'", elevated: true);
-                },
-                bytes: async () =>
-                {
-                    using var fs = OpenDownloadTarget(localFile);
-                    await _manager.PullAsync(_serial, tmp, fs, progress);
-                });
-        }
-        finally
-        {
-            // 收尾动作不产生字节回调，报不确定态说明后清理中转文件（异常路径同样执行）
-            progress?.Report((double.NaN, Loc.T("正在收尾传输：清理中转文件…")));
-            await ShellBestEffortAsync($"rm -f '{tmp}'", elevated: true);
+            case TransferChannel.SyncRootRelay:
+                await PullViaRelayAsync(remotePath, localFile, RootRelayDir, progress);
+                return;
+
+            case TransferChannel.Stream:
+                await PullViaStreamAsync(remotePath, localFile, progress);
+                return;
+
+            case TransferChannel.RelayFallback:
+                await PullViaFallbackRelayAsync(remotePath, localFile, progress);
+                return;
+
+            default:
+                throw new PermissionException(Loc.F("读取 {0} 需要 root 权限或进入 run-as 模式", remotePath));
         }
     }
 
@@ -596,25 +577,170 @@ public class DeviceFilePane : FilePane
             return;
         }
         var dir = remotePath[..cut];
-        var relay = NeedsRelay(remotePath);
-        var tmp = relay ? NextRelayPath(remotePath) : null;
-        string? owner = null;
+
+        var channel = await ResolveChannelAsync(TransferDirection.Write, remotePath);
+        switch (channel)
+        {
+            case TransferChannel.SyncDirect:
+                await PushViaSyncDirectAsync(localFile, remotePath, dir, progress, chownBack: false);
+                return;
+
+            case TransferChannel.SyncAdbdDirect:
+                // adbd 型 root：sync 本身就是 root，直连写入即可；但落点属主仍需改回目标目录属主，
+                // 与既有中转路径的落点结果保持一致。
+                await PushViaSyncDirectAsync(localFile, remotePath, dir, progress, chownBack: true);
+                return;
+
+            case TransferChannel.SyncRootRelay:
+                await PushViaRelayAsync(localFile, remotePath, dir, RootRelayDir, progress);
+                return;
+
+            case TransferChannel.Stream:
+                await PushViaStreamAsync(localFile, remotePath, dir, progress);
+                return;
+
+            case TransferChannel.RelayFallback:
+                await PushViaFallbackRelayAsync(localFile, remotePath, dir, progress);
+                return;
+
+            default:
+                throw new PermissionException(Loc.F("写入 {0} 需要 root 权限或进入 run-as 模式", remotePath));
+        }
+    }
+
+    // ── 通道分流与各通道实现 ──
+
+    /// <summary>
+    /// 按当前身份与流式通道可用性选择传输通道。
+    /// 流式可用性只影响非 root 路径（root 路径不依赖流式通道），故仅在 run-as 身份下探测。
+    /// </summary>
+    async Task<TransferChannel> ResolveChannelAsync(TransferDirection direction, string remotePath)
+    {
+        var identity = CurrentIdentity;
+        var streamAvailable = identity == TransferIdentity.RunAs
+            && await _manager.SupportsExecStreamAsync(_serial);
+        return TransferChannelPolicy.Decide(direction, remotePath, identity, streamAvailable);
+    }
+
+    /// <summary>
+    /// 设备端中转 + 同步通道拉取（su 型 root 与兜底路径共用）。
+    /// 中转文件沿用源权限（常为 0600），故需放开读权限，否则 sync 取不到。
+    /// </summary>
+    async Task PullViaRelayAsync(string remotePath, string localFile, string relayDir, IProgress<(double pct, string msg)>? progress)
+    {
+        var tmp = NextRelayPath(remotePath, relayDir);
         try
         {
-            await RunPushStagesAsync(relay, progress,
+            await RunPullStagesAsync(progress,
                 prepare: async () =>
                 {
-                    // 属主必须在 mkdir 之前取：目录是新建的话它自己就是 root:root，没有参考价值
-                    if (relay) owner = await NearestOwnerAsync(dir);
-                    await MkdirPAsync(dir);
+                    await ShellOkAsync($"cp '{remotePath}' '{tmp}'", Loc.F("无法读取 {0}", remotePath), elevated: true);
+                    await ShellBestEffortAsync($"chmod a+r '{tmp}'", elevated: true);
                 },
                 bytes: async () =>
                 {
-                    if (tmp == null)
-                        await _manager.PushAsync(_serial, localFile, remotePath, progress);
-                    else
-                        await _manager.PushAsync(_serial, localFile, tmp, progress);
+                    using var fs = OpenDownloadTarget(localFile);
+                    await _manager.PullAsync(_serial, tmp, fs, progress);
+                });
+        }
+        finally
+        {
+            // 收尾动作不产生字节回调，报不确定态说明后清理中转文件（异常路径同样执行）
+            progress?.Report((double.NaN, Loc.T("正在收尾传输：清理中转文件…")));
+            await ShellBestEffortAsync($"rm -f '{tmp}'", elevated: true);
+        }
+    }
+
+    /// <summary>
+    /// 流式拉取（run-as 身份，不经设备端中转目录）。
+    /// 预检取预期字节数 → 流式搬字节 → 按字节数校验；不符即失败并删除本机半成品。
+    /// </summary>
+    async Task PullViaStreamAsync(string remotePath, string localFile, IProgress<(double pct, string msg)>? progress)
+    {
+        var package = RunAsPackage;
+        if (package == null)
+            throw new PermissionException(Loc.F("读取 {0} 需要 root 权限或进入 run-as 模式", remotePath));
+
+        var known = TryGetRemoteSize(remotePath);
+        long expected = 0;
+        long bytes = 0;
+        try
+        {
+            await RunStreamStagesAsync(progress, Loc.T("正在准备传输：正在经流式通道读取…"),
+                prepare: async () => { expected = await ProbeRemoteSizeAsync(remotePath, package); },
+                bytes: async () =>
+                {
+                    using var fs = OpenDownloadTarget(localFile);
+                    (bytes, _, _) = await AdbManager.ExecOutToStreamAsync(
+                        _serial, BuildStreamReadCommand(package, remotePath), fs,
+                        b => ReportStreamBytes(progress, b, known), CancellationToken.None);
+                });
+        }
+        catch
+        {
+            DeletePartialLocal(localFile);
+            throw;
+        }
+
+        if (bytes != expected)
+        {
+            DeletePartialLocal(localFile);
+            throw new IOException(Loc.F("传输未完成：预期 {0} 字节，实际 {1} 字节，半成品已删除", expected, bytes));
+        }
+    }
+
+    /// <summary>
+    /// 兜底中转拉取：流式不可用时按固定候选目录依次尝试；
+    /// 候选目录对当前身份不可写则跳过，全部不可行时明确失败。
+    /// </summary>
+    async Task PullViaFallbackRelayAsync(string remotePath, string localFile, IProgress<(double pct, string msg)>? progress)
+    {
+        foreach (var relayDir in TransferChannelPolicy.FallbackRelayDirs)
+        {
+            if (!await IsRelayDirUsableAsync(relayDir, needWrite: true)) continue;
+            await PullViaRelayAsync(remotePath, localFile, relayDir, progress);
+            return;
+        }
+        throw new PermissionException(Loc.F("读取 {0} 需要 root 权限或进入 run-as 模式", remotePath));
+    }
+
+    /// <summary>同步通道直传（sync 直达路径；adbd 型 root 的受限路径同样适用）。</summary>
+    async Task PushViaSyncDirectAsync(string localFile, string remotePath, string dir, IProgress<(double pct, string msg)>? progress, bool chownBack)
+    {
+        string? owner = null;
+        await RunPushStagesAsync(false, progress,
+            prepare: async () =>
+            {
+                // 属主必须在 mkdir 之前取：目录是新建的话它自己就是 root:root，没有参考价值
+                if (chownBack) owner = await NearestOwnerAsync(dir);
+                await MkdirPAsync(dir);
+            },
+            bytes: async () => await _manager.PushAsync(_serial, localFile, remotePath, progress));
+
+        // 直连写入的文件属主是 adbd（adbd 型 root 即 root），需按目标目录属主改回，
+        // 使落点结果与既有中转路径一致。直连路径不经中转编排的收尾阶段，故在此单独执行。
+        if (chownBack && owner != null)
+        {
+            progress?.Report((double.NaN, Loc.T("正在收尾传输：设备端拷贝与权限设置…")));
+            await ShellBestEffortAsync($"chown '{owner}' '{dir}'", elevated: true);
+            await ShellBestEffortAsync($"chown '{owner}' '{remotePath}'", elevated: true);
+        }
+    }
+
+    /// <summary>设备端中转 + 同步通道上传（su 型 root 与兜底路径共用）。</summary>
+    async Task PushViaRelayAsync(string localFile, string remotePath, string dir, string relayDir, IProgress<(double pct, string msg)>? progress)
+    {
+        var tmp = NextRelayPath(remotePath, relayDir);
+        string? owner = null;
+        try
+        {
+            await RunPushStagesAsync(true, progress,
+                prepare: async () =>
+                {
+                    owner = await NearestOwnerAsync(dir);
+                    await MkdirPAsync(dir);
                 },
+                bytes: async () => await _manager.PushAsync(_serial, localFile, tmp, progress),
                 finalize: async () =>
                 {
                     await ShellOkAsync($"cp '{tmp}' '{remotePath}'", Loc.F("无法写入 {0}", remotePath), elevated: true);
@@ -630,8 +756,178 @@ public class DeviceFilePane : FilePane
         finally
         {
             // push 落地的中转文件属主是 shell，普通 shell 即可清理，不必提权
-            if (tmp != null) await ShellBestEffortAsync($"rm -f '{tmp}'");
+            await ShellBestEffortAsync($"rm -f '{tmp}'");
         }
+    }
+
+    /// <summary>
+    /// 流式上传（run-as 身份，不经设备端中转目录）。
+    /// 预检目标可写性 → 流式写入同目录临时名 → 校验落盘大小 → 原子替换到目标路径。
+    /// </summary>
+    async Task PushViaStreamAsync(string localFile, string remotePath, string dir, IProgress<(double pct, string msg)>? progress)
+    {
+        var package = RunAsPackage;
+        if (package == null)
+            throw new PermissionException(Loc.F("写入 {0} 需要 root 权限或进入 run-as 模式", remotePath));
+
+        var tmp = remotePath + ".lcpart";
+        long expected;
+        using (var probe = File.OpenRead(localFile)) expected = probe.Length;
+
+        try
+        {
+            await RunStreamStagesAsync(progress, Loc.T("正在准备传输：正在经流式通道写入…"),
+                prepare: async () =>
+                {
+                    // 预检：目标目录对应用身份是否可写（不可写时后续 tee 会直接失败）
+                    var (probeExit, probeText) = await AdbManager.RunAdbTextAsync(
+                        _serial, ["shell", $"run-as {package} test -w {AdbManager.ShellQuote(dir)}"]);
+                    if (probeExit != 0) throw BuildFailure(probeText, remotePath, isWrite: true);
+                },
+                bytes: async () =>
+                {
+                    using var src = File.OpenRead(localFile);
+                    var stderr = await AdbManager.ExecInFromStreamAsync(
+                        _serial, BuildStreamWriteCommand(package, tmp), src, CancellationToken.None);
+                    if (!string.IsNullOrWhiteSpace(stderr)) throw BuildFailure(stderr, remotePath, isWrite: true);
+                });
+
+            var actual = await ProbeRemoteSizeAsync(tmp, package);
+            if (actual != expected)
+            {
+                await CleanupRemotePartialAsync(package, tmp);
+                throw new IOException(Loc.F("传输未完成：预期 {0} 字节，实际 {1} 字节，半成品已删除", expected, actual));
+            }
+
+            // 原子替换：先写同目录临时名，再 mv 覆盖目标（同一身份、同一目录，mv 是原子操作）
+            var (mvExit, mvText) = await AdbManager.ExecOutTextAsync(
+                _serial, ["run-as", package, "mv", tmp, remotePath]);
+            if (mvExit != 0 || ContainsDeviceError(mvText))
+            {
+                await CleanupRemotePartialAsync(package, tmp);
+                throw BuildFailure(mvText, remotePath, isWrite: true);
+            }
+
+            // 替换后复核目标大小，确认落点确为新内容
+            var final = await ProbeRemoteSizeAsync(remotePath, package);
+            if (final != expected)
+                throw new IOException(Loc.F("传输未完成：预期 {0} 字节，实际 {1} 字节", expected, final));
+        }
+        catch
+        {
+            await CleanupRemotePartialAsync(package, tmp);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 兜底中转上传：流式不可用时按固定候选目录依次尝试；
+    /// 候选目录对当前身份不可读则跳过（应用身份读不到中转文件，收尾拷贝必然失败）。
+    /// </summary>
+    async Task PushViaFallbackRelayAsync(string localFile, string remotePath, string dir, IProgress<(double pct, string msg)>? progress)
+    {
+        foreach (var relayDir in TransferChannelPolicy.FallbackRelayDirs)
+        {
+            if (!await IsRelayDirUsableAsync(relayDir, needWrite: false)) continue;
+            await PushViaRelayAsync(localFile, remotePath, dir, relayDir, progress);
+            return;
+        }
+        throw new PermissionException(Loc.F("写入 {0} 需要 root 权限或进入 run-as 模式", remotePath));
+    }
+
+    /// <summary>
+    /// 候选中转目录对当前身份是否可用。
+    /// 读方向需由提权身份把文件复制进去 → 目录对该身份可写；
+    /// 写方向需由提权身份读回中转文件 → 目录对该身份可读。
+    /// </summary>
+    async Task<bool> IsRelayDirUsableAsync(string relayDir, bool needWrite)
+    {
+        var package = RunAsPackage;
+        if (package == null) return false;
+        var flag = needWrite ? "-w" : "-r";
+        var (exit, _) = await AdbManager.RunAdbTextAsync(
+            _serial, ["shell", $"run-as {package} test {flag} {AdbManager.ShellQuote(relayDir)}"]);
+        return exit == 0;
+    }
+
+    /// <summary>
+    /// 预检：取设备端文件的字节数。
+    /// 走 shell 通道（其退出码可靠），失败时按设备端输出文本分类。
+    /// </summary>
+    async Task<long> ProbeRemoteSizeAsync(string remotePath, string package)
+    {
+        var cmd = $"run-as {package} stat -c %s {AdbManager.ShellQuote(remotePath)}";
+        var (exit, text) = await AdbManager.RunAdbTextAsync(_serial, ["shell", cmd]);
+        if (exit == 0)
+        {
+            var line = text.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 0);
+            if (line != null && long.TryParse(line, out var size)) return size;
+        }
+        throw BuildFailure(text, remotePath, isWrite: false);
+    }
+
+    /// <summary>删除设备端半成品（异常路径清理）。</summary>
+    async Task CleanupRemotePartialAsync(string package, string remotePath)
+    {
+        try
+        {
+            await AdbManager.RunAdbTextAsync(
+                _serial, ["shell", $"run-as {package} rm -f {AdbManager.ShellQuote(remotePath)}"]);
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 构造流式读命令（逐参数）：run-as 直接 exec，不经 shell 解析重定向；
+    /// 路径作为独立参数交给 adb，由 adb 自行转义。
+    /// </summary>
+    internal static string[] BuildStreamReadCommand(string package, string remotePath) =>
+        ["run-as", package, "cat", remotePath];
+
+    /// <summary>构造流式写命令（逐参数）：tee 写入目标路径并从 stdin 读字节。</summary>
+    internal static string[] BuildStreamWriteCommand(string package, string remotePath) =>
+        ["run-as", package, "tee", remotePath];
+
+    /// <summary>
+    /// 把已传输字节数换算成该文件的百分比上报。
+    /// 分母取列表已知文件大小（与本次传输的整体折算同源）；不可知时按不确定态上报，不冒充百分比。
+    /// </summary>
+    internal static void ReportStreamBytes(IProgress<(double pct, string msg)>? progress, long bytes, long? knownSize)
+    {
+        if (progress == null) return;
+        if (knownSize is null or <= 0) { progress.Report((double.NaN, "")); return; }
+        progress.Report((Math.Min(100.0, bytes * 100.0 / knownSize.Value), ""));
+    }
+
+    /// <summary>删除本机半成品文件（传输不完整时）。</summary>
+    static void DeletePartialLocal(string localFile)
+    {
+        try { if (File.Exists(localFile)) File.Delete(localFile); } catch { }
+    }
+
+    /// <summary>设备端输出文本里是否含失败特征。</summary>
+    internal static bool ContainsDeviceError(string text) =>
+        text.Contains("Permission denied", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("No such file", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("not debuggable", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("Read-only", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>按设备端输出文本分类，给出可行动的失败说明。</summary>
+    internal static Exception BuildFailure(string deviceText, string remotePath, bool isWrite)
+    {
+        var failure = TransferFailureClassifier.Classify(deviceText);
+        return failure switch
+        {
+            TransferFailure.PackageNotDebuggable => new PermissionException(
+                Loc.F("该应用不可调试，run-as 不可用，需要 root 权限才能{0} {1}", isWrite ? "写入" : "读取", remotePath)),
+            TransferFailure.NotFound => new FileNotFoundException(
+                Loc.F("设备端文件不存在：{0}", remotePath)),
+            TransferFailure.PermissionDenied => new PermissionException(
+                Loc.F("{0} {1} 需要 root 权限或进入 run-as 模式", isWrite ? "写入" : "读取", remotePath)),
+            _ => new IOException(
+                Loc.F("设备端{0}失败：{1}{2}", isWrite ? "写入" : "读取", remotePath,
+                    string.IsNullOrWhiteSpace(deviceText) ? "" : "：" + deviceText.Trim())),
+        };
     }
 
     // ── 阶段编排（design D4/D6）──
@@ -645,7 +941,7 @@ public class DeviceFilePane : FilePane
     /// msg 为动作说明；字节阶段原样透传每文件百分比。抽成纯编排便于单测（design D6）。
     /// </summary>
     internal static async Task RunPushStagesAsync(bool relay, IProgress<(double pct, string msg)>? progress,
-        TransferStepAsync prepare, TransferStepAsync bytes, TransferStepAsync finalize)
+        TransferStepAsync prepare, TransferStepAsync bytes, TransferStepAsync? finalize = null)
     {
         if (!relay)
         {
@@ -657,7 +953,7 @@ public class DeviceFilePane : FilePane
         await prepare();
         await bytes();
         progress?.Report((double.NaN, Loc.T("正在收尾传输：设备端拷贝与权限设置…")));
-        await finalize();
+        if (finalize != null) await finalize();
     }
 
     /// <summary>
@@ -668,6 +964,19 @@ public class DeviceFilePane : FilePane
         TransferStepAsync prepare, TransferStepAsync bytes)
     {
         progress?.Report((double.NaN, Loc.T("正在准备传输：设备端复制中转文件…")));
+        await prepare();
+        await bytes();
+    }
+
+    /// <summary>
+    /// 流式通道阶段编排：准备（预检 / 能力判定）→ 字节（流式搬运）。
+    /// 与中转路径的差别在于没有"设备端复制中转文件"这一步——设备端不产生中转副本。
+    /// 阶段上报 pct=NaN 表示非字节阶段（不确定态）。
+    /// </summary>
+    internal static async Task RunStreamStagesAsync(IProgress<(double pct, string msg)>? progress,
+        string prepareMessage, TransferStepAsync prepare, TransferStepAsync bytes)
+    {
+        progress?.Report((double.NaN, prepareMessage));
         await prepare();
         await bytes();
     }
