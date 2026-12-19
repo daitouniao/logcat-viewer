@@ -2,7 +2,7 @@
 
 - 状态：待评审（探索结论，不含实施）；**2026-12-06 晚按 master @ `7c9097b` 二次复核**；**2026-12-07 更新：Q3 文件代理拍板（接入；设置菜单 + 文件代理子菜单；MCP 复用 UI 设置；core 若需改动并入同一 change），登记 A13，落点见 `2026-12-07-FILE-PROXY-ADOPTION.md`；A2/A3/A4 按归档记录标已落地**
 - 日期：2026-12-06
-- 关联：`2026-12-05-UI-DIRECTIONS.md`（U1–U20 方向与旧壳定位决策 Q1/Q5）、`2026-12-05-RUST-CORE-DIRECTIONS.md`（R1–R21 core 缺口）、`BACKLOG-NEXT-CORE-ADOPTION.md`（P1–P4 承接卡）；无在途 change（`next-stats-crash-panel` 等均已归档）
+- 关联：`archive/2026-12-05-UI-DIRECTIONS.md`（U1–U20 方向与旧壳定位决策 Q1/Q5）、`archive/2026-12-05-RUST-CORE-DIRECTIONS.md`（R1–R21 core 缺口）、`archive/BACKLOG-NEXT-CORE-ADOPTION.md`（P1–P4 承接卡）；无在途 change（`next-stats-crash-panel` 等均已归档）
 - 验收结论：不适用（只做差距盘点与归属划分，不实施）
 
 > 口径：以当前工作树 `master` 代码为事实来源，逐项核对 next 实现与 core 契约；与 2026-12-05 方向笔记有出入的地方，已按今日代码复核并标注。无法由代码证实的内容显式标【推测】。
@@ -184,9 +184,9 @@
 
 ## 6 交叉引用
 
-- 方向与旧壳定位决策：`2026-12-05-UI-DIRECTIONS.md`（Q1/Q5、U1–U20）
-- core 缺口明细：`2026-12-05-RUST-CORE-DIRECTIONS.md`（R1–R21）
-- 承接卡：`BACKLOG-NEXT-CORE-ADOPTION.md`（P1–P4）
+- 方向与旧壳定位决策：`archive/2026-12-05-UI-DIRECTIONS.md`（Q1/Q5、U1–U20）
+- core 缺口明细：`archive/2026-12-05-RUST-CORE-DIRECTIONS.md`（R1–R21）
+- 承接卡：`archive/BACKLOG-NEXT-CORE-ADOPTION.md`（P1–P4）
 - 错误聚类：`BACKLOG-ERROR-CLUSTERING.md`；目录时间轴：`BACKLOG-DIR-TIMELINE.md`
 - 规范：`openspec/specs/next/*`、`openspec/specs/viewer/*`、`openspec/specs/logcore/*`
 - 在途 change：无（`next-stats-crash-panel` 已归档）

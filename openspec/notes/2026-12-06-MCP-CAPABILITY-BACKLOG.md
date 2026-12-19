@@ -2,7 +2,7 @@
 
 - 状态：待评审（探索结论，不含实施）；**2026-12-06 晚按 master @ `7c9097b` 二次复核**；**2026-12-07 增补：C9 文件代理方向拍板（MCP 复用 UI 设置存储），与 UI 线 A13 同一 change 批次交付，见 `2026-12-07-FILE-PROXY-ADOPTION.md`**
 - 日期：2026-12-06
-- 关联：无在途 change（`mcp-crash-stats`、`mcp-tool-schema-surface`、`mcp-engine-host-parity` 均已归档）；笔记 `2026-12-05-MCP-DIRECTIONS.md`（M1–M19 原始方向）、`2026-12-05-RUST-CORE-DIRECTIONS.md`（core R 编号与依赖）、`2026-12-06-NEXT-ALIGNMENT-GAP.md`（UI 线差距，对照口径）
+- 关联：无在途 change（`mcp-crash-stats`、`mcp-tool-schema-surface`、`mcp-engine-host-parity` 均已归档）；笔记 `archive/2026-12-05-MCP-DIRECTIONS.md`（M1–M19 原始方向）、`archive/2026-12-05-RUST-CORE-DIRECTIONS.md`（core R 编号与依赖）、`2026-12-06-NEXT-ALIGNMENT-GAP.md`（UI 线差距，对照口径）
 - 验收结论：不适用（只做功能盘点与归属划分，不实施）
 
 > 口径：以当前工作树 `master` 代码为事实来源，逐项核对 `mcp/src/tools/` 现有工具、`binding.ts` 已绑符号与 core 导出面；与 2026-12-05 方向笔记有出入处按今日代码复核。无法由代码证实的内容显式标【推测】。
@@ -114,10 +114,10 @@
 
 ## 8 交叉引用
 
-- 原始方向与 M1–M19：`2026-12-05-MCP-DIRECTIONS.md`
-- core 缺口与 R 编号：`2026-12-05-RUST-CORE-DIRECTIONS.md`
+- 原始方向与 M1–M19：`archive/2026-12-05-MCP-DIRECTIONS.md`
+- core 缺口与 R 编号：`archive/2026-12-05-RUST-CORE-DIRECTIONS.md`
 - UI 线对齐差距：`2026-12-06-NEXT-ALIGNMENT-GAP.md`
-- 崩溃类别三层分工与 O1–O9：`2026-12-04-CRASH-KIND-CONTRACT-ALIGNMENT.md`、`2026-12-05-OPEN-ISSUES-OWNERSHIP.md`
+- 崩溃类别三层分工与 O1–O9：`2026-12-04-CRASH-KIND-CONTRACT-ALIGNMENT.md`、`archive/2026-12-05-OPEN-ISSUES-OWNERSHIP.md`
 - 聚合成本探针：`2026-12-03-MCP-CRASH-STATS-PROBE.md`
 - 规范：`openspec/specs/mcp/*`
 - 在途 change：无（`mcp-crash-stats`、`mcp-tool-schema-surface` 均已归档）

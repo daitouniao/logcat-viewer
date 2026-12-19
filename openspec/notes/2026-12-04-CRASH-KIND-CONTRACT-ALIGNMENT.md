@@ -2,7 +2,7 @@
 
 - 状态：**常驻参考**（不随 change 归档；所涉 change 全部归档后仍作为跨宿主对照依据保留）
 - 日期：2026-12-04
-- 关联：change `logcore-paging-crash-kind`（已归档）、`logcore-crash-kind-inheritance`（在途）、`mcp-crash-kinds`（在途）、`mcp-crash-stats`（在途）
+- 关联：change `logcore-paging-crash-kind`（已归档）、`logcore-crash-kind-inheritance`（已归档）、`mcp-crash-kinds`（已归档）、`mcp-crash-stats`（已归档）
 - 验收结论：不适用（本文为事实核查与决策记录，不实施）
 
 > 本文记录代码与规范事实、已拍板决策、以及仍然开放的遗留项。三条线的对外契约互不覆盖。
