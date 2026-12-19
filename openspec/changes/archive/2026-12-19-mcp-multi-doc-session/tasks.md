@@ -52,7 +52,7 @@
 
 ## 9. 合入
 
-- [ ] 9.1 `git merge wt/mcp-multi-doc-session` 合入目标分支 `master`（归档前置；git 写操作需当轮授权）（验证：`git branch --contains` 可见该提交、wt 分支工作树无未提交改动）
+- [x] 9.1 `git merge wt/mcp-multi-doc-session` 合入目标分支 `master`（归档前置；git 写操作需当轮授权）（验证：`git branch --contains` 可见该提交、wt 分支工作树无未提交改动）
 
 ## Workflow follow-up
 
