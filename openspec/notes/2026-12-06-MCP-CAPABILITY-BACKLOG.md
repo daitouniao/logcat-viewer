@@ -27,7 +27,7 @@
 | 工具 | 已具备 | 现状缺口 |
 | --- | --- | --- |
 | `info` | 服务端/协议/契约版本、能力集、传输形态；**引擎运行时（可用性/ABI 版本/引擎版本/dll 路径/加载状态）与缓存目录占用已落地**（`mcp-hygiene-close-schema-info` 2026-12-13） | 无已知缺口 |
-| `list` | 打开/查看驻留文档：docId、path、rowCount、encoding、markedCount、identity、elapsedMs；显式 `encoding`（Utf8/Gbk）入参 + 能力守卫 | 输出缺 descriptor 的 format/columns/loadMode/sourcePath（manager 已取 format 但 `toDocEntry` 丢弃）；身份判断已用 headHash/tailHash（A2 残余仅元信息输出）；显式编码枚举未含 UTF-16 轴；单槽模型，无多文档（C2） |
+| `list` | 打开/查看驻留文档：docId、path、rowCount、encoding、markedCount、identity、elapsedMs；显式 `encoding`（Utf8/Gbk）入参 + 能力守卫；**多档驻留全景 + `active` 标记已立项实施**（change `mcp-multi-doc-session`） | 输出缺 descriptor 的 format/columns/loadMode/sourcePath（manager 已取 format 但 `toDocEntry` 丢弃）；身份判断已用 headHash/tailHash（A2 残余仅元信息输出）；显式编码枚举未含 UTF-16 轴 |
 | `search` | count/resolve 两模式；透传 msg/tags/pids/tids/levels/minutes/crashKinds/markedOnly；anchor 就近定位 | 描述未覆盖 core 已落地的 `timeRange` 时间区间（A1）；大文件扫描进度/取消不可观察（A9） |
 | `rows` | 分页取行、命中计数、行记录崩溃摘要字段；**出参 schema 已显式声明截断字段**（同上 change） | 无已知缺口 |
 | `context` | anchor 前后 ±N 行窗口；**已接 core `logcore_context` 一次读取原语**（能力守卫，不支持时分批回退） | 无已知缺口（截断 schema 随 rows 落地） |
@@ -67,7 +67,7 @@
 | # | 事项 | 阻塞/依赖 | 成本 | 备注 |
 | --- | --- | --- | --- | --- |
 | C1 | 绑定 core 聚合原语替换宿主扫描：`logcore_query_aggregate` / `logcore_query_crashes` 落地后，将 B1 的 crashes/summarize 从宿主全量扫描改为引擎原语，行为契约不变 | **已关闭**：B1 实现时直接采用引擎原语（change `mcp-crash-stats` 已归档），无宿主扫描实现遗留 | 中 | 已随 B1 落地，无后续项 |
-| C2 | 多文档会话：`list` 可持多文档、`doc` 参数切换，配 A5 `close` | 无 core 阻塞（MCP 会话模型改造） | 中 | AI 对比两份日志（回归前后、两次崩溃）；当前单槽，开新文档即关旧槽 |
+| C2 | 多文档会话：`list` 可持多文档、`doc` 参数切换，配 A5 `close` | 无 core 阻塞（MCP 会话模型改造） | 中 | **已立项实施**（change `mcp-multi-doc-session`）：多档驻留 + 活跃文档 + LRU 淘汰（`maxResidentDocs` 缺省 4）+ `close` 按标识关闭；AI 对比两份日志（回归前后、两次崩溃） |
 | C3 | 导出形态接入：CSV/JSON、列选择、可选 gzip | **core 已就绪**（`logcore-export-formats` 2026-12-06 归档，`logcore_query_export_with_options` 已导出）；MCP 未绑 | 中 | 当前最高杠杆项：绑新符号（可选 + 能力守卫）+ export 入参/描述扩展；采集查询导出仍被 core 拒绝 |
 | C4 | 文件变更检测 / 重载：外部追加后刷新驻留文档 | core R10（文件源增量追加 ABI） | 大 | 现文件源恒 `ReloadOnly`，外部追加只能整份重开 |
 | C5 | UTF-16 编码日志读取 | **core 已就绪**（`logcore-utf16-encoding` + `logcore-encoding-detection` 归档） | 小 | 自动判定路径应已透传可用【待探针实测】；残余 = `list` 显式编码枚举与描述补 UTF-16 轴 |
@@ -87,7 +87,8 @@
 
 > 写法：原因 / 方案 / 偏向。未获明确回复前保持现状。
 
-**Q1 多文档是否进 MCP 路线**
+**Q1 多文档是否进 MCP 路线 —— 已关闭（2026-12-19）**
+- 结论：采用方案乙（立项多文档会话），change `mcp-multi-doc-session` 已立项实施，C2 随之从「待产品立项」移出。原分析保留备查：
 - 原因：当前单槽模型，AI 想对比两份日志只能先后打开、后者挤掉前者；多文档需改写会话管理与工具 `doc` 语义。
 - 方案：甲 维持单文档，对比场景由调用方分两次调用；乙 立项多文档会话（C2 + A5）；丙 暂挂 BACKLOG，按真实反馈再定。
 - 偏向：丙，先观察 AI 客户端是否真有并排对比需求。
@@ -107,7 +108,7 @@
 
 1. **C3 导出形态接入 + A1 timeRange 描述**：core 已就绪、最高杠杆，可打包一个 change。
 2. **A 批卫生项**：A13 → A6/A7（错误与描述残余）→ A2/A3（元信息与截断声明）→ A5/A8（close 与 health）→ A4/A9/A10 → A11/A12；C5 UTF-16 枚举/描述补轴可并入 A 批。
-3. **C 批 core 联动**：C4 依赖 R10；C2/C7/C8 待产品立项。
+3. **C 批 core 联动**：C4 依赖 R10；C2 已立项实施（change `mcp-multi-doc-session`）；C7/C8 待产品立项。
 
 **关键依赖**：A 类均无 core 阻塞；C3/C5 的 core 前置已解除；C4 依赖 R10；C8 依赖聚类原语。
 

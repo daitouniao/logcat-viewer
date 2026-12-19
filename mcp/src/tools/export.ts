@@ -27,8 +27,8 @@ export type ExportOutput = z.infer<typeof exportOutputSchema>;
 
 export const exportInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /** 导出目标文件：必填，绝对路径由引擎受理守卫校验（design D4：宿主不预校验）。 */
     path: z
       .string()
@@ -74,8 +74,10 @@ export const exportToolTitle = 'Export log rows to a file';
 
 export const exportToolDescription =
   'Export log rows from the open document to a plain-text file. The optional "doc" names ' +
-  'the document to export — it defaults to the currently open document, and an identifier ' +
-  'that matches no open document fails with TOOL_DOC_NOT_FOUND. Each row is written as its ' +
+  'the document to export — it defaults to the active document (the one opened most ' +
+  'recently in this session; several documents can stay resident and are listed by ' +
+  '"list"), and an identifier that matches no resident document (closed, evicted, or never ' +
+  'opened) fails with TOOL_DOC_NOT_FOUND. Each row is written as its ' +
   'raw record text followed by a newline, in ascending document order — byte-identical to ' +
   'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
@@ -136,10 +138,6 @@ export function createExportTool(manager: DocumentManager): {
     outputSchema: withErrorEnvelope(exportOutputSchema),
     async handle(args, ctx) {
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      const resident = manager.current();
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const openCtx: OpenContext = { signal: ctx.signal };
       const result = await manager.export(
@@ -151,6 +149,7 @@ export function createExportTool(manager: DocumentManager): {
           columns: args['columns'] as string[] | undefined,
           gzip: typeof args['gzip'] === 'boolean' ? args['gzip'] : undefined,
         },
+        docId,
         openCtx,
       );
       return {

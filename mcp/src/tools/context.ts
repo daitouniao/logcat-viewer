@@ -24,8 +24,8 @@ export type ContextOutput = z.infer<typeof contextOutputSchema>;
 
 export const contextInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档（与 rows / search 一致）。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档；与 rows / search 一致）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /** 锚点行号（1 基，必填，必须不大于文档总行数）。 */
     anchor: z
       .number()
@@ -55,8 +55,10 @@ export const contextToolTitle = 'Read surrounding rows of an anchor line';
 
 export const contextToolDescription =
   'Read the surrounding lines of a specific row (context window) from the open document. ' +
-  'The optional "doc" names the document to read — it defaults to the currently open ' +
-  'document, and an identifier that matches no open document fails with TOOL_DOC_NOT_FOUND. ' +
+  'The optional "doc" names the document to read — it defaults to the active document ' +
+  '(the one opened most recently in this session; several documents can stay resident and ' +
+  'are listed by "list"), and an identifier that matches no resident document (closed, ' +
+  'evicted, or never opened) fails with TOOL_DOC_NOT_FOUND. ' +
   '"anchor" is the required 1-based line number at the center of the window (must not exceed ' +
   'the total row count). "before"/"after" set how many rows to include on each side of the ' +
   'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +
@@ -98,14 +100,10 @@ export function createContextTool(manager: DocumentManager): {
       const before = typeof args['before'] === 'number' ? args['before'] : DEFAULT_CONTEXT_ROWS;
       const after = typeof args['after'] === 'number' ? args['after'] : DEFAULT_CONTEXT_ROWS;
 
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const openCtx: OpenContext = { signal: ctx.signal };
-      const result = await manager.window({ anchor, before, after }, openCtx);
+      const result = await manager.window({ anchor, before, after }, docId, openCtx);
       return {
         rows: result.rows.map(truncateRow) as ContextOutput['rows'],
         anchor: result.anchor,

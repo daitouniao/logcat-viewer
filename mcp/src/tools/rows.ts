@@ -81,8 +81,8 @@ export type RowsOutput = z.infer<typeof rowsOutputSchema>;
 
 export const rowsInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /** 起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法。与 end 互斥。 */
     start: z
       .number()
@@ -128,8 +128,10 @@ export const rowsToolTitle = 'Read log rows with paging';
 
 export const rowsToolDescription =
   'Read rows from the open document with paging. The optional "doc" names the document to ' +
-  'read — it defaults to the currently open document, and an identifier that matches no ' +
-  'open document fails with TOOL_DOC_NOT_FOUND. Forward paging: "start" (1-based line ' +
+  'read — it defaults to the active document (the one opened most recently in this ' +
+  'session; several documents can stay resident and are listed by "list"), and an ' +
+  'identifier that matches no resident document (closed, evicted, or never opened) fails ' +
+  'with TOOL_DOC_NOT_FOUND. Forward paging: "start" (1-based line ' +
   'number; negative counts from the end, e.g. -50 reads the last 50 rows; 0 is invalid). ' +
   'Backward paging: "end" (exclusive 1-based line number; mutually exclusive with "start") ' +
   'returns the page of rows immediately before that line, in ascending order — useful for ' +
@@ -237,16 +239,12 @@ export function createRowsTool(manager: DocumentManager): {
         );
       }
 
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const count = typeof args['count'] === 'number' ? args['count'] : 500;
       const openCtx: OpenContext = { signal: ctx.signal };
 
-      const result = await manager.rows({ start, end, count, filter }, openCtx);
+      const result = await manager.rows({ start, end, count, filter }, docId, openCtx);
       return {
         rows: result.rows.map(truncateRow) as RowsOutput['rows'],
         start: result.start,

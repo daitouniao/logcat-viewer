@@ -14,6 +14,7 @@ import { after, describe, it } from 'node:test';
 import {
   DEFAULT_DIR_LIMIT_BYTES,
   DEFAULT_ENTRY_LIMIT_BYTES,
+  DEFAULT_MAX_RESIDENT_DOCS,
   readConfig,
 } from '../src/logcore/config.js';
 import {
@@ -175,6 +176,29 @@ describe('config file', () => {
   it('默认上限取既定值', () => {
     assert.equal(DEFAULT_ENTRY_LIMIT_BYTES, 1 << 30);
     assert.equal(DEFAULT_DIR_LIMIT_BYTES, 1 << 30);
+    assert.equal(DEFAULT_MAX_RESIDENT_DOCS, 4, '驻留文档数缺省上限');
+  });
+
+  it('maxResidentDocs：合法值采纳，0 / 负数 / 非整数回落并记诊断', () => {
+    const accepted = tempRoot('mcp-cfg-docs-valid-');
+    writeFileSync(path.join(accepted, 'config.json'), JSON.stringify({ maxResidentDocs: 2 }), 'utf8');
+    const ok = readConfig(accepted);
+    assert.equal(ok.config.maxResidentDocs, 2, '合法正整数照常采用');
+    assert.deepEqual(ok.diagnostics, []);
+
+    for (const invalid of [0, -1, 2.5, '3']) {
+      const deploy = tempRoot('mcp-cfg-docs-invalid-');
+      writeFileSync(
+        path.join(deploy, 'config.json'),
+        JSON.stringify({ maxResidentDocs: invalid, entryLimitBytes: 512 }),
+        'utf8',
+      );
+      const result = readConfig(deploy);
+      assert.equal(result.config.maxResidentDocs, undefined, `${String(invalid)} 不采用`);
+      assert.equal(result.config.entryLimitBytes, 512, '非法字段不牵连同文件其它字段');
+      assert.equal(result.diagnostics.length, 1);
+      assert.match(result.diagnostics[0] ?? '', /maxResidentDocs/);
+    }
   });
 });
 

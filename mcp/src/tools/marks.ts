@@ -22,8 +22,8 @@ export type MarksOutput = z.infer<typeof marksOutputSchema>;
 
 export const marksInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /** 动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor。 */
     action: z
       .enum(['mark', 'unmark', 'clear', 'next', 'prev'])
@@ -47,8 +47,9 @@ export const marksToolDescription =
   '("action": "next"/"prev" — the smallest mark greater than "anchor" or the largest ' +
   'mark smaller than it; navigation is strictly exclusive, the anchor itself is never ' +
   'returned). The optional "doc" names the document whose mark set is addressed — it ' +
-  'defaults to the currently open document, and an identifier that matches no open ' +
-  'document fails with TOOL_DOC_NOT_FOUND. Navigation always operates on the CURRENT mark set (marks restored at ' +
+  'defaults to the active document (the one opened most recently in this session; several ' +
+  'documents can stay resident and are listed by "list"), and an identifier that matches no ' +
+  'resident document (closed, evicted, or never opened) fails with TOOL_DOC_NOT_FOUND. Navigation always operates on the CURRENT mark set (marks restored at ' +
   'open plus any marks written in this session); without "anchor", "next" returns the ' +
   'first mark and "prev" returns the last one. Writes only affect the mark set — the ' +
   'log file itself is never modified; each result carries "markedCount" (total marks ' +
@@ -78,11 +79,7 @@ export function createMarksTool(manager: DocumentManager): {
     async handle(args, ctx) {
       const action = args['action'] as 'mark' | 'unmark' | 'clear' | 'next' | 'prev';
       const openCtx: OpenContext = { signal: ctx.signal };
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       if (action === 'mark' || action === 'unmark') {
         const row = args['row'];
@@ -101,18 +98,18 @@ export function createMarksTool(manager: DocumentManager): {
         if (row > MAX_ENGINE_ROW) {
           throw new ToolError(ToolErrorCode.Failed, 'row is out of range for the log engine');
         }
-        const result = await manager.marksWrite(action, { row: row - 1 }, openCtx);
+        const result = await manager.marksWrite(action, { row: row - 1 }, docId, openCtx);
         return { action, row: null, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
       }
 
       if (action === 'clear') {
-        const result = await manager.marksWrite('clearMarks', {}, openCtx);
+        const result = await manager.marksWrite('clearMarks', {}, docId, openCtx);
         return { action, row: null, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
       }
 
       // 导航：next / prev。
       const anchor = typeof args['anchor'] === 'number' ? args['anchor'] : undefined;
-      const result = await manager.marksNavigate(action, { anchor }, openCtx);
+      const result = await manager.marksNavigate(action, { anchor }, docId, openCtx);
       return { action, row: result.row, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
     },
   };

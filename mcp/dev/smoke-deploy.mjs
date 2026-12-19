@@ -1,6 +1,6 @@
 /**
- * 部署副本冒烟（一次性脚本，不入库）：断言部署副本的两个新工具在位、
- * 描述文案在位，且能用部署副本的引擎产物真实取一次崩溃清单与分布。
+ * 部署副本冒烟（一次性脚本，不入库）：断言部署副本的工具清单、关键描述文案
+ * 与多文档会话语义在位，且能用部署副本的引擎产物真实取一次崩溃清单与分布。
  *
  * 用法：node mcp/dev/smoke-deploy.mjs <部署目录>
  */
@@ -24,6 +24,9 @@ writeFileSync(
   ].join('\n') + '\n',
   'utf8',
 );
+// 第二份夹具：多文档会话冒烟（两档并存、按标识取档、按标识关闭）。
+const secondPath = path.join(fixtureDir, 'smoke-second.log');
+writeFileSync(secondPath, '12-01 10:00:00.000  1301  1301 I Second: only in second\n', 'utf8');
 
 const child = spawn(process.execPath, [entry], {
   stdio: ['pipe', 'pipe', 'pipe'],
@@ -83,8 +86,25 @@ try {
 
   const listed = await send('tools/list', {});
   const tools = (listed.result?.tools ?? []).map((tool) => tool.name);
-  check('工具清单含 crashes 与 summarize', tools.includes('crashes') && tools.includes('summarize'), tools.join(','));
-  check('工具总数为 9', tools.length === 9, `实际 ${tools.length}`);
+  const expectedTools = [
+    'close',
+    'context',
+    'crashes',
+    'export',
+    'info',
+    'list',
+    'marks',
+    'rgsearch',
+    'rows',
+    'search',
+    'summarize',
+  ];
+  check(
+    '工具清单齐全',
+    expectedTools.every((name) => tools.includes(name)),
+    `实际 ${tools.join(',')}`,
+  );
+  check('工具清单无多余项', tools.length === expectedTools.length, `实际 ${tools.length}`);
 
   const crashesTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'crashes');
   const summarizeTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'summarize');
@@ -113,6 +133,79 @@ try {
   check('summarize 调用成功', summarize.result?.isError !== true, JSON.stringify(summarizeContent));
   const sum = (summarizeContent.items ?? []).reduce((total, item) => total + item.count, 0);
   check('summarize 计数之和等于命中总数', sum === summarizeContent.hitCount, `${sum} vs ${summarizeContent.hitCount}`);
+
+  // ── 多文档会话（change mcp-multi-doc-session）──
+  const listTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'list');
+  const closeTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'close');
+  check(
+    'list 描述披露多档驻留、活跃标记与淘汰口径',
+    /most recently opened document comes first/.test(listTool?.description ?? '') &&
+      /"active": true/.test(listTool?.description ?? '') &&
+      /maxResidentDocs/.test(listTool?.description ?? '') &&
+      /evicted/.test(listTool?.description ?? ''),
+  );
+  check(
+    'close 描述披露按标识关闭与活跃文档口径',
+    /optional "doc"/.test(closeTool?.description ?? '') &&
+      /active document/.test(closeTool?.description ?? ''),
+  );
+  check(
+    'close 入参声明可选 doc',
+    closeTool?.inputSchema?.properties?.doc?.type === 'string' &&
+      !(closeTool?.inputSchema?.required ?? []).includes('doc'),
+  );
+  check(
+    'list 出参每条声明 active',
+    (function () {
+      const item = listTool?.outputSchema?.anyOf?.find((branch) => branch.properties && !('error' in branch.properties))
+        ?.properties?.docs?.items;
+      return item?.properties?.active?.type === 'boolean';
+    })(),
+  );
+
+  const openedSecond = await send('tools/call', { name: 'list', arguments: { path: secondPath } });
+  const secondDocs = openedSecond.result?.structuredContent?.docs ?? [];
+  check('打开第二份文档后两档并存', secondDocs.length === 2, `实际 ${secondDocs.length}`);
+  check(
+    '最近打开在前且活跃标记唯一',
+    secondDocs[0]?.path === secondPath &&
+      secondDocs[0]?.active === true &&
+      secondDocs[1]?.active === false,
+    JSON.stringify(secondDocs.map((doc) => [doc.path, doc.active])),
+  );
+  const firstDocId = secondDocs[1]?.docId;
+  const secondDocId = secondDocs[0]?.docId;
+
+  const rowsFirst = await send('tools/call', { name: 'rows', arguments: { doc: firstDocId, count: 1 } });
+  const firstText = rowsFirst.result?.structuredContent?.rows?.[0]?.text ?? '';
+  check(
+    '按第一档标识取到第一份内容',
+    rowsFirst.result?.isError !== true && !/only in second/.test(String(firstText)),
+    String(firstText),
+  );
+  const rowsSecond = await send('tools/call', { name: 'rows', arguments: { doc: secondDocId, count: 1 } });
+  const secondText = rowsSecond.result?.structuredContent?.rows?.[0]?.text ?? '';
+  check(
+    '按第二档标识取到第二份内容',
+    rowsSecond.result?.isError !== true && /only in second/.test(String(secondText)),
+    String(secondText),
+  );
+
+  const closed = await send('tools/call', { name: 'close', arguments: { doc: firstDocId } });
+  check('按标识关闭第一档成功', closed.result?.structuredContent?.closed === true, JSON.stringify(closed.result ?? {}));
+  const rowsClosed = await send('tools/call', { name: 'rows', arguments: { doc: firstDocId, count: 1 } });
+  check(
+    '被关闭标识返回 TOOL_DOC_NOT_FOUND',
+    rowsClosed.result?.structuredContent?.error?.code === 'TOOL_DOC_NOT_FOUND',
+    JSON.stringify(rowsClosed.result?.structuredContent ?? {}),
+  );
+  const rowsRemaining = await send('tools/call', { name: 'rows', arguments: { count: 1 } });
+  check(
+    '另一档继续可用（缺省作用于活跃文档）',
+    rowsRemaining.result?.isError !== true &&
+      /only in second/.test(String(rowsRemaining.result?.structuredContent?.rows?.[0]?.text ?? '')),
+    JSON.stringify(rowsRemaining.result?.structuredContent ?? {}),
+  );
 } finally {
   child.kill();
   rmSync(fixtureDir, { recursive: true, force: true });

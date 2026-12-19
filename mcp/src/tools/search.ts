@@ -24,8 +24,8 @@ export const logFilterSchema = z.record(z.string(), z.unknown());
 
 export const searchInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档（design D7）。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /**
      * 结果形态：count 返回命中总数，resolve 返回定位行号；缺省 count
      * （与工具描述一致，handler 的默认逻辑承接省略场景）。
@@ -58,8 +58,10 @@ export const searchToolDescription =
   'message body column ONLY — text that appears only in a log tag (e.g. searching a ' +
   'tag name like "hwcomposer" with "msg") yields 0 hits; search tags with the "tags" ' +
   'condition instead. The optional "doc" names the ' +
-  'document to query — it defaults to the currently open document, and an identifier that ' +
-  'matches no open document fails with TOOL_DOC_NOT_FOUND. The "query" object is passed ' +
+  'document to query — it defaults to the active document (the one opened most recently ' +
+  'in this session; several documents can stay resident and are listed by "list"), and an ' +
+  'identifier that matches no resident document (closed, evicted, or never opened) fails ' +
+  'with TOOL_DOC_NOT_FOUND. The "query" object is passed ' +
   'through to the log engine unchanged and is column-keyed; columns intersect. Supported ' +
   'conditions: "msg" — {"values":[...],"mode":"substring"|"regex","op":"and"|"or",' +
   '"case":bool,"exclude":bool} (mode defaults to substring; regex uses Rust regex syntax, ' +
@@ -137,16 +139,12 @@ export function createSearchTool(manager: DocumentManager): {
       }
 
       const openCtx: OpenContext = { signal: ctx.signal };
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const mode = args['mode'] === 'resolve' ? 'resolve' : 'count';
       if (mode === 'resolve') {
         const anchor = typeof args['anchor'] === 'number' ? args['anchor'] : undefined;
-        const result = await manager.resolve(query, anchor, openCtx);
+        const result = await manager.resolve(query, anchor, docId, openCtx);
         return {
           count: result.count,
           row: result.row,
@@ -155,7 +153,7 @@ export function createSearchTool(manager: DocumentManager): {
         };
       }
 
-      const result = await manager.count(query, openCtx);
+      const result = await manager.count(query, docId, openCtx);
       return {
         count: result.count,
         scannedRows: result.scannedRows,

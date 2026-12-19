@@ -1,9 +1,9 @@
 /**
  * 崩溃事件清单工具（mcp/analysis；design D2/D4/D9/D11）。
  *
- * 答「崩了什么」：返回当前驻留文档的崩溃事件清单、按「类别 × 异常类型 × 包名」
- * 分组的计数与崩溃总数。数据取自引擎分析原语（`query_crashes`），宿主不做
- * 全量扫描（design D1）。
+ * 答「崩了什么」：返回请求作用文档（`doc` 缺省为活跃文档）的崩溃事件清单、
+ * 按「类别 × 异常类型 × 包名」分组的计数与崩溃总数。数据取自引擎分析原语
+ * （`query_crashes`），宿主不做全量扫描（design D1）。
  */
 import { z } from 'zod';
 
@@ -52,8 +52,8 @@ export type CrashesOutput = z.infer<typeof crashesOutputSchema>;
 
 export const crashesInputSchema = z
   .object({
-    /** 文档标识；缺省作用于当前驻留文档。 */
-    doc: z.string().optional().describe('文档标识；缺省作用于当前驻留文档'),
+    /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
+    doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
     /**
      * 崩溃类别筛选（命名枚举）：java / native / anr / tombstone / unknown；
      * 缺省返回全部类别。
@@ -84,8 +84,10 @@ export const crashesToolDescription =
   'grouped by kind x exception type x package name (the grouping counts ' +
   'cover every matching crash event, so they do not change when the list ' +
   'is truncated). The optional "doc" names the document to inspect — it ' +
-  'defaults to the currently open document, and an identifier that matches ' +
-  'no open document fails with TOOL_DOC_NOT_FOUND. The optional "kind" ' +
+  'defaults to the active document (the one opened most recently in this session; ' +
+  'several documents can stay resident and are listed by "list"), and an identifier that ' +
+  'matches no resident document (closed, evicted, or never opened) fails with ' +
+  'TOOL_DOC_NOT_FOUND. The optional "kind" ' +
   'filters by crash kind, given by name: "java", "native", "anr", ' +
   '"tombstone", or "unknown" for a kind the engine does not cover — the ' +
   'same named values the "rows" tool reports for crash rows; a kind that ' +
@@ -112,17 +114,13 @@ export function createCrashesTool(manager: DocumentManager): {
     inputSchema: crashesInputSchema,
     outputSchema: withErrorEnvelope(crashesOutputSchema),
     async handle(args, ctx) {
-      const resident = manager.current();
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
-      if (docId !== undefined && (resident === null || resident.docId !== docId)) {
-        throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
-      }
 
       const kind = typeof args['kind'] === 'string' ? args['kind'] : undefined;
       const limit = typeof args['limit'] === 'number' ? args['limit'] : 500;
       const openCtx: OpenContext = { signal: ctx.signal };
 
-      const result = await manager.crashes({ kind, limit }, openCtx);
+      const result = await manager.crashes({ kind, limit }, docId, openCtx);
       return {
         crashes: result.items,
         total: result.total,

@@ -1,10 +1,13 @@
 /**
- * 会话文档管理器（design D3/D4/D7）。
+ * 会话文档管理器（design D1–D4、D8）。
  *
- * v0 单文档模型：打开新路径先建后切（失败保留驻留文档）；文档标识
- * `doc-<n>` 会话内自增；源文件变化在下次查询前重建（保留原文档标识）。
- * 打开过程可干预：进度经回调上报（调用方再按进度令牌转发），取消经
- * AbortSignal 传播到引擎。
+ * 多文档会话：驻留文档表（docId → 文档）+ 活跃指针 + 单调序号。打开新路径
+ * 先建后入表（失败不改变会话状态），条目超上限时按「最久未被使用」淘汰，
+ * 永不淘汰刚加入者；`doc` 缺省作用于活跃文档（最近一次成功打开的文档），
+ * 显式引用只推进使用序、不改变活跃。文档标识 `doc-<n>` 会话内自增且不复用
+ * ——失效标识必然报 TOOL_DOC_NOT_FOUND。源文件变化在下次查询前重建目标文档
+ * （保留原标识与打开序）。打开过程可干预：进度经回调上报（调用方再按进度
+ * 令牌转发），取消经 AbortSignal 传播到引擎。
  */
 import { stat as statPath } from 'node:fs/promises';
 
@@ -12,6 +15,7 @@ import { ToolErrorCode } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { MAX_PAGE_ROWS } from '../tools/rows.js';
 import { CRASH_KIND_UNKNOWN, crashKindName } from '../logcore/crash-kind.js';
+import { DEFAULT_MAX_RESIDENT_DOCS } from '../logcore/config.js';
 import {
   presentCrashes,
   presentDistribution,
@@ -45,6 +49,8 @@ export interface DocMeta {
   path: string;
   rowCount: number;
   encoding: string;
+  /** 是否为会话的活跃文档（`doc` 缺省时各文档访问工具作用的文档）；会话内恰一条为真。 */
+  active: boolean;
   /** 文档打开时从侧车恢复的标记行数（无恢复标记为 0）。 */
   markedCount: number;
   identity: DocIdentity | null;
@@ -88,6 +94,10 @@ interface ResidentDoc {
   identity: DocIdentity | null;
   /** 描述符渠道轴：Local / FileProxy / DeviceStream（代理文档不按本地戳判新鲜度）。 */
   channel: string;
+  /** 打开序号：最近打开在前排序用（重建保留原值）。 */
+  openedSeq: number;
+  /** 使用序号：打开或被显式标识引用时推进，LRU 淘汰按它取最小。 */
+  usedSeq: number;
 }
 
 export interface OpenContext {
@@ -186,9 +196,14 @@ function sleep(ms: number): Promise<void> {
 }
 
 export class DocumentManager {
-  private resident: ResidentDoc | null = null;
+  /** 驻留文档表（docId → 文档）；docId 单调递增且不复用。 */
+  private readonly docs = new Map<string, ResidentDoc>();
+  /** 活跃文档标识：最近一次成功打开的文档；无驻留文档时为 null。 */
+  private activeDocId: string | null = null;
   private nextDocNumber = 1;
-  /** 打开互斥：并发打开/重建请求排队，杜绝双打开竞态（design D8）。 */
+  /** 单调序号：打开与显式标识引用都推进（打开序取打开时的值，使用序取最近一次引用）。 */
+  private nextSeq = 1;
+  /** 打开互斥：并发打开/重建/关闭请求排队，杜绝双打开竞态（design D8）。 */
   private openQueue: Promise<unknown> = Promise.resolve();
   /** 启动维护：同进程至多执行一次（design D4）。 */
   private maintainPromise: Promise<void> | null = null;
@@ -201,44 +216,107 @@ export class DocumentManager {
     private readonly maintainLimits: MaintainLimits = {},
     /** 文件代理配置提供者：每次打开读取（不缓存）；测试缺省关闭。 */
     private readonly fileProxyProvider: () => FileProxySettings = () => OFF_FILE_PROXY,
+    /** 会话同时驻留文档数上限（配置文件 maxResidentDocs 覆盖）。 */
+    private readonly maxResidentDocs: number = DEFAULT_MAX_RESIDENT_DOCS,
   ) {}
 
-  /** 当前驻留文档元信息；无驻留返回 null。 */
-  current(): DocMeta | null {
-    const doc = this.resident;
-    if (doc === null) return null;
-    return this.metaOf(doc);
+  /** 会话内全部驻留文档的元信息（最近打开在前；每条带活跃标记）。 */
+  list(): DocMeta[] {
+    return Array.from(this.docs.values())
+      .sort((left, right) => right.openedSeq - left.openedSeq)
+      .map((doc) => this.metaOf(doc));
   }
 
   /**
-   * 主动关闭驻留文档（close 工具编排，design D1）：入打开互斥队列串行——
-   * 装载进行中调用时排队到装载完成后执行，不取消进行中的打开；无驻留文档
-   * 幂等返回「未释放」。引擎不卸载（懒加载语义不受影响），服务端继续可用。
+   * 解析请求作用的驻留文档（design D4）：省略标识取活跃文档，显式标识推进
+   * 使用序（「被使用」= 被打开或被任一文档访问工具引用）。无驻留文档或标识
+   * 未命中（含已关闭、已淘汰）抛 TOOL_DOC_NOT_FOUND——错误码与文案只从这一条
+   * 路径出口，工具层不再各自比对。
+   */
+  private resolveResident(docId?: string): ResidentDoc {
+    if (docId === undefined) {
+      const active = this.activeDocId === null ? undefined : this.docs.get(this.activeDocId);
+      if (active === undefined) {
+        throw new ToolError(ToolErrorCode.DocNotFound, 'No document is open in this session');
+      }
+      return active;
+    }
+    const doc = this.docs.get(docId);
+    if (doc === undefined) {
+      throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+    }
+    doc.usedSeq = this.nextSeq++;
+    return doc;
+  }
+
+  /**
+   * 主动关闭驻留文档（close 工具编排，design D6）：入打开互斥队列串行——
+   * 装载进行中调用时排队到装载完成后执行，不取消进行中的打开。
+   *
+   * 携带标识只关该文档、其余保留；省略则关活跃文档。无驻留文档且未携带标识
+   * 时幂等返回「未释放」；携带的标识不存在（含排队期间被关闭或淘汰）抛
+   * TOOL_DOC_NOT_FOUND。引擎不卸载（懒加载语义不受影响），服务端继续可用。
    * 引擎 close 内标记侧车同步落盘（best-effort，失败无宿主可见结果）。
    */
-  async closeResident(): Promise<{ closed: boolean }> {
-    const task = this.openQueue.then(() => this.closeInner());
+  async closeResident(docId?: string): Promise<{ closed: boolean }> {
+    const task = this.openQueue.then(() => this.closeInner(docId));
     this.openQueue = task.catch(() => undefined);
     return task;
   }
 
-  private async closeInner(): Promise<{ closed: boolean }> {
-    const doc = this.resident;
-    this.resident = null;
-    if (doc === null) return { closed: false };
+  private async closeInner(docId?: string): Promise<{ closed: boolean }> {
+    if (docId === undefined) {
+      const active = this.activeDocId === null ? undefined : this.docs.get(this.activeDocId);
+      if (active === undefined) return { closed: false };
+      return this.release(active);
+    }
+    const doc = this.docs.get(docId);
+    if (doc === undefined) {
+      throw new ToolError(ToolErrorCode.DocNotFound, `No open document matches doc id: ${docId}`);
+    }
+    return this.release(doc);
+  }
+
+  /** 移出文档表并释放引擎句柄（主动关闭与淘汰共用同一释放口径）。 */
+  private async release(doc: ResidentDoc): Promise<{ closed: true }> {
+    this.docs.delete(doc.docId);
+    if (this.activeDocId === doc.docId) this.selectActive();
     await this.engine.call('closeAndFree', { slot: doc.slot }).catch(() => undefined);
     return { closed: true };
   }
 
+  /** 活跃指针切到剩余文档中最近打开者；无剩余文档时清空。 */
+  private selectActive(): void {
+    let latest: ResidentDoc | null = null;
+    for (const doc of this.docs.values()) {
+      if (latest === null || doc.openedSeq > latest.openedSeq) latest = doc;
+    }
+    this.activeDocId = latest === null ? null : latest.docId;
+  }
+
   /** 打开（或复用/重建）文档并返回元信息；打开互斥下串行执行。 */
   async open(path: string, ctx: OpenContext = {}): Promise<DocMeta> {
-    const task = this.openQueue.then(() => this.openInner(path, ctx));
+    const task = this.openQueue.then(() => this.openForCaller(path, ctx));
     this.openQueue = task.catch(() => undefined);
     return task;
   }
 
-  private async openInner(path: string, ctx: OpenContext): Promise<DocMeta> {
+  private async openForCaller(path: string, ctx: OpenContext): Promise<DocMeta> {
     const started = Date.now();
+    const doc = await this.openInner(path, ctx);
+    return { ...this.metaOf(doc), elapsedMs: Date.now() - started };
+  }
+
+  /**
+   * 打开主体。`target` 缺省 = 调用方打开：成功后该文档成为活跃文档并推进
+   * 打开序与使用序，条目超上限时淘汰最久未被使用者。`target` 显式给出 =
+   * 查询触发的新鲜度重建：只重建该文档、保留标识与打开序，不改活跃指针。
+   */
+  private async openInner(
+    path: string,
+    ctx: OpenContext,
+    target?: ResidentDoc,
+  ): Promise<ResidentDoc> {
     // 文件代理配置每次打开读取（不缓存）：关闭保留既有快速失败；
     // 开启跳过预 stat；自动在 stat 失败时仍下发引擎（design D11）。
     const fileProxy = this.fileProxyProvider();
@@ -248,61 +326,98 @@ export class DocumentManager {
     } else if (fileProxy.mode === 'auto') {
       stat = await this.statFile(path, ctx).catch(() => null);
     }
-    const doc = this.resident;
+    // 复用/重建的对象：调用方打开按路径找；查询重建按标识找（入队前已校验在表内）。
+    const existing = target ?? this.docByPath(path);
 
     if (
-      doc !== null &&
-      doc.path === path &&
+      existing !== undefined &&
       stat !== null &&
-      doc.channel !== 'FileProxy' &&
-      this.sameIdentity(doc.identity, stat) &&
-      doc.encodingOverride === ctx.encoding
+      existing.channel !== 'FileProxy' &&
+      this.sameIdentity(existing.identity, stat) &&
+      existing.encodingOverride === ctx.encoding
     ) {
-      return this.metaOf(doc);
+      if (target === undefined) {
+        // 复用同路径同样算「打开成功」：置为活跃并推进打开序与使用序
+        // （spec「活跃标记随打开切换」：复用打开后该档排到最前）。
+        this.activeDocId = existing.docId;
+        const reused = this.nextSeq++;
+        existing.openedSeq = reused;
+        existing.usedSeq = reused;
+      }
+      return existing;
     }
 
-    // 先建后切：新文档完整建立才释放旧文档（spec 原子切换语义）。
-    // 同路径重建（新鲜度触发）保留原文档标识（design D8）。
-    const isRebuild = doc !== null && doc.path === path;
-    const newDoc = await this.buildDoc(
-      path,
-      stat,
-      fileProxy,
-      ctx,
-      isRebuild ? doc.docId : undefined,
-    );
-    const oldDoc = this.resident;
-    this.resident = newDoc;
-    if (oldDoc !== null && oldDoc.slot !== newDoc.slot) {
-      await this.engine.call('closeAndFree', { slot: oldDoc.slot }).catch(() => undefined);
+    // 先建后入表：新文档完整建立才动会话状态（打开失败不淘汰任何档、不改活跃）。
+    const newDoc = await this.buildDoc(path, stat, fileProxy, ctx, existing?.docId);
+    if (existing !== undefined) {
+      this.docs.delete(existing.docId);
+      // 重建保留打开序（会话内的打开先后不因重建漂移）。
+      newDoc.openedSeq = existing.openedSeq;
+      newDoc.usedSeq = this.nextSeq++;
+    } else {
+      const opened = this.nextSeq++;
+      newDoc.openedSeq = opened;
+      newDoc.usedSeq = opened;
     }
-    return { ...this.metaOf(newDoc), elapsedMs: Date.now() - started };
+    this.docs.set(newDoc.docId, newDoc);
+    if (target === undefined) this.activeDocId = newDoc.docId;
+    await this.evictOverflow(newDoc.docId);
+    return newDoc;
   }
 
   /**
-   * 确保驻留文档可用：源文件在打开后被改写则重建（保留文档标识）。
-   * 查询触发重建视同打开，复用进度与取消语义（design D8）。
+   * 淘汰最久未被使用的驻留文档直至回到上限（永不淘汰刚加入者）。
+   * 淘汰静默完成：释放失败只影响句柄回收，不让打开请求失败。
    */
-  private async ensureFresh(ctx: OpenContext): Promise<ResidentDoc> {
-    const doc = this.resident;
-    if (doc === null) {
-      throw new ToolError(ToolErrorCode.DocNotFound, 'No document is open in this session');
+  private async evictOverflow(keepDocId: string): Promise<void> {
+    while (this.docs.size > this.maxResidentDocs) {
+      let victim: ResidentDoc | null = null;
+      for (const doc of this.docs.values()) {
+        if (doc.docId === keepDocId) continue;
+        if (victim === null || doc.usedSeq < victim.usedSeq) victim = doc;
+      }
+      if (victim === null) return;
+      await this.release(victim);
     }
+  }
+
+  private docByPath(path: string): ResidentDoc | undefined {
+    for (const doc of this.docs.values()) {
+      if (doc.path === path) return doc;
+    }
+    return undefined;
+  }
+
+  /**
+   * 确保解析出的文档可用：源文件在打开后被改写则重建该文档（保留标识与
+   * 打开序、其余文档与活跃指针不受影响）。查询触发重建视同打开，复用进度
+   * 与取消语义（design D8）。
+   */
+  private async ensureFresh(doc: ResidentDoc, ctx: OpenContext): Promise<ResidentDoc> {
     // 代理文档 identity 为空（本地不可读 / 本地戳不代表远端），查询直接复用已建立文档；
     // 内容新鲜度由「每次打开重新拉取」保证（spec mcp/log-access 代理文档的打开与新鲜度）。
-    if (doc.channel === 'FileProxy') {
-      return doc;
-    }
+    if (doc.channel === 'FileProxy') return doc;
     const stat = await this.statFile(doc.path, ctx);
-    if (!this.sameIdentity(doc.identity, stat)) {
-      // 重建沿用原显式编码，避免身份变化后编码轴漂移。
-      await this.open(doc.path, { ...ctx, encoding: doc.encodingOverride });
-    }
-    const fresh = this.resident;
-    if (fresh === null) {
-      throw new ToolError(ToolErrorCode.DocNotFound, 'No document is open in this session');
-    }
-    return fresh;
+    if (this.sameIdentity(doc.identity, stat)) return doc;
+    // 重建沿用原显式编码，避免身份变化后编码轴漂移。
+    return this.rebuild(doc, { ...ctx, encoding: doc.encodingOverride });
+  }
+
+  /** 查询触发的新鲜度重建：入打开互斥队列，保留标识与打开序、不改活跃指针。 */
+  private async rebuild(doc: ResidentDoc, ctx: OpenContext): Promise<ResidentDoc> {
+    const task = this.openQueue.then(() => {
+      const target = this.docs.get(doc.docId);
+      if (target === undefined) {
+        // 排队期间被关闭或淘汰：按既有文档不存在口径失败。
+        throw new ToolError(
+          ToolErrorCode.DocNotFound,
+          `No open document matches doc id: ${doc.docId}`,
+        );
+      }
+      return this.openInner(target.path, ctx, target);
+    });
+    this.openQueue = task.catch(() => undefined);
+    return task;
   }
 
   /** 源文件 stat；不存在/不可读直接抛对应带码失败（本方法不会返回 null）。 */
@@ -347,6 +462,7 @@ export class DocumentManager {
       path: doc.path,
       rowCount: doc.rowCount,
       encoding: doc.encoding,
+      active: doc.docId === this.activeDocId,
       markedCount: doc.markedCount,
       identity: doc.identity,
       elapsedMs: 0,
@@ -427,6 +543,9 @@ export class DocumentManager {
         sourcePath: typeof descriptor['sourcePath'] === 'string' ? descriptor['sourcePath'] : null,
         markedCount,
         channel,
+        // 序号在入表时由 openInner 赋值（调用方打开与查询重建分别取值）。
+        openedSeq: 0,
+        usedSeq: 0,
         // 代理文档不提供本地身份（引擎 identity 为空），不得用本地戳判新鲜度。
         identity:
           stat === null || channel === 'FileProxy'
@@ -593,18 +712,20 @@ export class DocumentManager {
   async marksWrite(
     op: 'mark' | 'unmark' | 'clearMarks',
     args: { row?: number },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<{ markedCount: number; elapsedMs: number }> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     if (op === 'clearMarks') {
       await this.engine.call('clearMarks', { slot: doc.slot });
     } else {
       await this.engine.call(op, { slot: doc.slot, row: args.row });
     }
     const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
-    const resident = this.resident;
-    if (resident !== null && resident.slot === doc.slot) {
+    // 回填驻留快照（按标识重新查找：重建后的条目可能已换对象）。
+    const resident = this.docs.get(doc.docId);
+    if (resident !== undefined && resident.slot === doc.slot) {
       resident.markedCount = markedCount;
     }
     return { markedCount, elapsedMs: Date.now() - started };
@@ -620,10 +741,11 @@ export class DocumentManager {
   async marksNavigate(
     direction: 'next' | 'prev',
     args: { anchor?: number },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<{ row: number | null; markedCount: number; elapsedMs: number }> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     let engineAnchor: number;
     if (args.anchor === undefined) {
       engineAnchor = direction === 'next' ? -1 : doc.rowCount;
@@ -650,10 +772,11 @@ export class DocumentManager {
   async resolve(
     query: Record<string, unknown>,
     anchor: number | undefined,
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<{ row: number | null; count: number; scannedRows: number; elapsedMs: number }> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     const querySlot = await this.engine
       .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(query) })
       .catch((error: unknown) => {
@@ -677,10 +800,11 @@ export class DocumentManager {
   /** 子串计数：返回 {count, scannedRows, elapsedMs}。 */
   async count(
     query: Record<string, unknown>,
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<{ count: number; scannedRows: number; elapsedMs: number }> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     const querySlot = await this.engine
       .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(query) })
       .catch((error: unknown) => {
@@ -714,10 +838,11 @@ export class DocumentManager {
       count: number;
       filter?: Record<string, unknown>;
     },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<RowsPage> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
 
     const filter = args.filter;
     // 反向取页（end 与 start 互斥在工具层 schema + handle 校验，此处兜底）。
@@ -906,6 +1031,7 @@ export class DocumentManager {
    */
   async window(
     args: { anchor: number; before: number; after: number },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<{
     rows: Array<Record<string, unknown>>;
@@ -927,7 +1053,7 @@ export class DocumentManager {
       throw new ToolError(ToolErrorCode.Failed, 'after must be a non-negative integer');
     }
 
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     const total = doc.rowCount;
     if (args.anchor > total) {
       throw new ToolError(
@@ -1005,10 +1131,11 @@ export class DocumentManager {
       columns?: string[];
       gzip?: boolean;
     },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<ExportResult> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     const filterJson = JSON.stringify(args.filter ?? {});
     const querySlot = await this.engine
       .call<number>('openQuery', { slot: doc.slot, filterJson })
@@ -1183,10 +1310,11 @@ export class DocumentManager {
    */
   async aggregate(
     args: { dimension: string; topN?: number; filter?: Record<string, unknown> },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<AnalysisDistribution> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     this.throwIfCancelled(ctx);
 
     const querySlot = await this.engine
@@ -1226,10 +1354,11 @@ export class DocumentManager {
    */
   async crashes(
     args: { kind?: string; limit?: number },
+    docId?: string,
     ctx: OpenContext = {},
   ): Promise<CrashListing> {
     const started = Date.now();
-    const doc = await this.ensureFresh(ctx);
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     this.throwIfCancelled(ctx);
 
     const querySlot = await this.engine
@@ -1250,10 +1379,12 @@ export class DocumentManager {
     }
   }
 
-  /** 会话收尾：关闭驻留文档并释放句柄（spec 生命周期语义）。 */  async dispose(): Promise<void> {
-    const doc = this.resident;
-    this.resident = null;
-    if (doc !== null) {
+  /** 会话收尾：关闭全部驻留文档并释放句柄（spec 生命周期语义）。 */
+  async dispose(): Promise<void> {
+    const docs = Array.from(this.docs.values());
+    this.docs.clear();
+    this.activeDocId = null;
+    for (const doc of docs) {
       await this.engine.call('closeAndFree', { slot: doc.slot }).catch(() => undefined);
     }
     await this.engine.dispose();

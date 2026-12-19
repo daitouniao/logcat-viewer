@@ -333,6 +333,8 @@ export function createAppServer(options: ServerOptions): AppServer {
         },
         // 每次打开读取设置（不缓存），与界面宿主同源（design D9）。
         () => readFileProxySettings(roots.configDir, roots.config),
+        // 驻留文档数上限（config.json maxResidentDocs；缺省由管理器取默认值）。
+        roots.config.maxResidentDocs,
       );
       dispose = () => manager.dispose();
       runtime = { engine, cacheDir: roots.cacheDir };

@@ -79,7 +79,6 @@ describe('list explicit encoding contract', () => {
       planOptions = request['options'] as Record<string, unknown>;
       return { slot: 1, planJson: {} };
     });
-
     const manager = makeManager(engine);
     const meta = await manager.open(fixturePath, { encoding: 'Gbk' });
 
@@ -254,5 +253,29 @@ describe('list 源描述元信息（mcp-core-alignment design D4）', () => {
     assert.deepEqual(doc.columns, []);
     assert.equal(doc.loadMode, '');
     assert.equal(doc.sourcePath, null);
+  });
+});
+
+describe('list 多档全景（mcp-multi-doc-session）', () => {
+  it('两档并存：返回两项、最近打开在前、活跃唯一、标识稳定', async () => {
+    const engine = new FakeEngine();
+    // 每次 plan 递增分配 slot：两档不会落到同一引擎槽位。
+    let nextSlot = 1;
+    engine.on('plan', () => ({ slot: nextSlot++, planJson: {} }));
+    const tool = createListTool(makeManager(engine));
+    const secondPath = path.join(fixtureDir, 'second.log');
+    writeFileSync(secondPath, '10-08 00:00:01.000 1000 2000 D Tag: second\n', 'utf8');
+    const openCtx = { signal: new AbortController().signal };
+
+    const first = await tool.handle({ path: fixturePath }, openCtx);
+    const firstId = first.docs[0]!.docId;
+
+    const second = await tool.handle({ path: secondPath }, openCtx);
+    assert.deepEqual(second.docs.map((doc) => doc.path), [secondPath, fixturePath], '最近打开在前');
+    assert.deepEqual(second.docs.map((doc) => doc.active), [true, false], '活跃标记唯一');
+    assert.equal(second.docs[1]?.docId, firstId, '既有文档标识保持稳定');
+
+    const panorama = await tool.handle({}, openCtx);
+    assert.deepEqual(panorama.docs.map((doc) => doc.docId), second.docs.map((doc) => doc.docId));
   });
 });

@@ -82,7 +82,9 @@ const WINDOW_ROWS = [
 ];
 
 async function makeManager(engine: FakeEngine, rowCount = 3): Promise<DocumentManager> {
-  engine.on('plan', () => ({ slot: 1, planJson: {} }));
+  // 每次 plan 递增分配 slot（多档并存的夹具前提）。
+  let nextSlot = 1;
+  engine.on('plan', () => ({ slot: nextSlot++, planJson: {} }));
   engine.on('commit', () => null);
   engine.on('pollEvents', () => []);
   engine.on('rowCount', () => rowCount);
