@@ -34,6 +34,7 @@ mcp/cache/
 .idea/
 .workbuddy/
 .codebuddy/
+.agents/
 .qoder/
 .trae/
 .dsh/
