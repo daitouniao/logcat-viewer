@@ -39,6 +39,34 @@ public sealed class NextSettings
 
     /// <summary>过滤收藏节（design D1）：四个维度各一个字符串数组，最近在前。</summary>
     public FavoriteSettings? Favorites { get; set; }
+
+    /// <summary>主窗口几何（DIP 单位，design D4）：缺失或损坏按缺省几何与正常态处理。</summary>
+    public WindowGeometrySettings? WindowGeometry { get; set; }
+
+    /// <summary>日志列表字号档位；仅 9/10/11/12/14 有效，缺失或非法按缺省 10。</summary>
+    public int? LogFontSize { get; set; }
+}
+
+/// <summary>主窗口几何：位置与尺寸均为 DIP（design D4），最大化时保存最后一次正常态几何。</summary>
+public sealed class WindowGeometrySettings
+{
+    public double X { get; set; }
+    public double Y { get; set; }
+    public double Width { get; set; }
+    public double Height { get; set; }
+    public bool Maximized { get; set; }
+}
+
+/// <summary>日志字号档位约定（spec next/desktop-integration）。</summary>
+public static class LogFontSizes
+{
+    public const int Default = 10;
+    public static readonly int[] Allowed = [9, 10, 11, 12, 14];
+
+    public static bool IsAllowed(int size) => Array.IndexOf(Allowed, size) >= 0;
+
+    /// <summary>字号→行高线性派生（design D5）：保持 12→17 基线，每档至少变化 1 DIP。</summary>
+    public static double RowHeightFor(int size) => size + 5;
 }
 
 /// <summary>过滤收藏节：Tag / 正文 / APID / CTID 各一个字符串数组。</summary>
@@ -93,6 +121,8 @@ sealed class SettingsFile
 
     /// <summary>收藏节按原始 JSON 读：逐维度逐条校验，坏条目只丢自身（design D3）。</summary>
     public JsonElement? Favorites { get; set; }
+    public JsonElement? WindowGeometry { get; set; }
+    public JsonElement? LogFontSize { get; set; }
 }
 
 public interface INextSettingsStore
@@ -145,6 +175,8 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 DltTypes = ReadDltTypes(file.DltTypes),
                 FileProxy = ReadFileProxy(file.FileProxy),
                 Favorites = ReadFavorites(file.Favorites),
+                WindowGeometry = ReadWindowGeometry(file.WindowGeometry),
+                LogFontSize = ReadLogFontSize(file.LogFontSize),
             };
         }
         catch (Exception)
@@ -195,7 +227,26 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 ["Control"] = types.Control,
             };
         }
-        var temp = _path + ".tmp";
+        if (settings.WindowGeometry is { } geometry
+            && double.IsFinite(geometry.X) && double.IsFinite(geometry.Y)
+            && double.IsFinite(geometry.Width) && geometry.Width > 0
+            && double.IsFinite(geometry.Height) && geometry.Height > 0)
+        {
+            toWrite["WindowGeometry"] = new Dictionary<string, object?>
+            {
+                ["X"] = geometry.X,
+                ["Y"] = geometry.Y,
+                ["Width"] = geometry.Width,
+                ["Height"] = geometry.Height,
+                ["Maximized"] = geometry.Maximized,
+            };
+        }
+        if (settings.LogFontSize is { } fontSize && LogFontSizes.IsAllowed(fontSize))
+        {
+            toWrite["LogFontSize"] = fontSize;
+        }
+        // 临时文件名按进程与写入批次唯一（design D9）：多实例并存时互不取走对方的半写文件
+        var temp = $"{_path}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
         try
         {
             var directory = Path.GetDirectoryName(_path);
@@ -377,6 +428,54 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
             Control = ReadFlag("Control"),
         };
     }
+
+    /// <summary>窗口几何逐字段容错读：非对象、缺字段、非有限数、非正尺寸或非布尔最大化标志整节作废。</summary>
+    static WindowGeometrySettings? ReadWindowGeometry(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        static double? ReadNumber(JsonElement obj, string name) =>
+            obj.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.Number
+            && value.TryGetDouble(out var number)
+            && double.IsFinite(number)
+                ? number
+                : null;
+
+        if (!obj.TryGetProperty("Maximized", out var maximizedValue)
+            || maximizedValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            return null;
+        }
+        if (ReadNumber(obj, "X") is not { } x
+            || ReadNumber(obj, "Y") is not { } y
+            || ReadNumber(obj, "Width") is not { } width
+            || ReadNumber(obj, "Height") is not { } height
+            || width <= 0 || height <= 0)
+        {
+            return null;
+        }
+
+        return new WindowGeometrySettings
+        {
+            X = x,
+            Y = y,
+            Width = width,
+            Height = height,
+            Maximized = maximizedValue.GetBoolean(),
+        };
+    }
+
+    /// <summary>日志字号逐字段容错读：仅五档整数有效，其余按缺省 10。</summary>
+    static int? ReadLogFontSize(JsonElement? raw) =>
+        raw is { ValueKind: JsonValueKind.Number } value
+        && value.TryGetInt32(out var size)
+        && LogFontSizes.IsAllowed(size)
+            ? size
+            : null;
 
     /// <summary>文件代理节按字段容错读取：节形状不符整节作废，单字段类型不符只丢该字段。</summary>
     static FileProxySettings? ReadFileProxy(JsonElement? raw)

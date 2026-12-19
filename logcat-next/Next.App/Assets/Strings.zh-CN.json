@@ -39,6 +39,7 @@
   "Menu.Language": "语言",
   "Menu.Theme": "主题",
   "Menu.Settings": "设置",
+  "Menu.FontSize": "字号",
   "Menu.FileProxy": "文件代理…",
   "Menu.DltTypes": "DLT 消息类型",
   "Dlt.Type.Log": "日志类（log）",
