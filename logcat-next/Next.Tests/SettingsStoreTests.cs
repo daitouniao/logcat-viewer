@@ -86,7 +86,8 @@ public class SettingsStoreTests
         var path = Path.Combine(dir, "next-settings.json");
         var store = new JsonNextSettingsStore(path);
         store.Save(new NextSettings { Lang = "zh-CN", Theme = "light" });
-        File.WriteAllText(path + ".tmp", "{ broken");
+        // 唯一临时文件名口径（design D9）：任一进程残留的 .tmp.* 都不参与读取
+        File.WriteAllText(path + ".tmp.1234.broken", "{ broken");
 
         var loaded = store.Load();
         Assert.Equal("zh-CN", loaded?.Lang);

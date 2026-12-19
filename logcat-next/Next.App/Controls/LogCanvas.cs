@@ -6,6 +6,7 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Next.App.Selection;
 using Next.App.Services;
+using Next.App.Storage;
 using Next.Interop;
 
 namespace Next.App.Controls;
@@ -19,10 +20,17 @@ public class LogCanvas : Control
     const string LevelQuestion = "?";
     static readonly string[] LevelLetters = { LevelQuestion, "V", "D", "I", "W", "E", "F", "A" };
     static readonly Typeface TextTypeface = new("Microsoft YaHei UI, Segoe UI");
-    public const double RowHeightPublic = 17;
-    const double RowHeight = RowHeightPublic;
+
+    /// <summary>字号→行高派生（design D5）：单一来源，供 MainWindow 命中与滚动计算共用。</summary>
+    public static double RowHeightFor(int fontSize) => LogFontSizes.RowHeightFor(fontSize);
+
+    /// <summary>当前日志字号档位（仅 9/10/11/12/14）；与自绘文本、行高同步。</summary>
+    public int LogFontSize { get; set; } = LogFontSizes.Default;
+
+    /// <summary>当前行高（DIP）：随 <see cref="LogFontSize"/> 派生。</summary>
+    public double RowHeight => RowHeightFor(LogFontSize);
+
     const double PadTop = 2;
-    const double FontSize = 12;
 
     /// <summary>文字左内边距；表头定位也用它，保证与数据列同起点。</summary>
     public const double TextPadding = 8;
@@ -315,7 +323,7 @@ public class LogCanvas : Control
         return new Rect(start, y, Math.Max(0, end - start), RowHeight);
     }
 
-    static void Draw(DrawingContext context, string text, double x, double y, IBrush? brush, double leftInset)
+    void Draw(DrawingContext context, string text, double x, double y, IBrush? brush, double leftInset)
     {
         if (string.IsNullOrEmpty(text) || brush is null)
         {
@@ -326,7 +334,7 @@ public class LogCanvas : Control
             CultureInfo.CurrentCulture,
             FlowDirection.LeftToRight,
             TextTypeface,
-            FontSize,
+            LogFontSize,
             brush);
         context.DrawText(formatted, new Point(leftInset + x, y + PadTop));
     }

@@ -45,9 +45,21 @@ Avalonia `Window` 不提供 WinForms 的 `RestoreBounds`。在窗口状态变化
 
 ### D4 几何单位与有效性校验做成可测纯函数
 
-把「输入：候选矩形、最大化标志、当前屏幕可用区列表与缩放系数 → 输出：最终生效矩形、最大化标志、是否回退」抽成不依赖真实窗口的纯函数；`MainWindow` 只负责采集当前屏幕信息并应用结果。几何坐标在持久化时统一采用一种单位（DIP 或物理像素），实现第一步用只读探针核实本机 Avalonia 11.3 下 `Position` / `Bounds` / `Screen.WorkingArea` / `RenderScaling` 的实际单位关系，再在纯函数边界做一次性换算，不把缩放换算散落在多处。
+把「输入：候选矩形、最大化标志、当前屏幕可用区列表与缩放系数 → 输出：最终生效矩形、最大化标志、是否回退」抽成不依赖真实窗口的纯函数；`MainWindow` 只负责采集当前屏幕信息并应用结果。
 
-**理由**：`RebuildRecentMenu` 的 `/ scale` 口径目前只是既有代码线索，未经验证；跨不同 DPI 显示器错位是本次最大隐藏风险，先取证再落地可避免「存得进、读不准」。纯函数让离屏、显示器缺失、尺寸过小、损坏记录四类回退都能在 `Next.Tests` 中确定性地断言。**备选否掉**：直接存 `Position` / `Size` 不做换算——跨屏 DPI 变化时窗口会漂移到屏幕外或尺寸失真。
+**几何单位探针结论（2026-12-19，Avalonia 11.3.23 / Win32 / 1920×1080 @ 96 DPI，Scale=1）**：
+
+| 属性 | 单位 | 实测值 |
+| --- | --- | --- |
+| `Screen.Bounds` / `Screen.WorkingArea` | 物理像素（`PixelRect`） | `0,0,1920,1080` / `0,0,1920,1040` |
+| `Window.Position` | 物理像素（`PixelPoint`） | 设置 `(120,90)` → Win32 `GetWindowRect` `(120,90,916,689)` |
+| `Window.Bounds` / `ClientSize` | DIP（`Rect` / `Size`） | `0,0,900,650`，与 `ClientRect` 一致 |
+| `Window.RenderScaling` | DIP→物理倍率 | `1.0`（`GetDpiForWindow=96`） |
+| 最大化态 `Position` / `Bounds` | 含边框的负坐标/工作区尺寸 | `(-8,-8)` / `0,0,1920,1017`，Win32 `(-8,-8,1936,1056)` |
+
+由此解释 `RebuildRecentMenu` 的 `/ scale`：`WorkingArea.Width` 与 `Position.X` 都是物理像素，除以 `RenderScaling` 才是可与 `Bounds.Width`（DIP）比较的 DIP 值，口径成立。**持久化唯一单位选 DIP**：保存 `X = Position.X / RenderScaling`、`Y = Position.Y / RenderScaling`、`Width = Bounds.Width`、`Height = Bounds.Height`；恢复时在纯函数内按目标屏 `Scaling` 换算并 clamp，再由 `MainWindow` 一次性乘回 `RenderScaling` 赋给 `Position`（`PixelPoint`）、直接把 DIP 宽高赋给 `Width`/`Height`。最大化态的 `Position`/`Bounds` 不做持久化，只存正常态缓存（D3）。
+
+**理由**：实测消除了单位猜测，DIP 存储对跨屏不同缩放天然友好，缩放换算集中在纯函数边界一处，避免「存得进、读不准」。纯函数让离屏、显示器缺失、尺寸过小、损坏记录四类回退都能在 `Next.Tests` 中确定性地断言。**备选否掉**：直接存物理像素 `Position` + DIP 宽高混合单位——跨屏 DPI 变化时坐标与尺寸失真；存最大化态 `Bounds`——还原尺寸会撑成全屏。
 
 ### D5 字号→行高线性派生，保持 12 档基线
 

@@ -252,6 +252,18 @@ public class LocalizationTests
         Assert.Equal("dark", store.Value?.Theme);
     }
 
+    /// <summary>设置 → 字号子菜单标题双语在位（档位为纯数字，不入词条）。</summary>
+    [Fact]
+    public void FontSizeMenuTitleExistsInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh);
+        Assert.True(zh.ContainsKey("Menu.FontSize"), "zh 缺 Menu.FontSize");
+        Assert.True(en.ContainsKey("Menu.FontSize"), "en 缺 Menu.FontSize");
+        Assert.Equal("字号", zh["Menu.FontSize"]);
+        Assert.Equal("Font Size", en["Menu.FontSize"]);
+    }
+
     sealed class FixedStore(NextSettings value) : INextSettingsStore
     {
         public NextSettings? Value { get; private set; } = value;

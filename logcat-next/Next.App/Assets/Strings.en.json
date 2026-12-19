@@ -39,6 +39,7 @@
   "Menu.Language": "Language",
   "Menu.Theme": "Theme",
   "Menu.Settings": "Settings",
+  "Menu.FontSize": "Font Size",
   "Menu.FileProxy": "File Proxy…",
   "Menu.DltTypes": "DLT message types",
   "Dlt.Type.Log": "Log (log)",

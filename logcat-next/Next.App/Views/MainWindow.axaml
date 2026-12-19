@@ -112,6 +112,13 @@
           <MenuItem x:Name="DltTypeControlItem" Header="{loc:Loc Key=Dlt.Type.Control}"
                     Tag="Control" ToggleType="CheckBox" Click="OnDltTypeClick" />
         </MenuItem>
+        <MenuItem x:Name="FontSizeSubmenu" Header="{loc:Loc Key=Menu.FontSize}" SubmenuOpened="OnFontSizeMenuOpened">
+          <MenuItem Header="9" Tag="9" ToggleType="Radio" Click="OnFontSizeClick" />
+          <MenuItem Header="10" Tag="10" ToggleType="Radio" Click="OnFontSizeClick" />
+          <MenuItem Header="11" Tag="11" ToggleType="Radio" Click="OnFontSizeClick" />
+          <MenuItem Header="12" Tag="12" ToggleType="Radio" Click="OnFontSizeClick" />
+          <MenuItem Header="14" Tag="14" ToggleType="Radio" Click="OnFontSizeClick" />
+        </MenuItem>
       </MenuItem>
     </Menu>
 

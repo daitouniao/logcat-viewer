@@ -57,6 +57,30 @@ public sealed class NextSettingsService : ISettingsService
     /// <summary>文件代理配置；缺失按空配置处理（消费者按关闭模式工作）。</summary>
     public FileProxySettings? FileProxy => Value.FileProxy;
 
+    /// <summary>主窗口几何设置，缺失或损坏为 null（消费者按缺省几何启动）。</summary>
+    public WindowGeometrySettings? WindowGeometry => Value.WindowGeometry;
+
+    /// <summary>日志字号档位；缺失或非法按缺省 10。</summary>
+    public int LogFontSize => Value.LogFontSize ?? LogFontSizes.Default;
+
+    /// <summary>记录主窗口几何并落盘（仅在关闭时调用一次，design D2）。</summary>
+    public void SetWindowGeometry(WindowGeometrySettings? geometry)
+    {
+        Value.WindowGeometry = geometry;
+        Persist();
+    }
+
+    /// <summary>切换日志字号并落盘；非五档值忽略。</summary>
+    public void SetLogFontSize(int size)
+    {
+        if (!LogFontSizes.IsAllowed(size))
+        {
+            return;
+        }
+        Value.LogFontSize = size;
+        Persist();
+    }
+
     /// <summary>
     /// 某维度的过滤收藏（最近在前，design D4/D6）：只读视图，缺失按空列表处理。
     /// </summary>
@@ -303,5 +327,7 @@ public sealed class NextSettingsService : ISettingsService
         DltTypes = Value.DltTypes,
         FileProxy = Value.FileProxy,
         Favorites = Value.Favorites,
+        WindowGeometry = Value.WindowGeometry,
+        LogFontSize = Value.LogFontSize,
     });
 }

@@ -8,6 +8,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Next.App.Controls;
@@ -22,7 +23,8 @@ namespace Next.App.Views;
 
 public partial class MainWindow : Window
 {
-    const double RowHeight = LogCanvas.RowHeightPublic;
+    int _logFontSize = AppStorage.Settings.LogFontSize;
+    double RowHeight => LogCanvas.RowHeightFor(_logFontSize);
     const double HeaderHeight = 22;
     const double SeparatorHitWidth = 7;
 
@@ -96,9 +98,14 @@ public partial class MainWindow : Window
     /// <summary>固定列 id → 表头控件（列集驱动显隐与定位；未声明列的表头隐藏）。</summary>
     readonly Dictionary<string, TextBlock> _headerLabels;
 
+    /// <summary>主窗口几何会话：拖动只缓存、关闭写一次（design D2/D3）。</summary>
+    WindowGeometrySession? _geometrySession;
+
     public MainWindow()
     {
         InitializeComponent();
+        Canvas.LogFontSize = _logFontSize;
+        SyncFontSizeChecks();
         _layout = AppStorage.Settings.LayoutFor(
             NextSettingsService.LogcatFormat, ColumnLayout.LogcatDataColumns);
         _headerLabels = new Dictionary<string, TextBlock>
@@ -194,13 +201,89 @@ public partial class MainWindow : Window
         // 跟随与选择互斥（spec 选中记录暂停跟随）：采集运行中恢复跟随时清空选择手势
         _vm.FollowResumedWhileCapturing += () => _gesture.Reset();
         _vm.AutoApplyDue += OnAutoApplyDue;
-        Closed += (_, _) => _vm.OnWindowClosed();
+        var initialGeometry = ApplyInitialGeometry();
+        _geometrySession = new WindowGeometrySession(
+            initialGeometry.Rect, MapState(WindowState),
+            settings => AppStorage.Settings.SetWindowGeometry(settings));
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == WindowStateProperty)
+            {
+                _geometrySession.ObserveState(MapState(WindowState),
+                    WindowState == WindowState.Normal ? CaptureCurrentNormal() : null);
+            }
+        };
+        // 移动与缩放只更新正常态缓存，不写盘（design D2）
+        PositionChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Normal)
+            {
+                _geometrySession.ObserveResize(CaptureCurrentNormal());
+            }
+        };
+        SizeChanged += (_, _) =>
+        {
+            if (WindowState == WindowState.Normal)
+            {
+                _geometrySession.ObserveResize(CaptureCurrentNormal());
+            }
+        };
+        Closing += (_, _) => _geometrySession.OnClosing(MapState(WindowState),
+            WindowState == WindowState.Normal ? CaptureCurrentNormal() : null);
+        // 几何仅在关闭时写一次，置于既有收尾之后（design D2/D3）
+        Closed += (_, _) =>
+        {
+            _vm.OnWindowClosed();
+            _geometrySession.OnClosed(WindowGeometryResolver.DefaultRect(DisplayAreas(Screens.All)));
+        };
         LocalizationService.Instance.PropertyChanged += OnLanguageChanged;
         _vm.PropertyChanged += OnViewModelPropertyChanged;
         _vm.PropertyChanged += OnStatsWiringChanged;
         AppStorage.Settings.RecentFilesChanged += OnRecentFilesChanged;
         RebuildRecentMenu();
         Opened += async (_, _) => await _vm.RefreshDevicesAsync();
+    }
+
+    /// <summary>启动恢复窗口几何：在 Opened 之前覆盖 XAML 默认 1200×720（design D3）。</summary>
+    GeometryResolution ApplyInitialGeometry()
+    {
+        var scaling = Math.Max(1.0, RenderScaling);
+        var displays = DisplayAreas(Screens.All);
+        return WindowGeometryController.ApplyInitial(
+            AppStorage.Settings.WindowGeometry, displays, scaling,
+            (rect, maximized) =>
+            {
+                Position = new PixelPoint(
+                    (int)Math.Round(rect.X * scaling), (int)Math.Round(rect.Y * scaling));
+                Width = rect.Width;
+                Height = rect.Height;
+                WindowState = maximized ? WindowState.Maximized : WindowState.Normal;
+            });
+    }
+
+    GeometryRect CaptureCurrentNormal() => WindowGeometryController.CaptureNormal(
+        Position.X, Position.Y, Bounds.Width, Bounds.Height, Math.Max(1.0, RenderScaling));
+
+    static GeometryWindowState MapState(WindowState state) => state switch
+    {
+        WindowState.Maximized => GeometryWindowState.Maximized,
+        WindowState.Minimized => GeometryWindowState.Minimized,
+        _ => GeometryWindowState.Normal,
+    };
+
+    /// <summary>Avalonia Screen 的物理像素 WorkingArea → DIP 工作区（design D4）。</summary>
+    IReadOnlyList<DisplayArea> DisplayAreas(IEnumerable<Screen> screens)
+    {
+        var primary = Screens.Primary;
+        return screens.Select(screen =>
+        {
+            var scale = screen.Scaling > 0 ? screen.Scaling : 1.0;
+            var area = screen.WorkingArea;
+            return new DisplayArea(
+                new GeometryRect(area.X / scale, area.Y / scale, area.Width / scale, area.Height / scale),
+                scale,
+                ReferenceEquals(screen, primary));
+        }).ToList();
     }
 
     /// <summary>
@@ -2169,6 +2252,51 @@ public partial class MainWindow : Window
             App.ApplyTheme(theme);
             AppStorage.Settings.SetTheme(theme);
         }
+    }
+
+    // ── 设置 → 字号（spec next/desktop-integration / design D5/D6/D7）──
+
+    void OnFontSizeMenuOpened(object? sender, RoutedEventArgs e) => SyncFontSizeChecks();
+
+    void OnFontSizeClick(object? sender, RoutedEventArgs e)
+    {
+        if ((e.Source as Control)?.Tag is string tag
+            && int.TryParse(tag, out var size))
+        {
+            ApplyLogFontSize(size);
+        }
+    }
+
+    /// <summary>五档纯数字菜单：仅当前档为选中态。</summary>
+    void SyncFontSizeChecks()
+    {
+        foreach (var item in FontSizeMenuItems())
+        {
+            item.IsChecked = int.TryParse(item.Tag?.ToString(), out var size) && size == _logFontSize;
+        }
+    }
+
+    IEnumerable<MenuItem> FontSizeMenuItems() => FontSizeSubmenu.Items.OfType<MenuItem>();
+
+    /// <summary>切字号：更新画布与行高，按视口首行锚定滚动并持久化；不改常规控件与列宽。</summary>
+    void ApplyLogFontSize(int size)
+    {
+        if (!LogFontSizes.IsAllowed(size) || size == _logFontSize)
+        {
+            return;
+        }
+        var offset = FontSizeViewportAnchor.ComputeOffset(
+            Scroller.Offset.Y, _logFontSize, size,
+            _vm.ViewRowCount > long.MaxValue ? long.MaxValue : (long)_vm.ViewRowCount,
+            Scroller.Viewport.Height);
+        _logFontSize = size;
+        Canvas.LogFontSize = size;
+        UpdateViewport();
+        Scroller.Offset = new Vector(Scroller.Offset.X, offset);
+        Canvas.OffsetY = offset;
+        Canvas.InvalidateVisual();
+        AppStorage.Settings.SetLogFontSize(size);
+        SyncFontSizeChecks();
     }
 
     /// <summary>设置 → 文件代理（design D4/D5）：独立模态对话框，保存走设置服务单一写入口。</summary>
