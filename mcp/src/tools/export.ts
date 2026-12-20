@@ -78,8 +78,13 @@ export const exportToolDescription =
   'recently in this session; several documents can stay resident and are listed by ' +
   '"list"), and an identifier that matches no resident document (closed, evicted, or never ' +
   'opened) fails with TOOL_DOC_NOT_FOUND. Each row is written as its ' +
-  'raw record text followed by a newline, in ascending document order — byte-identical to ' +
-  'what "rows" returns for the same result set; no headers, line numbers, or BOM. Accepts ' +
+  'raw record text followed by a newline, in ascending document order — the ' +
+  'full record text is always written, with no per-field truncation applied: ' +
+  'for rows whose message fits within the row-reading single-field limit the ' +
+  'exported text is byte-identical to what "rows" returns for the same result ' +
+  'set, while longer messages are written here in full even though "rows" ' +
+  'returns them truncated and flagged ("truncated" with "originalLength"); ' +
+  'no headers, line numbers, or BOM. Accepts ' +
   'the same column-keyed "filter" object as "search" (msg substring/regex conditions, ' +
   'tags/pids/tids/levels/minutes, markedOnly, crashKinds — a numeric array of crash ' +
   'kinds 0–3: Java, Native, ANR, Tombstone, the "timeRange" interval condition ' +

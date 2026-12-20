@@ -182,6 +182,44 @@ describe('marks tool contract', () => {
     }
   });
 
+  it('参数组合守卫：row/range 互斥、byFilter 缺 filter 或空条件、非目标动作拒收 row/filter（先于引擎触碰）', async () => {
+    const server = startServer({});
+    try {
+      await initialize(server, 1);
+      // row 与 range 同时携带。
+      const both = await callTool(server, 2, 'marks', {
+        action: 'mark',
+        row: 1,
+        range: { from: 1, to: 2 },
+      });
+      assertFailure(both, 'TOOL_FAILED');
+      // mark / unmark 缺 row 也缺 range。
+      const missing = await callTool(server, 3, 'marks', { action: 'unmark' });
+      assertFailure(missing, 'TOOL_FAILED');
+      // byFilter 缺 filter。
+      const noFilter = await callTool(server, 4, 'marks', { action: 'markByFilter' });
+      assertFailure(noFilter, 'TOOL_FAILED');
+      // byFilter 空条件（含 markedOnly 缺省的空对象）。
+      const emptyFilter = await callTool(server, 5, 'marks', { action: 'markByFilter', filter: {} });
+      assertFailure(emptyFilter, 'TOOL_FAILED');
+      // 非目标动作拒收 row / filter。
+      const clearWithRow = await callTool(server, 6, 'marks', { action: 'clear', row: 1 });
+      assertFailure(clearWithRow, 'TOOL_FAILED');
+      const listWithFilter = await callTool(server, 7, 'marks', {
+        action: 'listMarks',
+        filter: { markedOnly: true },
+      });
+      assertFailure(listWithFilter, 'TOOL_FAILED');
+      const navWithFilter = await callTool(server, 8, 'marks', {
+        action: 'next',
+        filter: { markedOnly: true },
+      });
+      assertFailure(navWithFilter, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('导航锚点非整数返回 TOOL_FAILED', async () => {
     const server = startServer({});
     try {
@@ -290,6 +328,16 @@ describe('marks tool contract', () => {
       assert.ok(exportTool, 'export 工具必须已注册');
       assert.match(exportTool.description, /0 bytes/i);
       assert.match(exportTool.description, /"markedCount"/);
+      // 批量口径（mcp-hygiene-a-batch）：批量动作、单次上限、written 语义、幂等重试。
+      assert.match(marks.description, /"markByFilter"/);
+      assert.match(marks.description, /"unmarkByFilter"/);
+      assert.match(marks.description, /"listMarks"/);
+      assert.match(marks.description, /"range"/);
+      assert.match(marks.description, /single-call limit/i);
+      assert.match(marks.description, /10000/);
+      assert.match(marks.description, /"written"/);
+      assert.match(marks.description, /safe to retry/i);
+      assert.match(marks.description, /ascending/i);
     } finally {
       server.kill();
     }
@@ -388,6 +436,147 @@ describe('marks write e2e', () => {
 
       const cleared = assertSuccess(await callTool(server, 11, 'marks', { action: 'clear' }));
       assert.equal(cleared.markedCount, 0, '空集清空返回成功');
+      assert.equal(cleared.written, null, '清空动作 written 为 null');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+describe('marks batch e2e', () => {
+  /** 超限守卫夹具行数：> MAX_BATCH_MARKS(10000) 的最小实用规模。 */
+  const CAP_ROW_COUNT = 10_005;
+  const cacheRoots: string[] = [];
+
+  /** 每用例独立缓存根：标记经侧车跨会话恢复，共用缓存会跨用例污染标记集。 */
+  function freshCacheRoot(): string {
+    const root = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-marks-batch-'));
+    cacheRoots.push(root);
+    return root;
+  }
+
+  after(() => {
+    for (const root of cacheRoots) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('区间批量：含端点、幂等、非法区间拒绝与清单', dllGate, async () => {
+    const path_ = makeFixture(fixtureDir, `batch-range-${Date.now()}.log`).path;
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOGCAT_MCP_CACHE_DIR: path.join(freshCacheRoot(), 'cache'),
+    });
+    try {
+      await initialize(server, 1);
+      assertSuccess(await callTool(server, 2, 'list', { path: path_ }));
+
+      const batch = assertSuccess(
+        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
+      );
+      assert.equal(batch.written, 4, '区间含两端端点，written 为目标行数');
+      assert.equal(batch.markedCount, 4);
+
+      const again = assertSuccess(
+        await callTool(server, 4, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
+      );
+      assert.equal(again.markedCount, 4, '重复批量标记幂等，总数不变');
+
+      const single = assertSuccess(await callTool(server, 5, 'marks', { action: 'mark', row: 20 }));
+      assert.equal(single.written, 1, '单行写入 written 为 1');
+      assert.equal(single.markedCount, 5);
+
+      const reversed = assertFailure(
+        await callTool(server, 6, 'marks', { action: 'mark', range: { from: 8, to: 5 } }),
+        'TOOL_FAILED',
+      );
+      assert.match(reversed.message, /range/i);
+      const outOfDoc = assertFailure(
+        await callTool(server, 7, 'marks', { action: 'unmark', range: { from: 1, to: FIXTURE_ROW_COUNT + 1 } }),
+        'TOOL_FAILED',
+      );
+      assert.match(outOfDoc.message, /row count|range/i);
+
+      const list = assertSuccess(await callTool(server, 8, 'marks', { action: 'listMarks' }));
+      assert.deepEqual(list.rows, [5, 6, 7, 8, 20], '清单按行号升序返回');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('按条件批量标记/取消：命中行集、幂等、空命中成功、清单与总数一致', dllGate, async () => {
+    const path_ = makeFixture(fixtureDir, `batch-filter-${Date.now()}.log`).path;
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOGCAT_MCP_CACHE_DIR: path.join(freshCacheRoot(), 'cache'),
+    });
+    try {
+      await initialize(server, 1);
+      assertSuccess(await callTool(server, 2, 'list', { path: path_ }));
+
+      const marked = assertSuccess(
+        await callTool(server, 3, 'marks', {
+          action: 'markByFilter',
+          filter: { msg: { values: ['ANR in'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(marked.written, ANR_LINES.length, '按条件批量写入命中行数');
+      assert.equal(marked.markedCount, ANR_LINES.length);
+
+      const again = assertSuccess(
+        await callTool(server, 4, 'marks', {
+          action: 'markByFilter',
+          filter: { msg: { values: ['ANR in'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(again.written, ANR_LINES.length, '重复按条件批量幂等');
+      assert.equal(again.markedCount, ANR_LINES.length, '标记总数不变');
+
+      const list = assertSuccess(await callTool(server, 5, 'marks', { action: 'listMarks' }));
+      assert.deepEqual(list.rows, ANR_LINES, '清单与条件命中集一致（升序）');
+      const meta = assertSuccess(await callTool(server, 6, 'list', {}));
+      const metaDoc = (meta.docs as Array<{ docId: string; markedCount: number }>)[0];
+      assert.equal(metaDoc?.markedCount, list.markedCount, '清单与元信息总数一致');
+
+      const noHit = assertSuccess(
+        await callTool(server, 7, 'marks', {
+          action: 'markByFilter',
+          filter: { msg: { values: ['no-such-substring-xyz'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(noHit.written, 0, '条件无命中 written 为 0');
+      assert.equal(noHit.markedCount, ANR_LINES.length, '标记总数不变');
+
+      const unmarked = assertSuccess(
+        await callTool(server, 8, 'marks', {
+          action: 'unmarkByFilter',
+          filter: { msg: { values: ['ANR in'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(unmarked.written, ANR_LINES.length, '按条件批量取消命中行数');
+      assert.equal(unmarked.markedCount, 0, '取消后总数归零');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('超限守卫：区间超上限拒绝且不部分写入', dllGate, async () => {
+    const capPath = makeFixture(fixtureDir, 'cap-fixture.log', CAP_ROW_COUNT).path;
+    const server = startServer({
+      LOGCAT_LOGCORE_DLL: DLL_PATH ?? '',
+      LOGCAT_MCP_CACHE_DIR: path.join(freshCacheRoot(), 'cache'),
+    });
+    try {
+      await initialize(server, 1);
+      assertSuccess(await callTool(server, 2, 'list', { path: capPath }));
+
+      const rejected = assertFailure(
+        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 1, to: CAP_ROW_COUNT } }),
+        'TOOL_FAILED',
+      );
+      assert.match(rejected.message, /limit/, '超限拒绝须提示上限');
+      assert.match(rejected.message, /search/i, '超限拒绝须提示先计数');
+
+      const list = assertSuccess(await callTool(server, 4, 'marks', { action: 'listMarks' }));
+      assert.deepEqual(list.rows, [], '超限拒绝后标记集不发生变化（不部分写入）');
     } finally {
       server.kill();
     }

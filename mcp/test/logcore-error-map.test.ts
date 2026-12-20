@@ -41,6 +41,37 @@ describe('binding error map', () => {
     assert.equal(mapped.code, ToolErrorCode.FileUnreadable);
   });
 
+  it('osError 为引擎原始数字时按 os error N 渲染（mcp-hygiene-a-batch D5）', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.IoError,
+      params: { path: 'C:\\logs\\a.log', osError: 32 },
+    });
+    assert.equal(mapped.code, ToolErrorCode.FileUnreadable);
+    assert.match(mapped.message, /os error 32/);
+    assert.doesNotMatch(mapped.message, /unknown error/);
+  });
+
+  it('DLT 解码失败（码 21）归 TOOL_FAILED 并携带字节偏移', () => {
+    const mapped = mapEngineError({ code: EngineCode.DltDecodeFailed, params: { offset: 4096 } });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.match(mapped.message, /DLT decode failed at byte offset 4096/);
+  });
+
+  it('容器 entry 三码（22-24）按语义分流', () => {
+    const notSelected = mapEngineError({ code: EngineCode.EntryNotSelected, params: { kind: 'zip' } });
+    assert.equal(notSelected.code, ToolErrorCode.Failed);
+    assert.match(notSelected.message, /zip/);
+    const notFound = mapEngineError({ code: EngineCode.EntryNotFound, params: { entry: 'logs/a.log' } });
+    assert.equal(notFound.code, ToolErrorCode.FileNotFound);
+    assert.match(notFound.message, /logs\/a\.log/);
+    const unsupported = mapEngineError({
+      code: EngineCode.EntryUnsupported,
+      params: { entry: 'logs/a.log', reason: 'encrypted' },
+    });
+    assert.equal(unsupported.code, ToolErrorCode.Failed);
+    assert.match(unsupported.message, /encrypted/);
+  });
+
   it('格式不支持映射 TOOL_FORMAT_UNSUPPORTED，保留 format', () => {
     const mapped = mapEngineError({ code: EngineCode.UnsupportedFormat, params: { format: 'binary' } });
     assert.equal(mapped.code, ToolErrorCode.FormatUnsupported);

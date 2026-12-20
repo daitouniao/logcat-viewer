@@ -25,6 +25,10 @@ export const EngineCode = {
   SubstrInvalid: 18,
   Panic: 19,
   HandleInvalid: 20,
+  DltDecodeFailed: 21,
+  EntryNotSelected: 22,
+  EntryNotFound: 23,
+  EntryUnsupported: 24,
   ProxyNotConnected: 25,
   ProxyProtocolMismatch: 26,
 } as const;
@@ -73,6 +77,16 @@ export function layoutVersionMismatchMessage(
 }
 
 /**
+ * osError 渲染（码 15/12 通道共用）：引擎以 `raw_os_error()` 下发原始数字
+ * （crates/core/src/error.rs），旧文本兼容字符串形态；两形态之外按未知兜底。
+ */
+export function renderOsError(value: unknown): string {
+  if (typeof value === 'number') return `os error ${value}`;
+  if (typeof value === 'string' && value !== '') return value;
+  return 'unknown error';
+}
+
+/**
  * 引擎错误映射（design D5）：码归一、原文保留。
  *
  * - 文件系统与格式类映射到 spec 冻结的专用码，描述保留引擎给的 path/format。
@@ -83,6 +97,10 @@ export function layoutVersionMismatchMessage(
  *   带指示符的诊断原文，不套用通用失败前缀。
  * - 参数类拒绝另有一条口径（design D2/D3）：引擎已把失败归因到具体字段时，
  *   描述指明该字段名，且不外露引擎原始错误码；无字段归属时沿用既有文案。
+ * - DLT 解码失败（码 21，params {offset}）与容器 entry 三码（22–24，
+ *   `mcp-hygiene-a-batch` D5）为本表补全：21 归 `TOOL_FAILED`（解码失败非
+ *   「文件不可读」）；23 语义等同目标不存在，归 `TOOL_FILE_NOT_FOUND`；
+ *   22/24 归 `TOOL_FAILED` 并携带 entry/kind 与原因。
  */
 export function mapEngineError(info: EngineErrorInfo | null): {
   code: ToolErrorCodeValue;
@@ -107,7 +125,7 @@ export function mapEngineError(info: EngineErrorInfo | null): {
       };
     case EngineCode.IoError:
     case EngineCode.DirectOpenFailed: {
-      const osError = typeof params.osError === 'string' ? params.osError : 'unknown error';
+      const osError = renderOsError(params.osError);
       return {
         code: ToolErrorCode.FileUnreadable,
         message: `Log file is not readable: ${path || '(unknown path)'} (${osError})`,
@@ -184,6 +202,38 @@ export function mapEngineError(info: EngineErrorInfo | null): {
       }
       if (diagnostic !== '') lines.push(diagnostic);
       return { code: ToolErrorCode.Failed, message: lines.join('\n') };
+    }
+    case EngineCode.DltDecodeFailed: {
+      const offset = typeof params.offset === 'number' ? params.offset : null;
+      return {
+        code: ToolErrorCode.Failed,
+        message:
+          offset === null
+            ? 'DLT decode failed'
+            : `DLT decode failed at byte offset ${offset}`,
+      };
+    }
+    case EngineCode.EntryNotSelected: {
+      const kind = typeof params.kind === 'string' ? params.kind : 'unknown';
+      return {
+        code: ToolErrorCode.Failed,
+        message: `Container open was compressed without an entry selection (container kind: ${kind})`,
+      };
+    }
+    case EngineCode.EntryNotFound: {
+      const entry = typeof params.entry === 'string' ? params.entry : '(unknown entry)';
+      return {
+        code: ToolErrorCode.FileNotFound,
+        message: `Container entry not found: ${entry}`,
+      };
+    }
+    case EngineCode.EntryUnsupported: {
+      const entry = typeof params.entry === 'string' ? params.entry : '(unknown entry)';
+      const reason = typeof params.reason === 'string' ? `: ${params.reason}` : '';
+      return {
+        code: ToolErrorCode.Failed,
+        message: `Container entry is not supported (${entry})${reason}`,
+      };
     }
     default: {
       const field = typeof params.field === 'string' ? params.field : '';

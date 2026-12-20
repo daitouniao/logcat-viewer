@@ -129,6 +129,13 @@ describe('export tool description', () => {
     assert.match(exportToolDescription, /"gzip"/);
     assert.match(exportToolDescription, /"format":"Csv"/);
   });
+
+  it('超长行口径：导出恒写完整原文，与行读取截断口径分流（防漂移）', () => {
+    assert.match(exportToolDescription, /no per-field truncation applied/);
+    assert.match(exportToolDescription, /byte-identical to what "rows" returns/);
+    assert.match(exportToolDescription, /longer messages are written here in full/);
+    assert.match(exportToolDescription, /"truncated" with "originalLength"/);
+  });
 });
 
 describe('export schema', () => {

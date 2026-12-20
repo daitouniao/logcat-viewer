@@ -22,7 +22,7 @@ import {
   type AnalysisDistribution,
   type CrashListing,
 } from '../analysis.js';
-import { invalidArgumentMessage } from '../logcore/codes.js';
+import { EngineCode, invalidArgumentMessage, renderOsError } from '../logcore/codes.js';
 import { maintainDiagnostic, runStartupMaintain } from '../logcore/maintain.js';
 import type { MaintainLimits } from '../logcore/maintain-request.js';
 import { reportDiagnostic } from '../diagnostics.js';
@@ -43,6 +43,13 @@ export interface DocIdentity {
 
 /** 显式编码轴（引擎编码轴四值；能力守卫沿用 encodingOverride，语义不变）。 */
 export type ExplicitEncoding = 'Utf8' | 'Gbk' | 'Utf16Le' | 'Utf16Be';
+
+/**
+ * 批量写入与清单的单次上限（mcp/marks spec「单次批量上限」；design D2）：
+ * 区间长度、条件命中数与清单行数共用同一常量，超限在循环前拒绝、
+ * SHALL NOT 部分写入。常量不入 config.json（design D2：避免配置面扩张）。
+ */
+export const MAX_BATCH_MARKS = 10_000;
 
 export interface DocMeta {
   docId: string;
@@ -765,6 +772,159 @@ export class DocumentManager {
   }
 
   /**
+   * 区间批量标记 / 取消标记（mcp/marks spec）：区间含两端端点，1 基。
+   * 端点合法性在此兜底（工具层 schema 为主）；超限守卫在循环前判定，
+   * SHALL NOT 部分写入。循环内引擎失败按「报错 + 回报已写入数」收口
+   * （design D3 开放问题的 apply 期决策：快速失败，重试幂等安全）。
+   */
+  async marksWriteRange(
+    op: 'mark' | 'unmark',
+    range: { from: number; to: number },
+    docId?: string,
+    ctx: OpenContext = {},
+  ): Promise<{ markedCount: number; written: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    const { from, to } = range;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || from > to) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        'range must be integers with 1 <= from <= to (1-based, inclusive endpoints)',
+      );
+    }
+    if (to > doc.rowCount) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `range endpoint ${to} exceeds the document row count (${doc.rowCount})`,
+      );
+    }
+    const span = to - from + 1;
+    if (span > MAX_BATCH_MARKS) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `batch range of ${span} rows exceeds the single-call limit of ${MAX_BATCH_MARKS}; split the range or narrow the filter (count first with "search")`,
+      );
+    }
+    let written = 0;
+    try {
+      for (let row0 = from - 1; row0 < to; row0 += 1) {
+        await this.engine.call(op, { slot: doc.slot, row: row0 });
+        written += 1;
+      }
+    } catch (error) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `Batch ${op} failed after ${written} rows written (${from}..${from + written - 1}); the action is idempotent and safe to retry: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
+    const resident = this.docs.get(doc.docId);
+    if (resident !== undefined && resident.slot === doc.slot) {
+      resident.markedCount = markedCount;
+    }
+    return { markedCount, written, elapsedMs: Date.now() - started };
+  }
+
+  /**
+   * 按条件批量标记 / 取消标记（mcp/marks spec）：filter 形状与 search 一致，
+   * 空条件在工具层经 hasValidCondition 拒绝；此处先开 query 取命中总数做
+   * 超限守卫（循环前判定，SHALL NOT 部分写入），再经 query_page 分块取命中
+   * 行号后逐行写入。命中为零返回 written=0 成功。
+   */
+  async marksWriteByFilter(
+    op: 'mark' | 'unmark',
+    filter: Record<string, unknown>,
+    docId?: string,
+    ctx: OpenContext = {},
+  ): Promise<{ markedCount: number; written: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(filter) })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
+      if (hitCount > MAX_BATCH_MARKS) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `filter matches ${hitCount} rows, exceeding the single-call limit of ${MAX_BATCH_MARKS}; count first with "search" and narrow the filter`,
+        );
+      }
+      const targetRows: number[] = [];
+      for (let start0 = 0; start0 < hitCount; start0 += MAX_PAGE_ROWS) {
+        const decoded = await this.engine
+          .call<Array<Record<string, unknown>>>('queryPage', {
+            querySlot,
+            start: start0,
+            count: MAX_PAGE_ROWS,
+          })
+          .catch((error: unknown) => {
+            throw normalizeEngineError(error);
+          });
+        for (const row of decoded) {
+          if (typeof row['engineRow'] === 'number') targetRows.push(row['engineRow'] as number);
+        }
+      }
+      let written = 0;
+      try {
+        for (const row0 of targetRows) {
+          await this.engine.call(op, { slot: doc.slot, row: row0 });
+          written += 1;
+        }
+      } catch (error) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `Batch ${op} by filter failed after ${written} rows written; the action is idempotent and safe to retry: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
+      const resident = this.docs.get(doc.docId);
+      if (resident !== undefined && resident.slot === doc.slot) {
+        resident.markedCount = markedCount;
+      }
+      return { markedCount, written, elapsedMs: Date.now() - started };
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 标记清单（mcp/marks spec「标记清单」）：经 mark_bits 分块扫描收集置位
+   * 行号（升序天然成立）。清单行数超上限在扫描前按实时标记总数守卫拒绝，
+   * 错误描述提示改用 markedOnly 分页读取。
+   */
+  async marksList(
+    docId?: string,
+    ctx: OpenContext = {},
+  ): Promise<{ rows: number[]; markedCount: number; elapsedMs: number }> {
+    const started = Date.now();
+    const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
+    if (markedCount > MAX_BATCH_MARKS) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `document has ${markedCount} marks, exceeding the single-call limit of ${MAX_BATCH_MARKS}; read them with "rows" using a filter {"markedOnly": true} instead`,
+      );
+    }
+    const out: number[] = [];
+    const CHUNK = 4096; // 引擎 mark_bits 单次 count 上限（同 decorateMarked 口径）
+    for (let start0 = 0; start0 < doc.rowCount; start0 += CHUNK) {
+      const count = Math.min(CHUNK, doc.rowCount - start0);
+      const bits = await this.engine.markBits(doc.slot, start0, count);
+      for (let i = 0; i < bits.length; i += 1) {
+        if (bits[i] === 1) out.push(start0 + i + 1);
+      }
+    }
+    return { rows: out, markedCount, elapsedMs: Date.now() - started };
+  }
+
+  /**
    * 查询结果集定位（mcp/log-access spec）：openQuery 后先取命中总数，
    * 再 query_resolve 取距锚点最近的结果行（引擎 0 基；缺省锚点传 0，clamp
    * 语义下即首个结果行，design D7）。行号换算 1 基返回，空集为 null。
@@ -1285,12 +1445,13 @@ export class DocumentManager {
   private exportErrorToToolError(event: Record<string, unknown>): ToolError {
     const code = typeof event['code'] === 'number' ? event['code'] : -1;
     const params = (event['params'] ?? {}) as Record<string, unknown>;
-    if (code === 15) {
+    if (code === EngineCode.IoError) {
       // IO_ERROR：params {path, osError(raw int)}（crates/core/src/error.rs）。
       const path = typeof params['path'] === 'string' ? params['path'] : '(unknown path)';
-      const osError =
-        typeof params['osError'] === 'number' ? `os error ${params['osError']}` : 'unknown error';
-      return new ToolError(ToolErrorCode.Failed, `Export failed: ${path} (${osError})`);
+      return new ToolError(
+        ToolErrorCode.Failed,
+        `Export failed: ${path} (${renderOsError(params['osError'])})`,
+      );
     }
     return new ToolError(ToolErrorCode.Failed, `Export failed (engine code ${code})`);
   }

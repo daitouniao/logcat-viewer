@@ -3,16 +3,35 @@ import { z } from 'zod';
 import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
+import { MAX_BATCH_MARKS } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
+import { logFilterSchema } from './search.js';
+import { hasValidCondition } from './filter-condition.js';
 
 /** 引擎标记行号上限（u32 口径；超过即参数错误，避免引擎侧类型转换噪音）。 */
 const MAX_ENGINE_ROW = 0xffff_ffff;
 
 export const marksOutputSchema = z.object({
   /** 本次执行的写入或导航动作。 */
-  action: z.enum(['mark', 'unmark', 'clear', 'next', 'prev']),
+  action: z.enum([
+    'mark',
+    'unmark',
+    'markByFilter',
+    'unmarkByFilter',
+    'listMarks',
+    'clear',
+    'next',
+    'prev',
+  ]),
   /** 导航命中的标记行号（1 基）；写入动作与无导航结果时为 null。 */
   row: z.union([z.null(), z.number().int().positive()]),
+  /**
+   * 本次写入的目标行数：单行标记/取消标记为 1，区间与按条件批量为实际
+   * 写入行数；清空与导航动作为 null。
+   */
+  written: z.union([z.null(), z.number().int().nonnegative()]),
+  /** 当前全部标记行号（1 基升序）；仅 listMarks 携带。 */
+  rows: z.array(z.number().int().positive()).optional(),
   /** 文档当前标记总数（动作执行后的实时值）。 */
   markedCount: z.number().int().nonnegative(),
   elapsedMs: z.number().nonnegative(),
@@ -20,16 +39,47 @@ export const marksOutputSchema = z.object({
 
 export type MarksOutput = z.infer<typeof marksOutputSchema>;
 
+const rangeSchema = z
+  .object({
+    /** 区间起点（1 基，含端点）。 */
+    from: z.number().int().min(1).describe('区间起点（1 基整数，含端点）'),
+    /** 区间终点（1 基，含端点，须 >= from 且不超过文档总行数）。 */
+    to: z
+      .number()
+      .int()
+      .min(1)
+      .describe('区间终点（1 基整数，含端点，须不小于 from 且不超过文档总行数）'),
+  })
+  .strict()
+  .describe('目标行号区间（含两端端点）；mark / unmark 与 row 二选一');
+
 export const marksInputSchema = z
   .object({
     /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
     doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
-    /** 动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor。 */
+    /** 动作：mark / unmark 需携带 row 或 range（二选一）；markByFilter / unmarkByFilter 需携带 filter；clear、listMarks 无需行号；next / prev 可选携带 anchor。 */
     action: z
-      .enum(['mark', 'unmark', 'clear', 'next', 'prev'])
-      .describe('动作：mark / unmark 需携带 row；clear 无需行号；next / prev 可选携带 anchor'),
-    /** 目标行号（1 基，与文档总行数口径一致）；mark / unmark 必填。 */
-    row: z.number().int().optional().describe('目标行号（1 基整数，与文档总行数口径一致）；mark / unmark 动作必填'),
+      .enum(['mark', 'unmark', 'markByFilter', 'unmarkByFilter', 'listMarks', 'clear', 'next', 'prev'])
+      .describe(
+        '动作：mark / unmark 需携带 row 或 range（二选一）；markByFilter / unmarkByFilter 需携带 filter；clear、listMarks 无需行号；next / prev 可选携带 anchor',
+      ),
+    /** 目标行号（1 基，与文档总行数口径一致）；mark / unmark 与 range 二选一。 */
+    row: z
+      .number()
+      .int()
+      .optional()
+      .describe('目标行号（1 基整数，与文档总行数口径一致）；mark / unmark 与 range 二选一'),
+    /** 目标行号区间（含端点，可选）；mark / unmark 与 row 二选一。 */
+    range: rangeSchema.optional(),
+    /**
+     * 匹配条件：与 "search" 的 query 同一形状与有效性口径；markByFilter /
+     * unmarkByFilter 必填，其余动作不接受。命中行数超过单次批量上限时拒绝。
+     */
+    filter: logFilterSchema
+      .optional()
+      .describe(
+        '匹配条件：形状与 "search" 的 query 一致（至少含一个有效条件，空条件被拒绝），原样透传引擎；markByFilter / unmarkByFilter 必填，命中行数超过单次批量上限时拒绝并提示先计数',
+      ),
     /** 导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 可选。 */
     anchor: z
       .number()
@@ -39,28 +89,52 @@ export const marksInputSchema = z
   })
   .strict();
 
-export const marksToolTitle = 'Mark log rows and navigate marks';
+export const marksToolTitle = 'Mark log rows, batch-mark by range or filter, and navigate marks';
 
 export const marksToolDescription =
-  'Mark or unmark a single row ("action": "mark"/"unmark" with "row", 1-based line ' +
-  'number), clear all marks ("action": "clear"), or navigate between marked rows ' +
-  '("action": "next"/"prev" — the smallest mark greater than "anchor" or the largest ' +
-  'mark smaller than it; navigation is strictly exclusive, the anchor itself is never ' +
-  'returned). The optional "doc" names the document whose mark set is addressed — it ' +
-  'defaults to the active document (the one opened most recently in this session; several ' +
-  'documents can stay resident and are listed by "list"), and an identifier that matches no ' +
-  'resident document (closed, evicted, or never opened) fails with TOOL_DOC_NOT_FOUND. Navigation always operates on the CURRENT mark set (marks restored at ' +
-  'open plus any marks written in this session); without "anchor", "next" returns the ' +
-  'first mark and "prev" returns the last one. Writes only affect the mark set — the ' +
-  'log file itself is never modified; each result carries "markedCount" (total marks ' +
-  'after the action). Integer anchors beyond the document bounds (including negative) ' +
-  'are valid and follow the navigation semantics; only non-integers are rejected. ' +
-  'A navigation miss returns "row": null rather than an error. Marks made here are ' +
-  'visible to "rows"/"search" filters ("markedOnly") immediately; persistence to the ' +
-  'companion mark file is handled asynchronously by the log engine — marks become ' +
-  'restorable across sessions shortly after being written, persistence is best-effort, ' +
-  'and its failures are not reported as errors on the write itself. "list" reports the ' +
-  'same current mark total ("markedCount").';
+  'Mark or unmark rows and navigate between marks. Single-row write: "action": ' +
+  '"mark"/"unmark" with "row" (1-based line number). Batch by range: the same ' +
+  'actions with "range": {"from","to"} (both endpoints included, 1-based, ' +
+  '"to" must not exceed the row count) instead of "row" — "row" and "range" ' +
+  'are mutually exclusive. Batch by filter: "action": "markByFilter"/' +
+  '"unmarkByFilter" with "filter" in the same shape as the "search" query ' +
+  '(at least one valid condition is required; an empty condition is rejected ' +
+  'rather than treated as "every row"). Batch actions ("range" or "filter") ' +
+  'are rejected with TOOL_FAILED when the target row count exceeds the ' +
+  'single-call limit of ' +
+  String(MAX_BATCH_MARKS) +
+  ' — nothing is written on rejection; count the hits with "search" first ' +
+  'and split the work. Writes are idempotent: re-marking a marked row or ' +
+  'unmarking an unmarked row succeeds without changing the total, so batch ' +
+  'actions are safe to retry after a mid-way failure. Clear all marks with ' +
+  '"action": "clear". Return the full ascending list of marked rows with ' +
+  '"action": "listMarks" (empty array when none; rejected with TOOL_FAILED ' +
+  'when the document has more than ' +
+  String(MAX_BATCH_MARKS) +
+  ' marks — read them via "rows" with a filter {"markedOnly": true} instead). ' +
+  'Navigate between marked rows with "action": "next"/"prev" — the smallest ' +
+  'mark greater than "anchor" or the largest mark smaller than it; navigation ' +
+  'is strictly exclusive, the anchor itself is never returned. The optional ' +
+  '"doc" names the document whose mark set is addressed — it defaults to the ' +
+  'active document (the one opened most recently in this session; several ' +
+  'documents can stay resident and are listed by "list"), and an identifier ' +
+  'that matches no resident document (closed, evicted, or never opened) fails ' +
+  'with TOOL_DOC_NOT_FOUND. Navigation always operates on the CURRENT mark set ' +
+  '(marks restored at open plus any marks written in this session); without ' +
+  '"anchor", "next" returns the first mark and "prev" returns the last one. ' +
+  'Writes only affect the mark set — the log file itself is never modified. ' +
+  'Each result carries "markedCount" (total marks after the action), ' +
+  '"written" (rows written by this call: 1 for single-row writes, the actual ' +
+  'count for batch writes, null for clear/navigation) and "rows" (the ' +
+  'ascending mark list, "listMarks" only). Integer anchors beyond the document ' +
+  'bounds (including negative) are valid and follow the navigation semantics; ' +
+  'only non-integers are rejected. A navigation miss returns "row": null ' +
+  'rather than an error. Marks made here are visible to "rows"/"search" ' +
+  'filters ("markedOnly") immediately; persistence to the companion mark file ' +
+  'is handled asynchronously by the log engine — marks become restorable ' +
+  'across sessions shortly after being written, persistence is best-effort, ' +
+  'and its failures are not reported as errors on the write itself. "list" ' +
+  'reports the same current mark total ("markedCount").';
 
 export function createMarksTool(manager: DocumentManager): {
   name: string;
@@ -77,40 +151,137 @@ export function createMarksTool(manager: DocumentManager): {
     inputSchema: marksInputSchema,
     outputSchema: withErrorEnvelope(marksOutputSchema),
     async handle(args, ctx) {
-      const action = args['action'] as 'mark' | 'unmark' | 'clear' | 'next' | 'prev';
+      const action = args['action'] as
+        | 'mark'
+        | 'unmark'
+        | 'markByFilter'
+        | 'unmarkByFilter'
+        | 'listMarks'
+        | 'clear'
+        | 'next'
+        | 'prev';
       const openCtx: OpenContext = { signal: ctx.signal };
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
+      const row = typeof args['row'] === 'number' ? args['row'] : undefined;
+      const range = args['range'] as { from: number; to: number } | undefined;
+      const filter = args['filter'] as Record<string, unknown> | undefined;
 
-      if (action === 'mark' || action === 'unmark') {
-        const row = args['row'];
-        if (typeof row !== 'number') {
-          throw new ToolError(
-            ToolErrorCode.Failed,
-            `Action "${action}" requires a "row" (1-based line number)`,
-          );
-        }
-        if (row < 1) {
-          throw new ToolError(
-            ToolErrorCode.Failed,
-            'row must be an integer line number >= 1 (1-based, matching the total row count)',
-          );
-        }
-        if (row > MAX_ENGINE_ROW) {
-          throw new ToolError(ToolErrorCode.Failed, 'row is out of range for the log engine');
-        }
-        const result = await manager.marksWrite(action, { row: row - 1 }, docId, openCtx);
-        return { action, row: null, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
+      // 参数组合守卫（spec：动作与目标的搭配错配一律参数错误，先于引擎触碰）。
+      const takesTarget = action === 'mark' || action === 'unmark';
+      const takesFilter = action === 'markByFilter' || action === 'unmarkByFilter';
+      const isNavigation = action === 'next' || action === 'prev';
+      if (!takesTarget && !takesFilter && (row !== undefined || range !== undefined)) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `Action "${action}" accepts neither "row" nor "range"`,
+        );
+      }
+      if (!takesFilter && filter !== undefined) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `Action "${action}" does not accept "filter"`,
+        );
+      }
+
+      if (isNavigation) {
+        const anchor = typeof args['anchor'] === 'number' ? args['anchor'] : undefined;
+        const result = await manager.marksNavigate(action, { anchor }, docId, openCtx);
+        return {
+          action,
+          row: result.row,
+          written: null,
+          markedCount: result.markedCount,
+          elapsedMs: result.elapsedMs,
+        };
+      }
+
+      if (action === 'listMarks') {
+        const result = await manager.marksList(docId, openCtx);
+        return {
+          action,
+          row: null,
+          written: null,
+          rows: result.rows,
+          markedCount: result.markedCount,
+          elapsedMs: result.elapsedMs,
+        };
       }
 
       if (action === 'clear') {
         const result = await manager.marksWrite('clearMarks', {}, docId, openCtx);
-        return { action, row: null, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
+        return {
+          action,
+          row: null,
+          written: null,
+          markedCount: result.markedCount,
+          elapsedMs: result.elapsedMs,
+        };
       }
 
-      // 导航：next / prev。
-      const anchor = typeof args['anchor'] === 'number' ? args['anchor'] : undefined;
-      const result = await manager.marksNavigate(action, { anchor }, docId, openCtx);
-      return { action, row: result.row, markedCount: result.markedCount, elapsedMs: result.elapsedMs };
+      if (takesFilter) {
+        if (filter === undefined) {
+          throw new ToolError(
+            ToolErrorCode.Failed,
+            `Action "${action}" requires a "filter" (same shape as the "search" query)`,
+          );
+        }
+        if (!hasValidCondition(filter)) {
+          throw new ToolError(
+            ToolErrorCode.Failed,
+            'filter must contain at least one valid condition (an empty condition would target every row); submit a column condition, a timeRange, or "markedOnly": true',
+          );
+        }
+        const op = action === 'markByFilter' ? 'mark' : 'unmark';
+        const result = await manager.marksWriteByFilter(op, filter, docId, openCtx);
+        return {
+          action,
+          row: null,
+          written: result.written,
+          markedCount: result.markedCount,
+          elapsedMs: result.elapsedMs,
+        };
+      }
+
+      // mark / unmark：row 与 range 二选一。
+      if (row !== undefined && range !== undefined) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          'Use either "row" (single-row write) or "range" (batch write), not both',
+        );
+      }
+      if (range !== undefined) {
+        const result = await manager.marksWriteRange(action as 'mark' | 'unmark', range, docId, openCtx);
+        return {
+          action,
+          row: null,
+          written: result.written,
+          markedCount: result.markedCount,
+          elapsedMs: result.elapsedMs,
+        };
+      }
+      if (row === undefined) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          `Action "${action}" requires a "row" (single-row write) or a "range" (batch write)`,
+        );
+      }
+      if (row < 1) {
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          'row must be an integer line number >= 1 (1-based, matching the total row count)',
+        );
+      }
+      if (row > MAX_ENGINE_ROW) {
+        throw new ToolError(ToolErrorCode.Failed, 'row is out of range for the log engine');
+      }
+      const result = await manager.marksWrite(action as 'mark' | 'unmark', { row: row - 1 }, docId, openCtx);
+      return {
+        action,
+        row: null,
+        written: 1,
+        markedCount: result.markedCount,
+        elapsedMs: result.elapsedMs,
+      };
     },
   };
 }
