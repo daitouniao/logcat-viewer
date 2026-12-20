@@ -10,7 +10,7 @@
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **954** | 普通终端 954/954；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1171 + cabi 76 = 1247 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1036** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1099** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
 | mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **468**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 461、97 skip（abi-info 套件级与 dll 门控）为既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
@@ -467,7 +467,7 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | --- | --- |
 | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj` | 互操作绑定（页布局解码/查询句柄/标记/导出作业/能力自省）、真实 core 端到端、视口与选择集、命中视图供给、过滤状态与高级条件、采集控制器与跟随、装载进度与状态栏、文件代理、存储根、最近文件、双语目录键与占位符、语义 token、输入法护栏、源码接线守卫 |
 
-- **当前基线**：**1036**（2026-12-19）。
+- **当前基线**：**1099**（2026-12-20）。
 - **前置**：同样要求先 `cargo build`（装载层按旧查看器同一探测顺序回退到
   `logcore/target/debug/logcore.dll`，另支持 `LOGCORE_DLL` 与应用目录显式定位）。
 - 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia

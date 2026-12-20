@@ -12,6 +12,7 @@ namespace Next.Tests;
 /// 打开流程等待启动维护（tasks 4.2，design D4/D8）：维护未完成则装载停在等待点，
 /// 维护已完成则不产生额外等待。
 /// </summary>
+[Collection("app-storage")]
 public class MainViewModelLifecycleTests
 {
     [Fact]

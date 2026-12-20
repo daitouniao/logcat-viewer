@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Next.App.Localization;
+using Next.App.Storage;
 using Next.Interop;
 
 namespace Next.App.Services;
@@ -34,6 +35,12 @@ public sealed class FilterController
     long _pendingScrollOffset;
     long? _pendingSelectionTarget;
     FilterConditionSet? _appliedConditions;
+
+    /// <summary>
+    /// 最近一次成功生效时的输入原文与开关（本 change D2）：快照只从此处取，
+    /// 未提交的编辑不进入快照；清除 / 重置一并丢弃。
+    /// </summary>
+    FilterInputs? _appliedInputs;
 
     /// <summary>
     /// 最近一次登记的查询释放任务（pending-release，设计 D2）：引擎限制采集源同一时刻至多一个活动查询，
@@ -228,7 +235,8 @@ public sealed class FilterController
             return FilterAction.Unchanged;
         }
         var conditions = FilterConditions.ApplyTypeVisibility(parsed.Conditions!, ExcludedTypes);
-        if (conditions.IsEmpty)
+        // 采集态「仅看标记」由宿主叠加（本 change D5）：条件全空但开关开启时仍需实时结果集作求交底表
+        if (conditions.IsEmpty && !(LiveMode && conditions.MarkedOnly))
         {
             // 全集与空集等价于未启用；保留面板上的全选勾选状态（design D1），只清视图。
             // 有选中时按选中行口径恢复（design D7）：删除最后一个条件与 Esc 清除同样保持选中与原屏幕偏移。
@@ -247,7 +255,10 @@ public sealed class FilterController
             return FilterAction.Unchanged;
         }
 
-        var payload = conditions.BuildPayload();
+        // 采集态下推载荷剔除「仅看标记」（引擎仍拒绝 markedOnly，本 change D5 由宿主求交）
+        var payload = (LiveMode && conditions.MarkedOnly
+            ? conditions with { MarkedOnly = false }
+            : conditions).BuildPayload();
         var version = _version;
         IsFiltering = true;
         ClearError(raise: false);
@@ -284,6 +295,7 @@ public sealed class FilterController
             Elapsed = opened.Elapsed;
             ActiveKeywords = conditions.Message;
             _appliedConditions = conditions;
+            _appliedInputs = inputs;
             _appliedAnchorDocRow = anchorDocRow;
             if (hasSelection && opened.AnchorPage is { } anchorPage)
             {
@@ -393,6 +405,7 @@ public sealed class FilterController
         PidExclude = false;
         TidExclude = false;
         _appliedConditions = null;
+        _appliedInputs = null;
         var retired = View;
         View = null;
         if (retired is IDisposable disposable)
@@ -430,6 +443,7 @@ public sealed class FilterController
         IsActive = false;
         MarkedOnly = false;
         _appliedConditions = null;
+        _appliedInputs = null;
         MessageOptions = FilterTextOptions.Default;
         TagOptions = FilterTextOptions.Default;
         PidExclude = false;
@@ -468,6 +482,96 @@ public sealed class FilterController
         }
         RaiseChanged();
     }
+
+    /// <summary>
+    /// 过滤快照出口（本 change D2）：取最近一次成功生效时的条件原文与开关；
+    /// 未生效（含已清除 / 已重置）时返回空快照，调用方按「未设置过滤」处理。
+    /// 未提交的编辑不进入快照。
+    /// </summary>
+    public FilterSnapshotSettings CaptureSnapshot()
+    {
+        if (_appliedConditions is not { } conditions || _appliedInputs is not { } inputs)
+        {
+            return new FilterSnapshotSettings();
+        }
+        return new FilterSnapshotSettings
+        {
+            Message = Normalize(inputs.Message),
+            Pid = Normalize(inputs.Pid),
+            Tid = Normalize(inputs.Tid),
+            Tag = Normalize(inputs.Tag),
+            Minute = Normalize(inputs.Minute),
+            Ecu = Normalize(inputs.Ecu),
+            Session = Normalize(inputs.Session),
+            Mcnt = Normalize(inputs.Mcnt),
+            Noar = Normalize(inputs.Noar),
+            Type = Normalize(inputs.Type),
+            Subtype = Normalize(inputs.Subtype),
+            Apid = Normalize(inputs.Apid),
+            Ctid = Normalize(inputs.Ctid),
+            TimeFrom = Normalize(inputs.TimeFrom),
+            TimeTo = Normalize(inputs.TimeTo),
+            LevelMask = conditions.LevelMask,
+            CrashKinds = conditions.CrashKinds?.ToList(),
+            MessageOptions = ToSnapshotOptions(inputs.MessageOptions),
+            TagOptions = ToSnapshotOptions(inputs.TagOptions),
+            PidExclude = inputs.PidExclude,
+            TidExclude = inputs.TidExclude,
+            MarkedOnly = conditions.MarkedOnly,
+        };
+    }
+
+    /// <summary>
+    /// 回填入口（本 change D3）：按快照写回全部条件输入与开关，不发起查询；
+    /// 生效由调用方走既有 <see cref="ApplyAsync"/>（复用维度裁剪与空条件回落）。
+    /// 快照缺失按未设置过滤处理。
+    /// </summary>
+    public void LoadSnapshot(FilterSnapshotSettings? snapshot)
+    {
+        Input = snapshot?.Message ?? "";
+        PidInput = snapshot?.Pid ?? "";
+        TidInput = snapshot?.Tid ?? "";
+        TagInput = snapshot?.Tag ?? "";
+        MinuteInput = snapshot?.Minute ?? "";
+        EcuInput = snapshot?.Ecu ?? "";
+        SessionInput = snapshot?.Session ?? "";
+        McntInput = snapshot?.Mcnt ?? "";
+        NoarInput = snapshot?.Noar ?? "";
+        TypeInput = snapshot?.Type ?? "";
+        SubtypeInput = snapshot?.Subtype ?? "";
+        ApidInput = snapshot?.Apid ?? "";
+        CtidInput = snapshot?.Ctid ?? "";
+        TimeFromInput = snapshot?.TimeFrom ?? "";
+        TimeToInput = snapshot?.TimeTo ?? "";
+        LevelMask = snapshot?.LevelMask ?? 0;
+        CrashKinds = snapshot?.CrashKinds?.ToArray() ?? [];
+        MessageOptions = FromSnapshotOptions(snapshot?.MessageOptions);
+        TagOptions = FromSnapshotOptions(snapshot?.TagOptions);
+        PidExclude = snapshot?.PidExclude ?? false;
+        TidExclude = snapshot?.TidExclude ?? false;
+        MarkedOnly = snapshot?.MarkedOnly ?? false;
+    }
+
+    /// <summary>快照文本字段归一：空白按未设置（null），保留其余原文。</summary>
+    static string? Normalize(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value;
+
+    /// <summary>文本维度开关转快照形态：缺省口径不落键（null）。</summary>
+    static FilterTextOptionsSettings? ToSnapshotOptions(FilterTextOptions? options) =>
+        options is null || options.IsDefault
+            ? null
+            : new FilterTextOptionsSettings
+            {
+                AllValues = options.AllValues,
+                CaseSensitive = options.CaseSensitive,
+                Exclude = options.Exclude,
+            };
+
+    /// <summary>快照开关转会话形态：缺失按缺省口径。</summary>
+    static FilterTextOptions FromSnapshotOptions(FilterTextOptionsSettings? options) =>
+        options is null
+            ? FilterTextOptions.Default
+            : new FilterTextOptions(options.AllValues, options.CaseSensitive, options.Exclude);
 
     /// <summary>
     /// 采集态开启入口：先等待最近登记的释放任务完成（pending-release，design D2），

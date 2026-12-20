@@ -86,6 +86,21 @@ public sealed class FilterPageProvider : IViewRowSource, IDisposable
     /// <summary>文档行号 → 结果集视图行号（崩溃条目定位用）；委托底层查询的最近命中解析。</summary>
     public long? ResolveDocRow(long docRow) => _query.Resolve(docRow);
 
+    /// <summary>该文档行是否属于命中集（采集期「仅看标记」交集判定用，本 change D5）。</summary>
+    public bool IsHitRow(long docRow) =>
+        docRow >= 0 && _query.Resolve(docRow) == docRow;
+
+    /// <summary>按文档行号取该命中行的行记录；该行不在命中集时返回 null（本 change D5）。</summary>
+    public LogcorePageRow? TryGetHitRow(long docRow)
+    {
+        if (!IsHitRow(docRow))
+        {
+            return null;
+        }
+        var page = _query.GetPage(docRow, 1);
+        return page.Rows.Length > 0 && page.Rows[0].Ord == docRow ? page.Rows[0] : null;
+    }
+
     public LogcorePageRow? TryGetRow(long index)
     {
         if (index < 0 || (ulong)index >= _hitCount)

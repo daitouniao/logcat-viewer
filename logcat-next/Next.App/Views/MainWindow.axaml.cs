@@ -1003,7 +1003,7 @@ public partial class MainWindow : Window
     /// <summary>
     /// 高级条件面板（design D8）：时间区间起止输入与四个崩溃类别复选框。
     /// 复用级别面板口径——面板内勾选与输入只更新状态，面板关闭统一生效；
-    /// Esc 放弃本次修改，Enter 立即生效；采集态时间输入不可编辑、崩溃类别可用。
+    /// Esc 放弃本次修改，Enter 立即生效；时间区间对文件视图与采集视图都可用（本 change D4）。
     /// </summary>
     void BuildAdvancedFlyout()
     {
@@ -1103,12 +1103,13 @@ public partial class MainWindow : Window
 
     void SyncAdvancedPanel()
     {
-        var capturing = _vm.CaptureActive;
         _advancedFromBox!.Text = _vm.TimeFromText;
         _advancedToBox!.Text = _vm.TimeToText;
-        // 采集态时间区间输入不可编辑，崩溃类别保持可用（spec 时间区间条件 / 崩溃类别条件）
-        _advancedFromBox.IsEnabled = !capturing;
-        _advancedToBox.IsEnabled = !capturing;
+        // 时间区间对文件视图与采集视图都可用（本 change D4）：入口可用性由文档与查询态决定，
+        // 不再因采集态禁用；进入采集时该条件按快照保留。
+        var enabled = _vm.FilterEnabled;
+        _advancedFromBox.IsEnabled = enabled;
+        _advancedToBox.IsEnabled = enabled;
         _advancedSuppress = true;
         foreach (var check in _advancedKindChecks)
         {
@@ -1549,12 +1550,7 @@ public partial class MainWindow : Window
         {
             return;
         }
-        if (e.Key == Key.Escape && !_vm.IsFiltering)
-        {
-            ClearFilterAndFocus();
-            e.Handled = true;
-            return;
-        }
+        // Esc 不再清除过滤（本 change D8）：日志区按 Esc 不改变条件、视图与计数
         if (e.Key == Key.End && e.KeyModifiers.HasFlag(KeyModifiers.Control) && Scroller.Extent.Height > 0)
         {
             // 跳转文件尾部：滚动到最大偏移，画布按新视口取尾页
@@ -2072,13 +2068,13 @@ public partial class MainWindow : Window
             return;
         }
         e.Handled = true;
+        // 只有非空条件框的 Esc 清空该输入并按其余条件重新生效；
+        // 空条件框 Esc 不清除过滤、不改变视图与快照（本 change D8）
         if (sender is TextBox box && !string.IsNullOrEmpty(box.Text))
         {
             ClearCondition(box);
             _ = ApplyFilterFromInputAsync();
-            return;
         }
-        ClearFilterAndFocus();
     }
 
     /// <summary>Esc 清当前条件框（spec 清除过滤）：只清该框，其余条件重新生效。</summary>
@@ -2121,25 +2117,6 @@ public partial class MainWindow : Window
     }
 
     void OnAutoApplyDue() => _ = ApplyFilterFromInputAsync(auto: true);
-
-    void ClearFilterAndFocus()
-    {
-        if (_vm.IsFiltering)
-        {
-            return;
-        }
-        var anchor = CaptureFilterAnchor();
-        if (anchor.HasSelection)
-        {
-            // 选中行恢复口径（spec 清除过滤与恢复位置）：按选中行源行号 + 屏幕偏移恢复并保持选中
-            _vm.ClearFilter(anchor.DocRow, anchor.RowOffset, hasSelection: true);
-        }
-        else
-        {
-            _vm.ClearFilter(VisibleFirstDocRow());
-        }
-        Scroller.Focus();
-    }
 
     /// <summary>
     /// 套用 / 清除过滤的锚点（design D5）：有选中行时为选择锚点行（MarkTarget 规则）及其相对视口顶部的行偏移；

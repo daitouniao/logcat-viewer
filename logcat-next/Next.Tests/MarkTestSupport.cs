@@ -10,6 +10,9 @@ internal static class MarkTestSupport
     static readonly Dictionary<string, string> Zh = new()
     {
         ["Status.Loaded"] = "已加载 {0:N0} 行",
+        ["Status.FilterNoHits"] = "当前过滤无命中",
+        ["Status.MarkedOnlyNoMarks"] = "当前源没有标记行",
+        ["Status.Copied"] = "已复制 {0:N0} 行",
         ["Filter.MarkedOnly"] = "仅看标记 ({0:N0})",
         ["Filter.MarkedOnlyShort"] = "[{0:N0}]",
         ["Mark.Marked"] = "已标记第 {0:N0} 行",
@@ -50,6 +53,9 @@ internal static class MarkTestSupport
     static readonly Dictionary<string, string> En = new()
     {
         ["Status.Loaded"] = "Loaded {0:N0} rows",
+        ["Status.FilterNoHits"] = "No rows match the current filter",
+        ["Status.MarkedOnlyNoMarks"] = "No marked rows in the current source",
+        ["Status.Copied"] = "Copied {0:N0} rows",
         ["Filter.MarkedOnly"] = "Marked only ({0:N0})",
         ["Filter.MarkedOnlyShort"] = "[{0:N0}]",
         ["Mark.Marked"] = "Marked row {0:N0}",

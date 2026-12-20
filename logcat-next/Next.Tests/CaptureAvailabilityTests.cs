@@ -10,6 +10,7 @@ namespace Next.Tests;
 /// 采集期间可用性（tasks 4.3/5.5/6.1/6.3/6.5）：过滤可用、标记与另存为禁用、
 /// 打开禁用、清空禁用与最近文件不写入。
 /// </summary>
+[Collection("app-storage")]
 public class CaptureAvailabilityTests
 {
     static MainViewModel MakeViewModel()
@@ -21,14 +22,14 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void CaptureEnablesFilterButNotMarkedOnly()
+    public void CaptureEnablesFilterAndMarkedOnly()
     {
         var vm = MakeViewModel();
         vm.SetCaptureStateForTest(CaptureState.Capturing);
 
         Assert.True(vm.FilterEnabled);
         Assert.True(vm.TextFilterEnabled);
-        Assert.False(vm.MarkedOnlyEnabled);
+        Assert.True(vm.MarkedOnlyEnabled);   // 采集期由宿主叠加求交，开关可用（本 change D5）
         Assert.True(vm.HasRows);
     }
 
@@ -44,14 +45,14 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void CaptureEnablesMarksButDisablesMarkedOnlyAndSaveAs()
+    public void CaptureEnablesMarksAndMarkedOnlyButDisablesSaveAs()
     {
         var vm = MakeViewModel();
         vm.SetPathsForTest(@"C:\tmp\capture.log", null);
         vm.SetCaptureStateForTest(CaptureState.Capturing);
 
         Assert.True(vm.MarksEnabled);
-        Assert.False(vm.MarkedOnlyEnabled);
+        Assert.True(vm.MarkedOnlyEnabled);
         Assert.False(vm.CanSaveAs);
         Assert.False(vm.OpenEnabled);
         Assert.False(vm.DeviceSelectionEnabled);
@@ -70,16 +71,16 @@ public class CaptureAvailabilityTests
     }
 
     [Fact]
-    public void Capture_MarkedOnly_StillDisabled()
+    public void Capture_MarkedOnly_Available()
     {
         var vm = MakeViewModel();
         vm.SetCaptureStateForTest(CaptureState.Capturing);
         Assert.True(vm.MarksEnabled);
-        Assert.False(vm.MarkedOnlyEnabled);
+        Assert.True(vm.MarkedOnlyEnabled);
 
         vm.SetCaptureStateForTest(CaptureState.Stopping);
         Assert.True(vm.MarksEnabled);
-        Assert.False(vm.MarkedOnlyEnabled);
+        Assert.True(vm.MarkedOnlyEnabled);   // 仅导出中禁用
     }
 
     [Fact]

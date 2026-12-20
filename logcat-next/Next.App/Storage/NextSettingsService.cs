@@ -32,6 +32,7 @@ public sealed class NextSettingsService : ISettingsService
         Value.HiddenColumnsByFormat ??= new Dictionary<string, List<string>>(StringComparer.Ordinal);
         Value.DltTypes ??= new DltTypeSettings();
         Value.Favorites ??= new FavoriteSettings();
+        Value.FilterByFormat ??= new Dictionary<string, FilterSnapshotSettings>(StringComparer.Ordinal);
         // 旧版全局列宽只读迁移：仅当按格式记录尚无 Logcat 套时作为初值（spec 迁移场景）
         if (Value.ColumnWidths is { Length: > 0 } legacy
             && legacy.All(width => width > 0)
@@ -240,6 +241,34 @@ public sealed class NextSettingsService : ISettingsService
         return true;
     }
 
+    /// <summary>某源格式的过滤快照；无记录（含已清除）时返回 null，调用方按未设置过滤处理。</summary>
+    public FilterSnapshotSettings? FilterStateFor(string format) =>
+        Value.FilterByFormat is { } map && map.TryGetValue(Key(format), out var snapshot)
+            ? snapshot
+            : null;
+
+    /// <summary>
+    /// 记录某源格式的过滤快照并整体落盘（本 change D1/D2）：空快照等价于清除该格式记录，
+    /// 无实际变化时不写盘；其他设置项不受影响。
+    /// </summary>
+    public void SetFilterState(string format, FilterSnapshotSettings? snapshot)
+    {
+        Value.FilterByFormat ??= new Dictionary<string, FilterSnapshotSettings>(StringComparer.Ordinal);
+        var key = Key(format);
+        if (snapshot is null || snapshot.IsEmpty)
+        {
+            if (!Value.FilterByFormat.Remove(key))
+            {
+                return;
+            }
+        }
+        else
+        {
+            Value.FilterByFormat[key] = snapshot;
+        }
+        Persist();
+    }
+
     /// <summary>
     /// 记录某源格式一次列宽调整并落盘（拖拽结束 / 捕获丢失时调用，拖动过程不写盘）。
     /// 按列标识写入（本 change D8）。
@@ -329,5 +358,6 @@ public sealed class NextSettingsService : ISettingsService
         Favorites = Value.Favorites,
         WindowGeometry = Value.WindowGeometry,
         LogFontSize = Value.LogFontSize,
+        FilterByFormat = Value.FilterByFormat,
     });
 }

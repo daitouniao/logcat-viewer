@@ -71,6 +71,24 @@ public class LocalizationTests
         Assert.StartsWith("Exported", en["Export.Completed"]);
     }
 
+    /// <summary>无命中 / 无标记提示键双语在位（本 change 任务 8.2，§一.4 口径）。</summary>
+    [Fact]
+    public void FilterHintKeysExistInBothLanguages()
+    {
+        var (zh, en) = RealStrings();
+        Assert.NotEmpty(zh); // 先断言扫到了东西（防假绿）
+        string[] keys = ["Status.FilterNoHits", "Status.MarkedOnlyNoMarks"];
+        foreach (var key in keys)
+        {
+            Assert.True(zh.ContainsKey(key), $"zh 缺 {key}");
+            Assert.True(en.ContainsKey(key), $"en 缺 {key}");
+        }
+        Assert.Equal("当前过滤无命中", zh["Status.FilterNoHits"]);
+        Assert.Equal("No rows match the current filter", en["Status.FilterNoHits"]);
+        Assert.Equal("当前源没有标记行", zh["Status.MarkedOnlyNoMarks"]);
+        Assert.Equal("No marked rows in the current source", en["Status.MarkedOnlyNoMarks"]);
+    }
+
     /// <summary>文件变更检测与重载键双语在位（§一.4 口径：双语各断言，防单边漏键）。</summary>
     [Fact]
     public void FileChangeKeysExistInBothLanguages()

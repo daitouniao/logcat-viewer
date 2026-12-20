@@ -13,6 +13,7 @@ namespace Next.Tests;
 /// 重载失败停止；代次与路径校验；确认后的整份重载与失败错误提示；手动重载门控。
 /// 监测器经工厂注入（手动调度推进），装载走真实引擎（TempScope 口径）。
 /// </summary>
+[Collection("app-storage")]
 public class MainViewModelReloadTests
 {
     static readonly DateTime BaseWrite = new(2026, 12, 6, 12, 0, 0, DateTimeKind.Utc);
@@ -334,7 +335,7 @@ public class MainViewModelReloadTests
     }
 
     [Fact]
-    public async Task ReloadResetsFilterAndSelection()
+    public async Task ReloadRestoresFilterFromSnapshot()
     {
         using var scope = new TempScope();
         var factory = new FakeMonitorFactory();
@@ -342,6 +343,7 @@ public class MainViewModelReloadTests
         var vm = new MainViewModel(MakeLocalization(), openQuery: _ => query, createFileMonitor: factory.Create);
         var path = WriteLog(scope.Root, 1);
         await PumpUntil(vm.LoadFileAsync(path), ReloadTimeout);
+        await PumpUntil(vm.FilterRestoreTaskForTest, ReloadTimeout);
         vm.AttachDocumentForTest(new MarkTestSupport.StubView { TotalRows = 1000 }, 1000);
         vm.SetPathsForTest(null, path);
         vm.FilterText = "hit";
@@ -349,9 +351,10 @@ public class MainViewModelReloadTests
         Assert.True(vm.IsFilterActive);
 
         await PumpUntil(vm.ReloadCurrentFileAsync(), ReloadTimeout);
+        await PumpUntil(vm.FilterRestoreTaskForTest, ReloadTimeout);
 
-        Assert.False(vm.IsFilterActive);   // 过滤与选中沿「打开同一文件」口径重置
-        Assert.Equal(string.Empty, vm.FilterText);
+        Assert.True(vm.IsFilterActive);   // 重载复用装载路径：按快照恢复过滤（本 change D3）
+        Assert.Equal("hit", vm.FilterText);
         Assert.Equal(1ul, vm.TotalRows);
     }
 

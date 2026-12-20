@@ -21,6 +21,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
 {
     LogcoreSource? _source;
     MarkController? _marks;
+    /// <summary>采集期「仅看标记」叠加视图（本 change D5）：非空时取代命中视图作为呈现供给。</summary>
+    MarkedIntersectionView? _markedOverlay;
+    /// <summary>最近一次装载 / 采集就绪后启动的过滤恢复任务（测试 seam 用于等待收口）。</summary>
+    Task? _filterRestore;
     IViewRowSource? _fullView;
     IViewRowSource? _provider;
     ulong _totalRows;
@@ -208,6 +212,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     ? "Status.CaptureFilterSwitching"
                     : "Status.Filtering"];
             }
+            // 无命中 / 无标记提示（本 change D6/D8）：优先于采集状态与装载完成，
+            // 复制反馈、保存结果、错误等临时信息仍优先于提示
+            if (FilterStatusHint() is { } hint)
+            {
+                return _loc[hint];
+            }
             var text = _statusKey is null ? "" : _loc[_statusKey];
             try
             {
@@ -239,6 +249,36 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
             return text;
         }
+    }
+
+    /// <summary>
+    /// 无命中 / 无标记提示的文案键（本 change D6）：过滤生效且没有可呈现行时给出；
+    /// 「仅看标记」叠加为空时区分「源无标记」与「过滤无命中」。临时信息（复制、保存、错误）
+    /// 优先于提示——仅在静息状态文案上叠加。
+    /// </summary>
+    string? FilterStatusHint()
+    {
+        if (!_filter.IsActive)
+        {
+            return null;
+        }
+        if (_statusKey is not (null or ""
+            or "Status.Loaded" or "Status.Empty"
+            or "Status.CaptureRunning" or "Status.CaptureEmpty" or "Status.CapturePromoted"
+            or "Status.CaptureDeviceLostPromoted" or "Status.CaptureRecovered"
+            or "Status.ClearLogCaptureRestarted" or "Status.ClearLogPartial"))
+        {
+            return null;
+        }
+        if (_markedOverlay is { } overlay)
+        {
+            if (overlay.TotalRows > 0)
+            {
+                return null;
+            }
+            return overlay.SourceHasNoMarks ? "Status.MarkedOnlyNoMarks" : "Status.FilterNoHits";
+        }
+        return _filter.HitCount == 0 ? "Status.FilterNoHits" : null;
     }
 
     /// <summary>
@@ -342,7 +382,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var duration = FilterDuration.Format(elapsed, key => _loc[key]);
             try
             {
-                return string.Format(_loc["Filter.Counter"], _filter.HitCount, TotalRows, duration);
+                // 采集期「仅看标记」叠加时命中数取交集大小（本 change D5）
+                var hits = _markedOverlay?.TotalRows ?? _filter.HitCount;
+                return string.Format(_loc["Filter.Counter"], hits, TotalRows, duration);
             }
             catch (FormatException)
             {
@@ -376,8 +418,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>标记入口与导航的可用性（采集期间同样可用）。</summary>
     public bool MarksEnabled => HasRows && _marks is not null;
 
-    /// <summary>「仅看标记」复选框可用性：采集期与导出中禁用。</summary>
-    public bool MarkedOnlyEnabled => MarksEnabled && !CaptureActive && !ExportActive;
+    /// <summary>「仅看标记」复选框可用性：采集期可用（由宿主叠加求交，本 change D5）；导出中禁用。</summary>
+    public bool MarkedOnlyEnabled => MarksEnabled && !ExportActive;
 
     /// <summary>装载渐进进行中（导出门控；与状态栏装载进度同源）。</summary>
     public bool IsLoading => _progress is not null;
@@ -556,7 +598,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>复选框说明文字：方括号包裹当前源标记总数（如 `[3]`）。</summary>
     public string MarkedOnlyCheckText => string.Format(_loc["Filter.MarkedOnlyShort"], MarkCount);
 
-    /// <summary>级别入口与「仅看标记」的可用性：采集中仅级别可用；「仅看标记」由 MarkedOnlyEnabled 独立于采集态禁用。</summary>
+    /// <summary>级别入口与「仅看标记」的可用性：采集期两者均可用；导出中整体禁用。</summary>
     public bool FilterEnabled => HasRows && !_filter.IsFiltering && !(_captureState is CaptureState.Starting or CaptureState.Stopping) && !ExportActive;
 
     /// <summary>五个文本条件的可用性：采集运行中可用；启动 / 停止收尾与查询进行中保持可编辑。</summary>
@@ -1085,6 +1127,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
             // 新文档口径就绪（换文件 / 首次装载）：弹窗打开时按新文件全量刷新（design D9）
             _statsLastFilterActive = _filter.IsActive;
             RaiseStatsScopeVersion();
+            // 按目标格式恢复过滤（本 change D3/D4）：列集、provider 与标记源均已就绪
+            if (rows > 0)
+            {
+                _filterRestore = RestoreFilterForFormatAsync(_sourceFormat);
+            }
             });
         }
         catch (OperationCanceledException)
@@ -2184,6 +2231,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         SetCaptureState(CaptureState.Capturing);
         SetChannel("AdbCapture");
         SetStatus("Status.CaptureRunning", SelectedDevice?.Display ?? "", controller.Rows);
+        // 采集视图就绪后按 logcat 快照恢复过滤（本 change D3/D4）：不隐式清除既有条件
+        _filterRestore = RestoreFilterForFormatAsync(_sourceFormat);
     }
 
     void OnCaptureChanged()
@@ -2204,11 +2253,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 {
                     var counts = controller.FilterCounts;
                     _filter.UpdateLiveCounts(counts.MatchedTotalRows, counts.DocTotalRows);
-                    // 命中视图行数取命中数，不用文档行数覆盖
-                    ViewRowCount = _filter.View?.TotalRows ?? 0;
-                    if (FollowEnabled && counts.MatchedRows > 0)
+                    if (_markedOverlay is { } overlay)
                     {
-                        ScrollRequested?.Invoke((long)ViewRowCount - 1, 0);
+                        // 增量只复检新增水位之后的标记行（本 change D5），命中数取交集大小
+                        overlay.RefreshAppended();
+                        RefreshMarkedOverlay();
+                    }
+                    else
+                    {
+                        // 命中视图行数取命中数，不用文档行数覆盖
+                        ViewRowCount = _filter.View?.TotalRows ?? 0;
+                        if (FollowEnabled && counts.MatchedRows > 0)
+                        {
+                            ScrollRequested?.Invoke((long)ViewRowCount - 1, 0);
+                        }
                     }
                 }
                 else
@@ -2237,6 +2295,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     void FinishStopPromoted(CaptureController controller, CaptureStopOutcome outcome)
     {
         _filter.LiveMode = false;   // 提升后改条件走文件查询路径
+        ReleaseMarkedOverlay();     // 提升后不再是采集视图，叠加求交随之释放（本 change D5）
         var source = controller.TakePromotedSource();
         if (source is null)
         {
@@ -2290,6 +2349,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     void ResetCaptureDocument(CaptureController controller)
     {
         _filter.LiveMode = false;
+        ReleaseMarkedOverlay();
         _filter.Reset();   // 源关闭：过滤与命中视图一并清除
         UnhookCapture(controller);
         controller.Dispose();
@@ -2330,6 +2390,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 _filter.LiveMode = false;
+                ReleaseMarkedOverlay();
                 _filter.Reset();   // 落盘失败兜底：清空过滤与命中视图，不重放旧条件
                 _fallbackCopyPath = copy;
                 _source = loaded.Source;
@@ -2348,6 +2409,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 SetCaptureState(CaptureState.Failed);
                 SetChannel("AdbCapture");
                 SetStatus("Status.CaptureRecovered");
+                // 兜底副本作为文件视图：按 logcat 快照重新判定副本（本 change D7，不重放旧命中对象）
+                _filterRestore = RestoreFilterForFormatAsync(_sourceFormat);
             });
         }
         catch (Exception error)
@@ -2406,6 +2469,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _filter.LiveMode = live;
         if (live)
         {
+            // 叠加引用的是旧命中集：切换条件前先释放，避免沿用已退役结果集（本 change D5）
+            ReleaseMarkedOverlay();
             // 跟随态过滤生效跳到命中视图末尾；暂停态沿用调用方给的锚点。
             // 跟随与选择互斥（spec 采集态）：跟随态选择集合为空，防御性复位入参。
             if (FollowEnabled)
@@ -2420,6 +2485,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var action = await _filter.ApplyAsync(anchorDocRow, TotalRows, rowOffset, hasSelection);
         if (action == FilterAction.Applied)
         {
+            PersistFilterSnapshot();   // 成功生效：按该源格式记录条件（本 change D2）
+            // 采集期「仅看标记」由宿主叠加（本 change D5）：引擎命中集作底表，视图取标记交集
+            RebuildMarkedOverlayIfNeeded(live);
             if (live)
             {
                 // 命中视图已用新查询开启命中数建立（opened.Hits），此处不再用 FilterCounts 覆盖；
@@ -2433,6 +2501,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
         else if (action == FilterAction.Cleared)
         {
+            ClearFilterSnapshot();   // 清空全部条件后生效：该格式快照一并清空（本 change D2/D8）
+            ReleaseMarkedOverlay();
             RestoreStatusAfterClear();
         }
         if (action != FilterAction.Busy)
@@ -2525,9 +2595,105 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var action = _filter.Clear(visibleFirstDocRow, rowOffset, hasSelection);
         if (action == FilterAction.Cleared)
         {
+            ClearFilterSnapshot();   // 显式清除：该格式快照一并清空（spec 清除过滤后不再恢复）
+            ReleaseMarkedOverlay();
             RestoreStatusAfterClear();
         }
         return action;
+    }
+
+    /// <summary>
+    /// 采集期「仅看标记」叠加的建立 / 释放（本 change D5）：引擎命中集作底表，
+    /// 视图取「标记行 ∩ 命中集」；关闭开关或非采集视图时释放叠加回到引擎命中视图。
+    /// </summary>
+    void RebuildMarkedOverlayIfNeeded(bool live)
+    {
+        var hadOverlay = _markedOverlay is not null;
+        ReleaseMarkedOverlay();
+        if (!live || !_filter.MarkedOnly || _marks is null || _filter.View is not FilterPageProvider hits)
+        {
+            if (hadOverlay)
+            {
+                // 释放叠加后回到引擎命中视图（全量视图在无命中时兜底）
+                var fallback = _filter.View ?? _fullView;
+                if (!ReferenceEquals(Provider, fallback))
+                {
+                    Provider = fallback;
+                }
+                ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
+            }
+            return;
+        }
+        var overlay = new MarkedIntersectionView(hits, _marks);
+        _markedOverlay = overlay;
+        Provider = overlay;
+        ViewRowCount = overlay.TotalRows;
+        if (FollowEnabled && overlay.TotalRows > 0)
+        {
+            ScrollRequested?.Invoke((long)overlay.TotalRows - 1, 0);
+        }
+    }
+
+    void ReleaseMarkedOverlay()
+    {
+        var overlay = _markedOverlay;
+        _markedOverlay = null;
+        overlay?.Dispose();
+    }
+
+    /// <summary>交集变化后刷新呈现供给与计数（本 change D5）：跟随态贴到末条交集命中。</summary>
+    void RefreshMarkedOverlay()
+    {
+        if (_markedOverlay is not { } overlay)
+        {
+            return;
+        }
+        Provider = overlay;
+        ViewRowCount = overlay.TotalRows;
+        Raise(nameof(CounterText));
+        if (FollowEnabled && overlay.TotalRows > 0)
+        {
+            ScrollRequested?.Invoke((long)overlay.TotalRows - 1, 0);
+        }
+    }
+
+    /// <summary>
+    /// 记录当前源格式的过滤快照（本 change D2）：只写成功生效过的条件与开关；
+    /// 未挂源（无文档 / 无采集会话）时不记录，避免脱附视图写入跨文档的设置。
+    /// </summary>
+    void PersistFilterSnapshot()
+    {
+        if (_source is null && _capture is null)
+        {
+            return;
+        }
+        AppStorage.Current?.SetFilterState(_sourceFormat, _filter.CaptureSnapshot());
+    }
+
+    /// <summary>清空当前源格式的过滤快照（显式清除过滤时调用）。</summary>
+    void ClearFilterSnapshot()
+    {
+        if (_source is null && _capture is null)
+        {
+            return;
+        }
+        AppStorage.Current?.SetFilterState(_sourceFormat, null);
+    }
+
+    /// <summary>
+    /// 按目标源格式恢复过滤快照（本 change D3/D4）：调用时列集与视图须已就绪
+    /// （文件装载完成 / 采集视图就绪 / 兜底副本就绪），写回输入与开关后走既有生效链路，
+    /// 复用维度裁剪与空条件回落；无快照时保持全量视图。
+    /// </summary>
+    async Task RestoreFilterForFormatAsync(string format)
+    {
+        if (AppStorage.Current?.FilterStateFor(format) is not { IsEmpty: false } snapshot)
+        {
+            return;
+        }
+        _filter.LoadSnapshot(snapshot);
+        RaiseFilterInputs();
+        await ApplyFilterAsync(0);
     }
 
     /// <summary>「仅看标记」开关切换后立即按当前锚点重建视图（查询进行中忽略）。</summary>
@@ -2670,6 +2836,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>测试 seam：过滤状态机（不经文件装载即可驱动）。</summary>
     internal FilterController Filter => _filter;
 
+    /// <summary>测试 seam：按目标格式执行过滤快照恢复（真实路径由装载 / 采集就绪 / 兜底触发）。</summary>
+    internal Task RestoreFilterForFormatForTest(string format) => RestoreFilterForFormatAsync(format);
+
+    /// <summary>测试 seam：等待最近一次恢复任务收口。</summary>
+    internal Task FilterRestoreTaskForTest => _filterRestore ?? Task.CompletedTask;
+
     /// <summary>测试 seam：直接切换采集状态（可用性断言）。</summary>
     internal void SetCaptureStateForTest(CaptureState state) => SetCaptureState(state);
 
@@ -2745,6 +2917,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             _ = Task.Run(retired.Dispose);
         }
+        ReleaseMarkedOverlay();
         _filter.Reset();
         Provider = null;
         ViewRowCount = 0;
@@ -2794,6 +2967,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(MarkedOnlyCheckText));
         Raise(nameof(MarksEnabled));
         Raise(nameof(CanClearMarks));
+        // 打标 / 取消即时反映到交集视图（本 change D5）：无需重新判定关键词
+        if (_markedOverlay is { } overlay && _captureState == CaptureState.Capturing)
+        {
+            overlay.Refresh();
+            RefreshMarkedOverlay();
+        }
     }
 
     async Task SetErrorAsync(string key, params object?[] args)
@@ -3000,24 +3179,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>剪贴板写入失败：应用保持可用。</summary>
     public void ShowCopyClipboardFailed() => SetStatus("Status.CopyClipboardFailed");
 
-    void OnFilterChanged()
+    /// <summary>条件输入与开关的界面刷新：快照回填后立即呈现，不必等查询完成。</summary>
+    void RaiseFilterInputs()
     {
-        // 统计口径跟随已生效条件（design D3）：仅在生效 / 清除翻转时通知弹窗刷新，
-        // 输入原文变化不触发（未生效的输入不是口径）。
-        var filterActiveNow = _filter.IsActive;
-        if (_statsLastFilterActive != filterActiveNow)
-        {
-            _statsLastFilterActive = filterActiveNow;
-            RaiseStatsScopeVersion();
-        }
-        // 结果集未替换（同一供给对象）时不重复通知：采集期实时计数刷新不再触发
-        // 窗口按 Provider 变化清空选择（spec 采集期实时刷新不清空行选择）
-        var nextProvider = _filter.View ?? _fullView;
-        if (!ReferenceEquals(Provider, nextProvider))
-        {
-            Provider = nextProvider;
-        }
-        ViewRowCount = _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
         Raise(nameof(FilterText));
         Raise(nameof(PidText));
         Raise(nameof(TidText));
@@ -3035,12 +3199,36 @@ public sealed class MainViewModel : INotifyPropertyChanged
         Raise(nameof(TimeToText));
         Raise(nameof(CrashKinds));
         Raise(nameof(LevelMask));
+        Raise(nameof(MarkedOnly));
+    }
+
+    void OnFilterChanged()
+    {
+        // 统计口径跟随已生效条件（design D3）：仅在生效 / 清除翻转时通知弹窗刷新，
+        // 输入原文变化不触发（未生效的输入不是口径）。
+        var filterActiveNow = _filter.IsActive;
+        if (_statsLastFilterActive != filterActiveNow)
+        {
+            _statsLastFilterActive = filterActiveNow;
+            RaiseStatsScopeVersion();
+        }
+        // 结果集未替换（同一供给对象）时不重复通知：采集期实时计数刷新不再触发
+        // 窗口按 Provider 变化清空选择（spec 采集期实时刷新不清空行选择）
+        var overlay = _markedOverlay;
+        var nextProvider = (IViewRowSource?)overlay ?? _filter.View ?? _fullView;
+        if (!ReferenceEquals(Provider, nextProvider))
+        {
+            Provider = nextProvider;
+        }
+        ViewRowCount = overlay is not null
+            ? overlay.TotalRows
+            : _filter.IsActive ? _filter.View?.TotalRows ?? 0 : TotalRows;
+        RaiseFilterInputs();
         Raise(nameof(AppliedLevelMask));
         Raise(nameof(LevelSummary));
         Raise(nameof(FilterErrorField));
         Raise(nameof(FilterEnabled));
         Raise(nameof(TextFilterEnabled));
-        Raise(nameof(MarkedOnly));
         Raise(nameof(MarkedOnlyText));
         Raise(nameof(IsFiltering));
         Raise(nameof(IsFilterActive));

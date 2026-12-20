@@ -1523,9 +1523,6 @@ impl SourceHandle {
         if expr.marked_only == Some(true) {
             return Err(CoreError::invalid_arg("markedOnly"));
         }
-        if expr.time_range.is_some() {
-            return Err(CoreError::invalid_arg("timeRange"));
-        }
         let compiled = expr.compile()?;
         let (mut slot, token) = self.shared.live_query.begin()?;
         let opened = (|| {

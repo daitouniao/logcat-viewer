@@ -191,6 +191,11 @@ fn batch(prefix: &str, count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// 指定时间戳（`MM-DD HH:MM:SS`）与正文的一行采集内容，用于时间区间类用例。
+fn stamped(ts: &str, message: &str) -> Vec<u8> {
+    format!("{ts}.000  1  2 I Tag: {message}").into_bytes()
+}
+
 fn exclusive_hold(path: &Path) -> File {
     use std::os::windows::fs::OpenOptionsExt;
     OpenOptions::new()
@@ -4332,15 +4337,109 @@ fn live_query_crash_kinds_out_of_range_rejected() {
 }
 
 #[test]
-fn time_range_filter_live_query_rejected() {
+fn time_range_filter_live_query_supported() {
     let dir = temp_dir("live-time-range");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        stamped("11-14 12:00:01", "in"),
+        stamped("11-14 12:00:02", "in"),
+        stamped("11-14 12:00:05", "out"),
+    ])
+    .unwrap();
+    wait_rows(&h, 3);
+    let q = crate::query::open(
+        &h,
+        r#"{"timeRange":{"from":"11-14 12:00:01","to":"11-14 12:00:02"}}"#,
+    )
+    .expect("采集查询应支持时间区间条件");
+    assert_eq!(q.row_count().unwrap(), 2, "回填只含闭区间内的行");
+    assert_eq!(q.live_rows_for_test(), vec![0, 1]);
+    drop(q);
+    let ok = crate::query::open(&h, "{}").expect("释放后可重新开启");
+    drop(ok);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_time_range_applies_to_new_batches() {
+    let dir = temp_dir("live-time-range-batches");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        stamped("11-14 12:00:01", "first"),
+        stamped("11-14 12:00:03", "second"),
+    ])
+    .unwrap();
+    wait_rows(&h, 2);
+    let q = crate::query::open(
+        &h,
+        r#"{"timeRange":{"from":"11-14 12:00:01","to":"11-14 12:00:02"}}"#,
+    )
+    .unwrap();
+    assert_eq!(q.row_count().unwrap(), 1);
+    h.feed(vec![
+        stamped("11-14 12:00:01", "third"),
+        stamped("11-14 12:00:09", "fourth"),
+    ])
+    .unwrap();
+    wait_rows(&h, 4);
+    assert_eq!(q.row_count().unwrap(), 2, "新批次按同一区间判定");
+    assert_eq!(q.live_rows_for_test(), vec![0, 2]);
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_time_range_with_message_combination() {
+    let dir = temp_dir("live-time-range-msg");
+    let h = device_plan(&dir);
+    h.commit().unwrap();
+    h.feed(vec![
+        stamped("11-14 12:00:01", "hit one"),
+        stamped("11-14 12:00:05", "miss"),
+        stamped("11-14 12:00:06", "hit two"),
+        stamped("11-14 12:00:20", "hit three"),
+    ])
+    .unwrap();
+    wait_rows(&h, 4);
+    let q = crate::query::open(
+        &h,
+        r#"{"timeRange":{"from":"11-14 12:00:01","to":"11-14 12:00:09"},"msg":{"values":["hit"]}}"#,
+    )
+    .expect("时间区间与正文条件应可组合");
+    assert_eq!(q.live_rows_for_test(), vec![0, 2], "两者必须同时满足");
+    drop(q);
+    h.close().unwrap();
+    drop(h);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_filter_time_range_invalid_rejected() {
+    let dir = temp_dir("live-time-range-invalid");
     let h = device_plan(&dir);
     h.commit().unwrap();
     h.feed(batch("t", 2)).unwrap();
     wait_rows(&h, 2);
-    let err = crate::query::open(&h, r#"{"timeRange":{"from":"10-12 15:00:00"}}"#)
+    let err = crate::query::open(&h, r#"{"timeRange":{"from":"13-14 12:00:00"}}"#)
         .err()
-        .expect("采集查询携带时间区间应被拒");
+        .expect("月份越界应被拒");
+    assert_eq!(err.code, INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|value| value.as_str()),
+        Some("timeRange.from")
+    );
+    let err = crate::query::open(
+        &h,
+        r#"{"timeRange":{"from":"11-14 15:00:00","to":"11-14 14:00:00"}}"#,
+    )
+    .err()
+    .expect("起止颠倒应被拒");
     assert_eq!(err.code, INVALID_ARG);
     assert_eq!(
         err.params.get("field").and_then(|value| value.as_str()),

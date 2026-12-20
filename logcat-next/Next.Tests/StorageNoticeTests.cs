@@ -10,6 +10,7 @@ namespace Next.Tests;
 /// 仅会话内降级时状态栏明示被置位、文案含本地化类别与原因摘要；正常持久化时槽位隐藏。
 /// 双语各生成断言一遍；AppStorage 为静态装配，用例自行 Initialize 并在收尾复位。
 /// </summary>
+[Collection("app-storage")]
 public class StorageNoticeTests : IDisposable
 {
     static readonly Dictionary<string, string> Zh = new()

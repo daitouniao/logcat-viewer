@@ -45,6 +45,83 @@ public sealed class NextSettings
 
     /// <summary>日志列表字号档位；仅 9/10/11/12/14 有效，缺失或非法按缺省 10。</summary>
     public int? LogFontSize { get; set; }
+
+    /// <summary>
+    /// 按源格式各成一套的过滤快照（键 = 描述符格式轴取值，本 change D1）：
+    /// 缺失键按未设置过滤处理；某格式清除后其键移除。
+    /// </summary>
+    public Dictionary<string, FilterSnapshotSettings>? FilterByFormat { get; set; }
+}
+
+/// <summary>
+/// 某源格式的过滤快照（本 change D1）：记录最后一次成功生效的条件原文与开关；
+/// 缺失字段按未设置该项处理。
+/// </summary>
+public sealed class FilterSnapshotSettings
+{
+    public string? Message { get; set; }
+    public string? Pid { get; set; }
+    public string? Tid { get; set; }
+    public string? Tag { get; set; }
+    public string? Minute { get; set; }
+    public string? Ecu { get; set; }
+    public string? Session { get; set; }
+    public string? Mcnt { get; set; }
+    public string? Noar { get; set; }
+    public string? Type { get; set; }
+    public string? Subtype { get; set; }
+    public string? Apid { get; set; }
+    public string? Ctid { get; set; }
+    public string? TimeFrom { get; set; }
+    public string? TimeTo { get; set; }
+
+    /// <summary>级别位掩码（0 = 未启用）。</summary>
+    public int LevelMask { get; set; }
+
+    /// <summary>崩溃类别勾选（0–3）；空集合视为未启用。</summary>
+    public List<int>? CrashKinds { get; set; }
+
+    public FilterTextOptionsSettings? MessageOptions { get; set; }
+    public FilterTextOptionsSettings? TagOptions { get; set; }
+    public bool PidExclude { get; set; }
+    public bool TidExclude { get; set; }
+    public bool MarkedOnly { get; set; }
+
+    /// <summary>快照是否表达任何条件：全空快照等价于未设置过滤（不落键、不恢复）。</summary>
+    public bool IsEmpty =>
+        string.IsNullOrWhiteSpace(Message)
+        && string.IsNullOrWhiteSpace(Pid)
+        && string.IsNullOrWhiteSpace(Tid)
+        && string.IsNullOrWhiteSpace(Tag)
+        && string.IsNullOrWhiteSpace(Minute)
+        && string.IsNullOrWhiteSpace(Ecu)
+        && string.IsNullOrWhiteSpace(Session)
+        && string.IsNullOrWhiteSpace(Mcnt)
+        && string.IsNullOrWhiteSpace(Noar)
+        && string.IsNullOrWhiteSpace(Type)
+        && string.IsNullOrWhiteSpace(Subtype)
+        && string.IsNullOrWhiteSpace(Apid)
+        && string.IsNullOrWhiteSpace(Ctid)
+        && string.IsNullOrWhiteSpace(TimeFrom)
+        && string.IsNullOrWhiteSpace(TimeTo)
+        && LevelMask == 0
+        && CrashKinds is not { Count: > 0 }
+        && (MessageOptions?.IsDefault ?? true)
+        && (TagOptions?.IsDefault ?? true)
+        && !PidExclude
+        && !TidExclude
+        && !MarkedOnly;
+}
+
+/// <summary>快照里的文本维度开关（本 change D1）：仅「全部命中 / 区分大小写 / 排除」三项。</summary>
+public sealed class FilterTextOptionsSettings
+{
+    public bool AllValues { get; set; }
+    public bool CaseSensitive { get; set; }
+    public bool Exclude { get; set; }
+
+    /// <summary>是否与缺省口径一致（任一命中 / 忽略大小写 / 不排除）。</summary>
+    public bool IsDefault => !AllValues && !CaseSensitive && !Exclude;
 }
 
 /// <summary>主窗口几何：位置与尺寸均为 DIP（design D4），最大化时保存最后一次正常态几何。</summary>
@@ -123,6 +200,9 @@ sealed class SettingsFile
     public JsonElement? Favorites { get; set; }
     public JsonElement? WindowGeometry { get; set; }
     public JsonElement? LogFontSize { get; set; }
+
+    /// <summary>过滤快照按原始 JSON 读：整节、单格式条目与单字段三层容错（本 change D1）。</summary>
+    public JsonElement? FilterByFormat { get; set; }
 }
 
 public interface INextSettingsStore
@@ -177,6 +257,7 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
                 Favorites = ReadFavorites(file.Favorites),
                 WindowGeometry = ReadWindowGeometry(file.WindowGeometry),
                 LogFontSize = ReadLogFontSize(file.LogFontSize),
+                FilterByFormat = ReadFilterByFormat(file.FilterByFormat),
             };
         }
         catch (Exception)
@@ -244,6 +325,10 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
         if (settings.LogFontSize is { } fontSize && LogFontSizes.IsAllowed(fontSize))
         {
             toWrite["LogFontSize"] = fontSize;
+        }
+        if (WriteFilterByFormat(settings.FilterByFormat) is { Count: > 0 } filters)
+        {
+            toWrite["FilterByFormat"] = filters;
         }
         // 临时文件名按进程与写入批次唯一（design D9）：多实例并存时互不取走对方的半写文件
         var temp = $"{_path}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}";
@@ -584,6 +669,210 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
         if (favorites.Message is { Count: > 0 } message) section["Message"] = message;
         if (favorites.Apid is { Count: > 0 } apid) section["Apid"] = apid;
         if (favorites.Ctid is { Count: > 0 } ctid) section["Ctid"] = ctid;
+        return section;
+    }
+
+    /// <summary>
+    /// 过滤快照读（本 change D1）：整节非对象作废；单格式条目非对象只丢该条；
+    /// 条目内逐字段容错——非文本维度按未设置、未知维度忽略、级别越界归零、崩溃类别只留 0–3；
+    /// 解析后全空的条目按未设置过滤处理（不保留键）。
+    /// </summary>
+    static Dictionary<string, FilterSnapshotSettings>? ReadFilterByFormat(JsonElement? raw)
+    {
+        if (raw is not { ValueKind: JsonValueKind.Object } obj)
+        {
+            return null;
+        }
+
+        var result = new Dictionary<string, FilterSnapshotSettings>(StringComparer.Ordinal);
+        foreach (var pair in obj.EnumerateObject())
+        {
+            if (pair.Value.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+            var snapshot = ReadFilterSnapshot(pair.Value);
+            if (!snapshot.IsEmpty)
+            {
+                result[pair.Name] = snapshot;
+            }
+        }
+        return result;
+    }
+
+    /// <summary>单格式快照读：每个维度独立容错，坏字段只丢自身。</summary>
+    static FilterSnapshotSettings ReadFilterSnapshot(JsonElement obj)
+    {
+        string? ReadText(string name) =>
+            obj.TryGetProperty(name, out var value)
+            && value.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(value.GetString())
+                ? value.GetString()
+                : null;
+        bool ReadFlag(string name) =>
+            obj.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+
+        return new FilterSnapshotSettings
+        {
+            Message = ReadText("Message"),
+            Pid = ReadText("Pid"),
+            Tid = ReadText("Tid"),
+            Tag = ReadText("Tag"),
+            Minute = ReadText("Minute"),
+            Ecu = ReadText("Ecu"),
+            Session = ReadText("Session"),
+            Mcnt = ReadText("Mcnt"),
+            Noar = ReadText("Noar"),
+            Type = ReadText("Type"),
+            Subtype = ReadText("Subtype"),
+            Apid = ReadText("Apid"),
+            Ctid = ReadText("Ctid"),
+            TimeFrom = ReadText("TimeFrom"),
+            TimeTo = ReadText("TimeTo"),
+            LevelMask = obj.TryGetProperty("LevelMask", out var mask)
+                && mask.ValueKind == JsonValueKind.Number
+                && mask.TryGetInt32(out var maskValue)
+                && maskValue is >= 0 and <= FilterConditions.AllLevelsMask
+                    ? maskValue
+                    : 0,
+            CrashKinds = ReadCrashKinds(obj),
+            MessageOptions = ReadTextOptions(obj, "MessageOptions"),
+            TagOptions = ReadTextOptions(obj, "TagOptions"),
+            PidExclude = ReadFlag("PidExclude"),
+            TidExclude = ReadFlag("TidExclude"),
+            MarkedOnly = ReadFlag("MarkedOnly"),
+        };
+    }
+
+    /// <summary>崩溃类别读：非数组按未设置；数组内只保留 0–3 的整数值。</summary>
+    static List<int>? ReadCrashKinds(JsonElement obj)
+    {
+        if (!obj.TryGetProperty("CrashKinds", out var raw) || raw.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+        var kinds = new List<int>();
+        foreach (var item in raw.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Number
+                && item.TryGetInt32(out var kind)
+                && kind is >= 0 and <= 3)
+            {
+                kinds.Add(kind);
+            }
+        }
+        return kinds.Count > 0
+            ? FilterConditions.NormalizeCrashKinds(kinds).ToList()
+            : null;
+    }
+
+    /// <summary>文本维度开关读：非对象或三键全缺省时按缺省口径（null）；单键非布尔按未开启。</summary>
+    static FilterTextOptionsSettings? ReadTextOptions(JsonElement obj, string name)
+    {
+        if (!obj.TryGetProperty(name, out var raw) || raw.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        bool ReadFlag(string flag) =>
+            raw.TryGetProperty(flag, out var value) && value.ValueKind == JsonValueKind.True;
+
+        var options = new FilterTextOptionsSettings
+        {
+            AllValues = ReadFlag("AllValues"),
+            CaseSensitive = ReadFlag("CaseSensitive"),
+            Exclude = ReadFlag("Exclude"),
+        };
+        return options.IsDefault ? null : options;
+    }
+
+    /// <summary>过滤快照写出：空条目跳过；每个条目只写非空 / 非缺省字段。</summary>
+    static Dictionary<string, object?> WriteFilterByFormat(
+        Dictionary<string, FilterSnapshotSettings>? byFormat)
+    {
+        var section = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (byFormat is null)
+        {
+            return section;
+        }
+        foreach (var pair in byFormat)
+        {
+            if (WriteFilterSnapshot(pair.Value) is { Count: > 0 } snapshot)
+            {
+                section[pair.Key] = snapshot;
+            }
+        }
+        return section;
+    }
+
+    /// <summary>单格式快照写出：缺省字段不落键（读侧按未设置处理）。</summary>
+    static Dictionary<string, object?> WriteFilterSnapshot(FilterSnapshotSettings snapshot)
+    {
+        var entry = new Dictionary<string, object?>(StringComparer.Ordinal);
+        void Text(string name, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                entry[name] = value;
+            }
+        }
+
+        Text("Message", snapshot.Message);
+        Text("Pid", snapshot.Pid);
+        Text("Tid", snapshot.Tid);
+        Text("Tag", snapshot.Tag);
+        Text("Minute", snapshot.Minute);
+        Text("Ecu", snapshot.Ecu);
+        Text("Session", snapshot.Session);
+        Text("Mcnt", snapshot.Mcnt);
+        Text("Noar", snapshot.Noar);
+        Text("Type", snapshot.Type);
+        Text("Subtype", snapshot.Subtype);
+        Text("Apid", snapshot.Apid);
+        Text("Ctid", snapshot.Ctid);
+        Text("TimeFrom", snapshot.TimeFrom);
+        Text("TimeTo", snapshot.TimeTo);
+        if (snapshot.LevelMask > 0)
+        {
+            entry["LevelMask"] = snapshot.LevelMask;
+        }
+        if (snapshot.CrashKinds is { Count: > 0 } kinds)
+        {
+            entry["CrashKinds"] = FilterConditions.NormalizeCrashKinds(kinds).ToArray();
+        }
+        if (WriteTextOptions(snapshot.MessageOptions) is { Count: > 0 } messageOptions)
+        {
+            entry["MessageOptions"] = messageOptions;
+        }
+        if (WriteTextOptions(snapshot.TagOptions) is { Count: > 0 } tagOptions)
+        {
+            entry["TagOptions"] = tagOptions;
+        }
+        if (snapshot.PidExclude)
+        {
+            entry["PidExclude"] = true;
+        }
+        if (snapshot.TidExclude)
+        {
+            entry["TidExclude"] = true;
+        }
+        if (snapshot.MarkedOnly)
+        {
+            entry["MarkedOnly"] = true;
+        }
+        return entry;
+    }
+
+    /// <summary>文本维度开关写出：只写开启项，缺省口径不落键。</summary>
+    static Dictionary<string, object?> WriteTextOptions(FilterTextOptionsSettings? options)
+    {
+        var section = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (options is null)
+        {
+            return section;
+        }
+        if (options.AllValues) section["AllValues"] = true;
+        if (options.CaseSensitive) section["CaseSensitive"] = true;
+        if (options.Exclude) section["Exclude"] = true;
         return section;
     }
 
