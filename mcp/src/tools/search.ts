@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
-import { isEmptyCondition } from './filter-condition.js';
+import { FILTER_SHAPE_HINT, isEmptyCondition, validateFilter } from './filter-condition.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -113,7 +113,7 @@ export const searchToolDescription =
   'last one; empty result sets return "row": null) plus "count", still without row ' +
   'text. Use "resolve" to locate where a hit set resumes around an anchor, then page ' +
   'with "rows"; use "export" to write a hit set to a file when it is too large to page; ' +
-  'use "marks" to write or navigate the mark set itself.';
+  'use "marks" to write or navigate the mark set itself. ' + FILTER_SHAPE_HINT;
 
 export function createSearchTool(manager: DocumentManager): {
   name: string;
@@ -131,6 +131,7 @@ export function createSearchTool(manager: DocumentManager): {
     outputSchema: withErrorEnvelope(searchOutputSchema),
     async handle(args, ctx) {
       const query = args['query'] as Record<string, unknown>;
+      validateFilter(query);
       if (isEmptyCondition(query)) {
         throw new ToolError(
           ToolErrorCode.Failed,

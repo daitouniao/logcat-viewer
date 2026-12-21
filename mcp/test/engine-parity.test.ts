@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 宿主与引擎不同代时的可定位失败（design D1 / D2 / D3 / D5）。
  *
  * 覆盖三段，各段各担一件事：
@@ -103,7 +103,7 @@ describe('宿主与引擎不同代', () => {
     assert.equal(info.error, undefined);
     const output = (info.result as { structuredContent: Record<string, unknown> }).structuredContent;
     assert.equal(output.transport, 'stdio');
-    assert.equal(output.contractVersion, '0.9.0');
+    assert.equal(output.contractVersion, '0.10.0');
     assert.equal(output.serverVersion, '0.0.0-test');
     assert.ok(typeof output.protocolVersion === 'string');
     assert.ok(output.capabilities !== undefined);

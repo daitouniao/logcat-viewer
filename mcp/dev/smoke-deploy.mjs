@@ -134,6 +134,55 @@ try {
   const sum = (summarizeContent.items ?? []).reduce((total, item) => total + item.count, 0);
   check('summarize 计数之和等于命中总数', sum === summarizeContent.hitCount, `${sum} vs ${summarizeContent.hitCount}`);
 
+  // ── 过滤条件形状与 written 口径（change mcp-hygiene-b-batch）──
+  const marksTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'marks');
+  const searchTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'search');
+  check(
+    'marks 描述披露 written 为实际变更行数',
+    /re-marking an already-marked row or unmarking an unmarked row succeeds but reports 0/.test(
+      marksTool?.description ?? '',
+    ),
+  );
+  check(
+    'search 描述披露过滤列形状前置校验',
+    /Filter columns are type-checked before the engine runs/.test(searchTool?.description ?? ''),
+  );
+
+  const shapeRejected = await send('tools/call', {
+    name: 'rows',
+    arguments: { filter: { pids: [1] }, count: 1 },
+  });
+  const shapeError = shapeRejected.result?.structuredContent?.error ?? {};
+  check(
+    '裸数组形状被拒并点明列名与期望形状',
+    shapeError.code === 'TOOL_FAILED' &&
+      /"pids"/.test(String(shapeError.message)) &&
+      /\{"values":\[123\]\}/.test(String(shapeError.message)),
+    JSON.stringify(shapeError),
+  );
+
+  const unknownRejected = await send('tools/call', {
+    name: 'rows',
+    arguments: { filter: { pid: [1] }, count: 1 },
+  });
+  const unknownError = unknownRejected.result?.structuredContent?.error ?? {};
+  check(
+    '未知列名被拒并列出可用列',
+    unknownError.code === 'TOOL_FAILED' && /not a known filter column/.test(String(unknownError.message)),
+    JSON.stringify(unknownError),
+  );
+
+  const markFirst = await send('tools/call', { name: 'marks', arguments: { action: 'mark', row: 1 } });
+  const markFirstContent = markFirst.result?.structuredContent ?? {};
+  const markAgain = await send('tools/call', { name: 'marks', arguments: { action: 'mark', row: 1 } });
+  const markAgainContent = markAgain.result?.structuredContent ?? {};
+  check('首次标记 written 为 1', markFirstContent.written === 1, JSON.stringify(markFirstContent));
+  check(
+    '重复标记 written 为 0 且标记总数不变',
+    markAgainContent.written === 0 && markAgainContent.markedCount === markFirstContent.markedCount,
+    JSON.stringify(markAgainContent),
+  );
+
   // ── 多文档会话（change mcp-multi-doc-session）──
   const listTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'list');
   const closeTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'close');

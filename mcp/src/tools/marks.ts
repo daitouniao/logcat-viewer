@@ -6,7 +6,7 @@ import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import { MAX_BATCH_MARKS } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 import { logFilterSchema } from './search.js';
-import { hasValidCondition } from './filter-condition.js';
+import { hasValidCondition, validateFilter, FILTER_SHAPE_HINT } from './filter-condition.js';
 
 /** 引擎标记行号上限（u32 口径；超过即参数错误，避免引擎侧类型转换噪音）。 */
 const MAX_ENGINE_ROW = 0xffff_ffff;
@@ -26,8 +26,8 @@ export const marksOutputSchema = z.object({
   /** 导航命中的标记行号（1 基）；写入动作与无导航结果时为 null。 */
   row: z.union([z.null(), z.number().int().positive()]),
   /**
-   * 本次写入的目标行数：单行标记/取消标记为 1，区间与按条件批量为实际
-   * 写入行数；清空与导航动作为 null。
+   * 本次实际发生状态变化的行数：动作前后文档标记总数的差值（幂等重放为 0）。
+   * 清空与导航动作为 null。
    */
   written: z.union([z.null(), z.number().int().nonnegative()]),
   /** 当前全部标记行号（1 基升序）；仅 listMarks 携带。 */
@@ -124,8 +124,10 @@ export const marksToolDescription =
   '"anchor", "next" returns the first mark and "prev" returns the last one. ' +
   'Writes only affect the mark set — the log file itself is never modified. ' +
   'Each result carries "markedCount" (total marks after the action), ' +
-  '"written" (rows written by this call: 1 for single-row writes, the actual ' +
-  'count for batch writes, null for clear/navigation) and "rows" (the ' +
+  '"written" (rows whose state actually changed in this call — the difference ' +
+  'in the mark total before and after the action; re-marking an already-marked ' +
+  'row or unmarking an unmarked row succeeds but reports 0; null for ' +
+  'clear/navigation) and "rows" (the ' +
   'ascending mark list, "listMarks" only). Integer anchors beyond the document ' +
   'bounds (including negative) are valid and follow the navigation semantics; ' +
   'only non-integers are rejected. A navigation miss returns "row": null ' +
@@ -134,7 +136,7 @@ export const marksToolDescription =
   'is handled asynchronously by the log engine — marks become restorable ' +
   'across sessions shortly after being written, persistence is best-effort, ' +
   'and its failures are not reported as errors on the write itself. "list" ' +
-  'reports the same current mark total ("markedCount").';
+  'reports the same current mark total ("markedCount"). ' + FILTER_SHAPE_HINT;
 
 export function createMarksTool(manager: DocumentManager): {
   name: string;
@@ -225,6 +227,7 @@ export function createMarksTool(manager: DocumentManager): {
             `Action "${action}" requires a "filter" (same shape as the "search" query)`,
           );
         }
+        validateFilter(filter);
         if (!hasValidCondition(filter)) {
           throw new ToolError(
             ToolErrorCode.Failed,
@@ -278,7 +281,7 @@ export function createMarksTool(manager: DocumentManager): {
       return {
         action,
         row: null,
-        written: 1,
+        written: result.written,
         markedCount: result.markedCount,
         elapsedMs: result.elapsedMs,
       };
