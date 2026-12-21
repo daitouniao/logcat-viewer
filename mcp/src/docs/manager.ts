@@ -721,9 +721,12 @@ export class DocumentManager {
     args: { row?: number },
     docId?: string,
     ctx: OpenContext = {},
-  ): Promise<{ markedCount: number; elapsedMs: number }> {
+  ): Promise<{ markedCount: number; written: number | null; elapsedMs: number }> {
     const started = Date.now();
     const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    // 写前实时标记总数（清空动作不带 written，省一次多余调用）。
+    const before =
+      op === 'clearMarks' ? null : await this.engine.call<number>('markCount', { slot: doc.slot });
     if (op === 'clearMarks') {
       await this.engine.call('clearMarks', { slot: doc.slot });
     } else {
@@ -735,7 +738,9 @@ export class DocumentManager {
     if (resident !== undefined && resident.slot === doc.slot) {
       resident.markedCount = markedCount;
     }
-    return { markedCount, elapsedMs: Date.now() - started };
+    // 本次实际变更行数 = 动作前后标记总数之差（幂等重放为 0）。
+    const written = before === null ? null : Math.abs(markedCount - before);
+    return { markedCount, written, elapsedMs: Date.now() - started };
   }
 
   /**
@@ -805,16 +810,17 @@ export class DocumentManager {
         `batch range of ${span} rows exceeds the single-call limit of ${MAX_BATCH_MARKS}; split the range or narrow the filter (count first with "search")`,
       );
     }
-    let written = 0;
+    const before = await this.engine.call<number>('markCount', { slot: doc.slot });
+    let attempted = 0;
     try {
       for (let row0 = from - 1; row0 < to; row0 += 1) {
         await this.engine.call(op, { slot: doc.slot, row: row0 });
-        written += 1;
+        attempted += 1;
       }
     } catch (error) {
       throw new ToolError(
         ToolErrorCode.Failed,
-        `Batch ${op} failed after ${written} rows written (${from}..${from + written - 1}); the action is idempotent and safe to retry: ${
+        `Batch ${op} failed after ${attempted} rows written (${from}..${from + attempted - 1}); the action is idempotent and safe to retry: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -824,6 +830,8 @@ export class DocumentManager {
     if (resident !== undefined && resident.slot === doc.slot) {
       resident.markedCount = markedCount;
     }
+    // 本次实际变更行数（幂等重放为 0）；错误路径文案仍用处理行数。
+    const written = Math.abs(markedCount - before);
     return { markedCount, written, elapsedMs: Date.now() - started };
   }
 
@@ -869,16 +877,17 @@ export class DocumentManager {
           if (typeof row['engineRow'] === 'number') targetRows.push(row['engineRow'] as number);
         }
       }
-      let written = 0;
+      const before = await this.engine.call<number>('markCount', { slot: doc.slot });
+      let attempted = 0;
       try {
         for (const row0 of targetRows) {
           await this.engine.call(op, { slot: doc.slot, row: row0 });
-          written += 1;
+          attempted += 1;
         }
       } catch (error) {
         throw new ToolError(
           ToolErrorCode.Failed,
-          `Batch ${op} by filter failed after ${written} rows written; the action is idempotent and safe to retry: ${
+          `Batch ${op} by filter failed after ${attempted} rows written; the action is idempotent and safe to retry: ${
             error instanceof Error ? error.message : String(error)
           }`,
         );
@@ -888,6 +897,8 @@ export class DocumentManager {
       if (resident !== undefined && resident.slot === doc.slot) {
         resident.markedCount = markedCount;
       }
+      // 本次实际变更行数（幂等重放为 0）；错误路径文案仍用处理行数。
+      const written = Math.abs(markedCount - before);
       return { markedCount, written, elapsedMs: Date.now() - started };
     } finally {
       await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);

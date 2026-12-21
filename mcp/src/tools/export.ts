@@ -4,6 +4,7 @@ import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
+import { validateFilter, FILTER_SHAPE_HINT } from './filter-condition.js';
 import { logFilterSchema } from './search.js';
 
 export const exportOutputSchema = z.object({
@@ -125,7 +126,8 @@ export const exportToolDescription =
   'silently falling back — omit the options or update the engine. The default call ' +
   '(no format/columns/gzip) is byte-identical to previous versions. Example: ' +
   '{"path":"D:/tmp/out.csv.gz","format":"Csv","columns":["time","level","message"],' +
-  '"gzip":true}. Use this when a result set is too large to page through with "rows".';
+  '"gzip":true}. Use this when a result set is too large to page through with "rows". ' +
+  FILTER_SHAPE_HINT;
 
 export function createExportTool(manager: DocumentManager): {
   name: string;
@@ -144,10 +146,13 @@ export function createExportTool(manager: DocumentManager): {
     async handle(args, ctx) {
       const docId = typeof args['doc'] === 'string' ? args['doc'] : undefined;
 
+      const filter = args['filter'] as Record<string, unknown> | undefined;
+      if (filter !== undefined) validateFilter(filter);
+
       const openCtx: OpenContext = { signal: ctx.signal };
       const result = await manager.export(
         {
-          filter: args['filter'] as Record<string, unknown> | undefined,
+          filter,
           path: args['path'] as string,
           overwrite: args['overwrite'] === true,
           format: args['format'] as 'Text' | 'Csv' | 'Json' | undefined,

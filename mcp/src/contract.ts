@@ -34,8 +34,13 @@ import { z } from 'zod';
  * 失效标识统一返回 `TOOL_DOC_NOT_FOUND`。既有客户端若依赖「打开新路径后旧
  * 标识失效」或「无路径元信息恰为一项」会受影响，属不向后兼容变更（见 change
  * `mcp-multi-doc-session`）。
+ * 0.10.0：`marks` 的 `written` 由「本次目标行数」改为「本次实际发生状态变化的
+ * 行数」（幂等重放为 0）；过滤条件的容器形状与顶层列名改为宿主侧前置拒绝并
+ * 给出列名/期望形状。既有客户端若按 `written > 0` 判断是否写入、或依赖引擎
+ * 的泛化形状报错文本会受影响，属不向后兼容变更（见 change
+ * `mcp-hygiene-b-batch`）。
  */
-export const CONTRACT_VERSION = '0.9.0';
+export const CONTRACT_VERSION = '0.10.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';

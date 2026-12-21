@@ -17,7 +17,14 @@ import { describe, it } from 'node:test';
 import { ToolErrorCode } from '../src/contract.js';
 import { ToolError } from '../src/tool-error.js';
 import { CRASH_KIND_NAMES } from '../src/logcore/crash-kind.js';
-import { hasValidCondition, isEmptyCondition } from '../src/tools/filter-condition.js';
+import {
+  FILTER_SHAPE_HINT,
+  hasValidCondition,
+  isEmptyCondition,
+  validateFilter,
+} from '../src/tools/filter-condition.js';
+import { createExportTool } from '../src/tools/export.js';
+import { createMarksTool } from '../src/tools/marks.js';
 import { searchToolDescription } from '../src/tools/search.js';
 import { rowsToolDescription } from '../src/tools/rows.js';
 import { summarizeToolDescription } from '../src/tools/summarize.js';
@@ -294,5 +301,121 @@ describe('描述披露：取值域与文档标识语义', () => {
     assert.match(searchToolDescription, /2 \(ANR\)/);
     assert.match(searchToolDescription, /3 \(Tombstone\)/);
     assert.equal(CRASH_KIND_NAMES.length, 4, '对外命名枚举的类别数与引擎编码数一致');
+  });
+});
+
+describe('过滤条件容器形状与列名校验（mcp-hygiene-b-batch）', () => {
+  const isShapeError = (error: unknown): boolean =>
+    error instanceof ToolError && error.code === ToolErrorCode.Failed;
+
+  it('对象列传裸数组被拒并含列名与示例', () => {
+    assert.throws(() => validateFilter({ pids: [123] }), (error: unknown) => {
+      assert.ok(isShapeError(error));
+      const message = (error as ToolError).message;
+      assert.match(message, /"pids"/);
+      assert.match(message, /\{"values":\[123\]\}/);
+      return true;
+    });
+  });
+
+  it('文本对象列示例按文本列给出', () => {
+    assert.throws(
+      () => validateFilter({ tags: 'Activity' }),
+      /"tags" must be an object such as \{"values":\["example"\]\}/,
+    );
+  });
+
+  it('数组列传对象形态被拒', () => {
+    assert.throws(
+      () => validateFilter({ levels: { values: [3] } }),
+      /"levels" must be an array such as \[3\]/,
+    );
+  });
+
+  it('timeRange 传字符串被拒且不报空条件', () => {
+    assert.throws(
+      () => validateFilter({ timeRange: '12-21 10:00:00' }),
+      /"timeRange" must be an object/,
+    );
+  });
+
+  it('markedOnly 传非布尔被拒', () => {
+    assert.throws(() => validateFilter({ markedOnly: 1 }), /"markedOnly" must be a boolean/);
+  });
+
+  it('多列形状不合规时点明首个不合规列', () => {
+    assert.throws(() => validateFilter({ levels: {}, pids: [1] }), /"pids"/);
+  });
+
+  it('未知列名被拒并列出可用列', () => {
+    assert.throws(() => validateFilter({ pid: [123] }), (error: unknown) => {
+      const message = (error as ToolError).message;
+      assert.match(message, /"pid" is not a known filter column/);
+      assert.match(message, /"pids"/);
+      assert.match(message, /"timeRange"/);
+      return true;
+    });
+  });
+
+  it('形状合规的条件不被拒', () => {
+    assert.doesNotThrow(() => validateFilter({ pids: { values: [123] } }));
+    assert.doesNotThrow(() =>
+      validateFilter({ levels: [3], timeRange: { from: '12-21 10:00:00' }, markedOnly: true }),
+    );
+  });
+
+  it('五个入口在触碰引擎之前拒绝形状错误', async () => {
+    const searchCalls: string[] = [];
+    const rowsCalls: string[] = [];
+    const summarizeCalls: string[] = [];
+    const marksCalls: string[] = [];
+    const exportCalls: string[] = [];
+    const search = createSearchTool(stubManager(searchCalls));
+    const rows = createRowsTool(stubManager(rowsCalls));
+    const summarize = createSummarizeTool(stubManager(summarizeCalls));
+    const marks = createMarksTool(stubManager(marksCalls));
+    const exportTool = createExportTool(stubManager(exportCalls));
+
+    await assert.rejects(() => search.handle({ query: { pids: [123] } }, ctx), isShapeError);
+    await assert.rejects(() => rows.handle({ filter: { pids: [123] } }, ctx), isShapeError);
+    await assert.rejects(
+      () => summarize.handle({ groupBy: 'level', filter: { pids: [123] } }, ctx),
+      isShapeError,
+    );
+    await assert.rejects(
+      () => marks.handle({ action: 'markByFilter', filter: { pids: [123] } }, ctx),
+      isShapeError,
+    );
+    await assert.rejects(
+      () => exportTool.handle({ path: 'D:/tmp/out.txt', filter: { pids: [123] } }, ctx),
+      isShapeError,
+    );
+
+    assert.deepEqual(searchCalls, [], 'search 不得触碰引擎');
+    assert.deepEqual(rowsCalls, [], 'rows 不得触碰引擎');
+    assert.deepEqual(summarizeCalls, [], 'summarize 不得触碰引擎');
+    assert.deepEqual(marksCalls, [], 'marks 不得触碰引擎');
+    assert.deepEqual(exportCalls, [], 'export 不得触碰引擎');
+  });
+});
+
+describe('描述披露：形状校验与 written 口径（mcp-hygiene-b-batch）', () => {
+  it('五个入口的描述均含共享形状提示', () => {
+    for (const description of [
+      searchToolDescription,
+      rowsToolDescription,
+      summarizeToolDescription,
+      marksToolDescription,
+      exportToolDescription,
+    ]) {
+      assert.ok(description.includes(FILTER_SHAPE_HINT), '描述须与校验同源');
+    }
+  });
+
+  it('marks 描述披露重复标记的 written 为 0', () => {
+    assert.match(
+      marksToolDescription,
+      /re-marking an already-marked row or unmarking an unmarked row succeeds but reports 0/,
+    );
   });
 });

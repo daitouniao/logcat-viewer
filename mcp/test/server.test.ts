@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 会话、工具注册与自述工具的单元测试。
  *
  * 覆盖：握手成功、能力集只含工具能力、未握手调用被拒、零工具列举为空、
@@ -291,7 +291,7 @@ describe('自述工具', () => {
       'path',
     ]);
     assert.equal(output.serverVersion, '0.0.0-test');
-    assert.equal(output.contractVersion, '0.9.0');
+    assert.equal(output.contractVersion, '0.10.0');
     assert.equal(output.transport, 'stdio');
     assert.equal(
       output.protocolVersion,

@@ -472,17 +472,36 @@ describe('marks batch e2e', () => {
       const batch = assertSuccess(
         await callTool(server, 3, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
       );
-      assert.equal(batch.written, 4, '区间含两端端点，written 为目标行数');
+      assert.equal(batch.written, 4, '区间含两端端点，written 为实际变更行数');
       assert.equal(batch.markedCount, 4);
 
       const again = assertSuccess(
         await callTool(server, 4, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
       );
+      assert.equal(again.written, 0, '重复批量标记幂等，变更行数为 0');
       assert.equal(again.markedCount, 4, '重复批量标记幂等，总数不变');
 
       const single = assertSuccess(await callTool(server, 5, 'marks', { action: 'mark', row: 20 }));
       assert.equal(single.written, 1, '单行写入 written 为 1');
       assert.equal(single.markedCount, 5);
+
+      const singleAgain = assertSuccess(
+        await callTool(server, 51, 'marks', { action: 'mark', row: 20 }),
+      );
+      assert.equal(singleAgain.written, 0, '重复标记已标记行，变更行数为 0');
+      assert.equal(singleAgain.markedCount, 5, '重复标记已标记行，总数不变');
+
+      const partialRange = assertSuccess(
+        await callTool(server, 52, 'marks', { action: 'mark', range: { from: 7, to: 10 } }),
+      );
+      assert.equal(partialRange.written, 2, '区间内部分行已标记时只计新增');
+      assert.equal(partialRange.markedCount, 7);
+
+      const partialUnmark = assertSuccess(
+        await callTool(server, 53, 'marks', { action: 'unmark', range: { from: 9, to: 10 } }),
+      );
+      assert.equal(partialUnmark.written, 2, '区间内部分行未标记时只计移除');
+      assert.equal(partialUnmark.markedCount, 5);
 
       const reversed = assertFailure(
         await callTool(server, 6, 'marks', { action: 'mark', range: { from: 8, to: 5 } }),
@@ -527,8 +546,21 @@ describe('marks batch e2e', () => {
           filter: { msg: { values: ['ANR in'], mode: 'substring' } },
         }),
       );
-      assert.equal(again.written, ANR_LINES.length, '重复按条件批量幂等');
+      assert.equal(again.written, 0, '重复按条件批量幂等，变更行数为 0');
       assert.equal(again.markedCount, ANR_LINES.length, '标记总数不变');
+
+      const unmarkOne = assertSuccess(
+        await callTool(server, 41, 'marks', { action: 'unmark', row: ANR_LINES[0] }),
+      );
+      assert.equal(unmarkOne.written, 1, '取消单行标记 written 为 1');
+      const partial = assertSuccess(
+        await callTool(server, 42, 'marks', {
+          action: 'markByFilter',
+          filter: { msg: { values: ['ANR in'], mode: 'substring' } },
+        }),
+      );
+      assert.equal(partial.written, 1, '按条件批量部分已标记只计新增');
+      assert.equal(partial.markedCount, ANR_LINES.length);
 
       const list = assertSuccess(await callTool(server, 5, 'marks', { action: 'listMarks' }));
       assert.deepEqual(list.rows, ANR_LINES, '清单与条件命中集一致（升序）');

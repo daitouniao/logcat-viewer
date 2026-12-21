@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 端到端链路、通道纪律与退出行为的测试。
  *
  * 全部以子进程方式拉起服务端：标准输出、标准错误与进程退出码都是线上
@@ -49,7 +49,7 @@ describe('端到端链路', () => {
       const text = called.content[0]?.text ?? '';
       assert.ok(text.length > 0);
       assert.deepEqual(JSON.parse(text), called.structuredContent);
-      assert.equal(called.structuredContent.contractVersion, '0.9.0');
+      assert.equal(called.structuredContent.contractVersion, '0.10.0');
       assert.equal(called.structuredContent.transport, 'stdio');
     } finally {
       server.kill();

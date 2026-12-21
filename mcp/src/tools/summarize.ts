@@ -8,7 +8,8 @@ import { z } from 'zod';
 
 import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
-import { isEmptyCondition } from './filter-condition.js';
+import { FILTER_SHAPE_HINT, isEmptyCondition, validateFilter } from './filter-condition.js';
+import { logFilterSchema } from './search.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -75,8 +76,7 @@ export const summarizeInputSchema = z
      * 过滤条件（形状同 "search" 的 query，按列分键、原样透传）。缺省对全
      * 文档行聚合；携带时先筛后聚合——各维度计数之和等于该条件的命中总数。
      */
-    filter: z
-      .record(z.string(), z.unknown())
+    filter: logFilterSchema
       .optional()
       .describe(
         '过滤条件：按列分键的对象，形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；缺省对全文档行聚合，携带时先筛后聚合',
@@ -118,7 +118,7 @@ export const summarizeToolDescription =
   'the distribution is truncated the result says so with "truncated": true. ' +
   'The analysis runs inside the log engine in one pass, so the time it takes ' +
   'grows with the document size — use "search" with a count first, or ' +
-  'narrow the scope with a filter, when the document is large.';
+  'narrow the scope with a filter, when the document is large. ' + FILTER_SHAPE_HINT;
 
 export function createSummarizeTool(manager: DocumentManager): {
   name: string;
@@ -136,6 +136,7 @@ export function createSummarizeTool(manager: DocumentManager): {
     outputSchema: withErrorEnvelope(summarizeOutputSchema),
     async handle(args, ctx) {
       const filter = (args['filter'] ?? undefined) as Record<string, unknown> | undefined;
+      if (filter !== undefined) validateFilter(filter);
       if (filter !== undefined && isEmptyCondition(filter)) {
         throw new ToolError(
           ToolErrorCode.Failed,

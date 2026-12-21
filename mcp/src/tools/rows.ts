@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { ToolErrorCode, withErrorEnvelope } from '../contract.js';
 import { ToolError } from '../tool-error.js';
 import { CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN } from '../logcore/crash-kind.js';
-import { isEmptyCondition } from './filter-condition.js';
+import { FILTER_SHAPE_HINT, isEmptyCondition, validateFilter } from './filter-condition.js';
+import { logFilterSchema } from './search.js';
 import type { DocumentManager, OpenContext } from '../docs/manager.js';
 import type { ToolContext } from '../tool-context.js';
 
@@ -115,8 +116,7 @@ export const rowsInputSchema = z
      * 条命中行（行号锚点语义），反向返回文档行号 < end 的末尾命中行，
      * "hitCount" 为命中总数。
      */
-    filter: z
-      .record(z.string(), z.unknown())
+    filter: logFilterSchema
       .optional()
       .describe(
         '过滤条件：按列分键的对象，形状与 "search" 的 query 一致（含 timeRange 至少一端非空即生效），原样透传引擎；缺省对全文档行分页，携带时只对命中行集分页并给出 hitCount',
@@ -178,7 +178,7 @@ export const rowsToolDescription =
   'limit is truncated and flagged ("truncated": true with "originalLength"). To read the ' +
   'surrounding lines of a specific hit, prefer the "context" tool; to write a hit set to a ' +
   'file when it is too large to page, use "export". Page size defaults to ' +
-  '500 and is capped at 2000.';
+  '500 and is capped at 2000. ' + FILTER_SHAPE_HINT;
 
 /** 截断单行消息文本并追加显式标记（design D7：截断必须可观察）。
  *  context 工具复用同一截断口径（行记录形状一致）。 */
@@ -231,6 +231,7 @@ export function createRowsTool(manager: DocumentManager): {
         }
       }
       const filter = (args['filter'] ?? undefined) as Record<string, unknown> | undefined;
+      if (filter !== undefined) validateFilter(filter);
       if (filter !== undefined && isEmptyCondition(filter)) {
         throw new ToolError(
           ToolErrorCode.Failed,
