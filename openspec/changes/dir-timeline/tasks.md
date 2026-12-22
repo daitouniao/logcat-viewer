@@ -48,6 +48,6 @@
 
 ## Workflow follow-up
 
-- [ ] wt 合入目标分支 `master`（归档前置，合入后勾选）
+- [x] wt 合入目标分支 `master`（归档前置，合入后勾选）
 - 用户评审通过后按 AGENTS.md §2.3 在独立 worktree apply；apply 完成跑测试（§一.4 口径），交用户验收。
 - 验收通过后（用户明确指示）：wt 合入主分支 → openspec archive → worktree 清除，同批归档探索笔记（本 change 无独立探索笔记，B2 卡保留在 notes/）。
