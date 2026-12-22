@@ -76,19 +76,43 @@ impl ScanEvent {
     }
 }
 
-#[derive(Default)]
-struct ScanEventQueue {
-    inner: Mutex<VecDeque<ScanEvent>>,
+impl QueuedEvent for ScanEvent {
+    fn to_json(&self) -> Value {
+        ScanEvent::to_json(self)
+    }
+
+    fn is_terminal(&self) -> bool {
+        ScanEvent::is_terminal(self)
+    }
+}
+
+/// 轮询事件队列的元素契约（容器扫描与目录扫描共用）。
+pub(crate) trait QueuedEvent {
+    fn to_json(&self) -> Value;
+    fn is_terminal(&self) -> bool;
+}
+
+/// 轮询事件队列：终态之后的事件一律丢弃，保证终态恰为最后一条。
+pub(crate) struct EventQueue<E> {
+    inner: Mutex<VecDeque<E>>,
     terminal: AtomicBool,
 }
 
-impl ScanEventQueue {
-    fn lock(&self) -> MutexGuard<'_, VecDeque<ScanEvent>> {
+impl<E> Default for EventQueue<E> {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(VecDeque::new()),
+            terminal: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<E: QueuedEvent> EventQueue<E> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<E>> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// 终态之后的事件一律丢弃，保证终态恰为最后一条。
-    fn push(&self, event: ScanEvent) {
+    pub(crate) fn push(&self, event: E) {
         let mut queue = self.lock();
         if self.terminal.load(Ordering::SeqCst) {
             return;
@@ -99,16 +123,15 @@ impl ScanEventQueue {
         queue.push_back(event);
     }
 
-    fn drain_json(&self) -> Value {
-        let drained: Vec<ScanEvent> = self.lock().drain(..).collect();
-        Value::Array(drained.iter().map(ScanEvent::to_json).collect())
+    pub(crate) fn drain_json(&self) -> Value {
+        let drained: Vec<E> = self.lock().drain(..).collect();
+        Value::Array(drained.iter().map(QueuedEvent::to_json).collect())
     }
 }
 
 /// 扫描任务共享状态：commit 受理 / 句柄关闭由此置位取消，装载面不持有线程。
 pub struct ScanJobState {
-
-    events: ScanEventQueue,
+    events: EventQueue<ScanEvent>,
     cancel: AtomicBool,
 }
 
@@ -195,7 +218,7 @@ fn scan_zip(state: &Arc<ScanJobState>, path: &Path) -> CoreResult<()> {
         if state.cancelled() {
             return Ok(());
         }
-        let (first, last) = scan_zip_entry(path, &entry.name, state);
+        let (first, last) = scan_zip_entry(path, &entry.name, &|| state.cancelled());
         state.events.push(ScanEvent::Range {
             name: entry.name,
             first,
@@ -206,10 +229,14 @@ fn scan_zip(state: &Arc<ScanJobState>, path: &Path) -> CoreResult<()> {
 }
 
 /// 单个 zip entry 的时间范围：解压失败（加密 / 不支持方法 / 损坏）如实报不可用。
-fn scan_zip_entry(path: &Path, name: &str, state: &Arc<ScanJobState>) -> (Option<String>, Option<String>) {
+pub(crate) fn scan_zip_entry(
+    path: &Path,
+    name: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> (Option<String>, Option<String>) {
     let mut scan = TimeScan::new();
     let result = zip_read_entry(path, name, &mut |chunk| {
-        if state.cancelled() {
+        if cancelled() {
             return Err(CoreError::new(CLOSED));
         }
         scan.feed(chunk);
@@ -263,7 +290,7 @@ fn scan_7z(state: &Arc<ScanJobState>, path: &Path) -> CoreResult<()> {
         if entry.is_directory || !entry.has_stream {
             return Ok(true);
         }
-        let (first, last) = scan_stream_judging(data, state, entry.size);
+        let (first, last) = scan_stream_judging(data, state);
         state.events.push(ScanEvent::Entry {
             name: entry.name.clone(),
             size: entry.size,
@@ -286,7 +313,7 @@ fn scan_targz(state: &Arc<ScanJobState>, path: &Path) -> CoreResult<()> {
         if state.cancelled() {
             return false;
         }
-        let (first, last) = scan_stream_judging(data, state, size);
+        let (first, last) = scan_stream_judging(data, state);
         state.events.push(ScanEvent::Entry {
             name: name.to_string(),
             size,
@@ -301,7 +328,15 @@ fn scan_targz(state: &Arc<ScanJobState>, path: &Path) -> CoreResult<()> {
 fn scan_stream_judging(
     data: &mut dyn Read,
     state: &Arc<ScanJobState>,
-    total: u64,
+) -> (Option<String>, Option<String>) {
+    probe_stream(data, &|| state.cancelled())
+}
+
+/// 流式时间探针（目录扫描复用）：头部命中 DLT 魔数走解码行，否则按文本行取
+/// 首条与末条行首时间；取消检查点逐块执行，取消以 `CLOSED` 穿透。
+pub(crate) fn probe_stream(
+    data: &mut dyn Read,
+    cancelled: &dyn Fn() -> bool,
 ) -> (Option<String>, Option<String>) {
     let mut head = [0u8; 4];
     let filled = read_prefix(data, &mut head);
@@ -312,11 +347,9 @@ fn scan_stream_judging(
     // 探针扫描不落诊断文件：一次性丢弃记录器（分桶不外泄）
     let mut throwaway = crate::format::dlt::decode::DiagRecorder::new(0);
     let mut scan = TimeScan::new();
-    let mut done: u64 = 0;
     {
         let mut feed = |chunk: &[u8]| {
-            done += chunk.len() as u64;
-            if state.cancelled() {
+            if cancelled() {
                 return Err(CoreError::new(CLOSED));
             }
             match &mut decoder {
@@ -333,9 +366,6 @@ fn scan_stream_judging(
             Ok(())
         };
         feed(&head[..filled]).ok();
-        if filled == 4 && head == crate::format::DLT_MAGIC {
-            // head 已消费且判出 DLT：继续整流
-        }
         let mut buf = vec![0u8; 128 * 1024];
         loop {
             match data.read(&mut buf) {
@@ -357,7 +387,6 @@ fn scan_stream_judging(
         }
         scan.finish();
     }
-    let _ = total;
     (scan.first_text(), scan.last_text())
 }
 
@@ -423,7 +452,7 @@ impl TimeScan {
                 }
                 end
             };
-            let line: Vec<u8> = self.carry[..end].to_vec();
+            let line: Vec<u8> = self.carry[search_from..end].to_vec();
             self.feed_line(&line);
             search_from = pos + 1;
         }
@@ -461,7 +490,7 @@ impl TimeScan {
 /// 发起扫描任务：worker 线程同步启动，事件与取消经共享状态。
 pub fn begin(kind: Kind, path: PathBuf) -> ScanJob {
     let state = Arc::new(ScanJobState {
-        events: ScanEventQueue::default(),
+        events: EventQueue::default(),
         cancel: AtomicBool::new(false),
     });
     let worker_state = Arc::clone(&state);

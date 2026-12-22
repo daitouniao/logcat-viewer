@@ -2668,6 +2668,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             return;
         }
         AppStorage.Current?.SetFilterState(_sourceFormat, _filter.CaptureSnapshot());
+        DirWorkspaceStateChanged?.Invoke();
     }
 
     /// <summary>清空当前源格式的过滤快照（显式清除过滤时调用）。</summary>
@@ -2678,7 +2679,36 @@ public sealed class MainViewModel : INotifyPropertyChanged
             return;
         }
         AppStorage.Current?.SetFilterState(_sourceFormat, null);
+        DirWorkspaceStateChanged?.Invoke();
     }
+
+    /// <summary>目录工作区状态变更信号（dir-timeline 4.1）：过滤生效 / 清除后触发，宿主即时落盘当前文档状态。</summary>
+    public event Action? DirWorkspaceStateChanged;
+
+    /// <summary>捕获当前过滤快照（dir-timeline 4.1）：无有效条件返回 null（不落键）。</summary>
+    public FilterSnapshotSettings? CaptureDirWorkspaceSnapshot() =>
+        _filter.CaptureSnapshot() is { IsEmpty: false } snapshot ? snapshot : null;
+
+    /// <summary>恢复目录工作区的过滤快照（dir-timeline 4.3）：写回输入并走既有生效链路；null 不动。</summary>
+    public async Task RestoreDirWorkspaceSnapshotAsync(FilterSnapshotSettings? snapshot)
+    {
+        if (snapshot is not { IsEmpty: false } value)
+        {
+            return;
+        }
+        _filter.LoadSnapshot(value);
+        RaiseFilterInputs();
+        await ApplyFilterAsync(0);
+    }
+
+    /// <summary>
+    /// 时间 → 行定位（dir-timeline 5.1）：全量视图按源取页换算首个 ≥ 时刻的文档行；
+    /// 无文档 / 无行 / 时刻不可解析返回 null（调用方仅打开不跳转）。
+    /// </summary>
+    public long? LocateDocRowForTime(string time) =>
+        _source is IPageFetcher fetcher && TotalRows > 0 && !IsFilterActive
+            ? DirTimeLocator.LocateRow(fetcher, (long)TotalRows, time)
+            : null;
 
     /// <summary>
     /// 按目标源格式恢复过滤快照（本 change D3/D4）：调用时列集与视图须已就绪

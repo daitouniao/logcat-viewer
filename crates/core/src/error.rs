@@ -37,6 +37,8 @@ pub const ENTRY_UNSUPPORTED: i32 = 24;
 pub const PROXY_NOT_CONNECTED: i32 = 25;
 /// 协议不符：管道上有监听但握手不是预期代理（区别于运行中断线）；params 携带管道名与原因。
 pub const PROXY_PROTOCOL_MISMATCH: i32 = 26;
+/// 分卷压缩形态拒收（目录扫描）：多卷序列不支持合并解压；params 携带文件相对路径与分卷家族。
+pub const SPLIT_ARCHIVE: i32 = 27;
 
 #[derive(Debug, Clone)]
 pub struct CoreError {
@@ -96,6 +98,7 @@ pub fn code_name(code: i32) -> &'static str {
         ENTRY_UNSUPPORTED => "ENTRY_UNSUPPORTED",
         PROXY_NOT_CONNECTED => "PROXY_NOT_CONNECTED",
         PROXY_PROTOCOL_MISMATCH => "PROXY_PROTOCOL_MISMATCH",
+        SPLIT_ARCHIVE => "SPLIT_ARCHIVE",
         _ => "UNKNOWN",
     }
 }
@@ -121,6 +124,7 @@ pub fn param_keys(code: i32) -> &'static [&'static str] {
         ENTRY_UNSUPPORTED => &["entry", "reason"],
         PROXY_NOT_CONNECTED => &["pipeName"],
         PROXY_PROTOCOL_MISMATCH => &["pipeName", "reason"],
+        SPLIT_ARCHIVE => &["path", "family"],
         _ => &[],
     }
 }
@@ -236,6 +240,7 @@ mod tests {
             (ENTRY_UNSUPPORTED, 24),
             (PROXY_NOT_CONNECTED, 25),
             (PROXY_PROTOCOL_MISMATCH, 26),
+            (SPLIT_ARCHIVE, 27),
         ];
         for (code, expected) in table {
             assert_eq!(code, expected, "码值漂移：{}", code_name(code));
@@ -253,7 +258,7 @@ mod tests {
         assert_eq!(code_name(24), "ENTRY_UNSUPPORTED");
         assert_eq!(code_name(25), "PROXY_NOT_CONNECTED");
         assert_eq!(code_name(26), "PROXY_PROTOCOL_MISMATCH");
-        assert_eq!(code_name(27), "UNKNOWN");
+        assert_eq!(code_name(27), "SPLIT_ARCHIVE");
     }
 
     #[test]
@@ -284,6 +289,7 @@ mod tests {
             (ENTRY_UNSUPPORTED, &["entry", "reason"]),
             (PROXY_NOT_CONNECTED, &["pipeName"]),
             (PROXY_PROTOCOL_MISMATCH, &["pipeName", "reason"]),
+            (SPLIT_ARCHIVE, &["path", "family"]),
         ];
         for (code, keys) in expected {
             assert_eq!(param_keys(*code), *keys, "params 键集漂移：{}", code_name(*code));

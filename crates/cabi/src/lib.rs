@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use serde_json::{json, Value};
 
 use logcore_core::error::{CoreError, CoreResult, INTERNAL, INVALID_STATE, OK};
+use logcore_core::dir_scan::{self, DirScanJob};
 use logcore_core::events::events_json;
 use logcore_core::export::{ExportFormat, ExportJob, ExportOptions};
 use logcore_core::maintain;
@@ -32,6 +33,7 @@ const ABI_CAPABILITIES: &[&str] = &[
     "compressedOpen",
     "contextWindow",
     "crashKinds",
+    "directoryScan",
     "encodingOverride",
     "exportFormats",
     "queryAggregate",
@@ -164,8 +166,71 @@ pub extern "C" fn logcore_poll_scan_events(
     })
 }
 
-/// commitEntry：携带 entry 选择提交（压缩 change D3）；语义同 commit。
+/// beginDirScan：目录时间覆盖扫描发起（dir-timeline）；入参目录路径，出参作业句柄。
+/// 不建立源句柄、不装载文件、不写盘；重复发起即两个独立任务。
 #[no_mangle]
+pub extern "C" fn logcore_begin_dir_scan(
+    root: *const c_char,
+    out_job: *mut *mut DirScanJob,
+) -> i32 {
+    guard(|| {
+        if out_job.is_null() {
+            return record(CoreError::invalid_arg("out"));
+        }
+        unsafe { *out_job = std::ptr::null_mut() };
+        let result = (|| -> CoreResult<*mut DirScanJob> {
+            let text = unsafe { text_arg(root, "path")? };
+            Ok(Box::into_raw(Box::new(dir_scan::begin(std::path::PathBuf::from(text)))))
+        })();
+        match result {
+            Ok(job) => {
+                unsafe { *out_job = job };
+                OK
+            }
+            Err(e) => record(e),
+        }
+    })
+}
+
+/// pollDirScanEvents：取走目录扫描事件（JSON 数组）；无事件返回空数组。
+#[no_mangle]
+pub extern "C" fn logcore_poll_dir_scan_events(
+    job: *mut DirScanJob,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    guard(|| {
+        let Some(j) = (unsafe { job.as_ref() }) else {
+            return record(CoreError::invalid_arg("job"));
+        };
+        finish(write_json_out(out_json, &j.poll_events()))
+    })
+}
+
+/// cancelDirScan：置位即返回（异步取消），终态事件由工作线程上报。
+#[no_mangle]
+pub extern "C" fn logcore_cancel_dir_scan(job: *mut DirScanJob) -> i32 {
+    guard(|| {
+        let Some(j) = (unsafe { job.as_ref() }) else {
+            return record(CoreError::invalid_arg("job"));
+        };
+        j.cancel();
+        OK
+    })
+}
+
+/// freeDirScan：释放作业句柄；null 安全。释放即取消并等待扫描线程结束。
+#[no_mangle]
+pub extern "C" fn logcore_free_dir_scan(job: *mut DirScanJob) -> i32 {
+    guard(|| {
+        if job.is_null() {
+            return OK;
+        }
+        drop(unsafe { Box::from_raw(job) });
+        OK
+    })
+}
+
+/// commitEntry：携带 entry 选择提交（压缩 change D3）；语义同 commit。#[no_mangle]
 pub extern "C" fn logcore_commit_entry(handle: *mut SourceHandle, entry: *const c_char) -> i32 {
     guard(|| {
         let h = match unsafe { handle.as_ref() } {
@@ -1175,6 +1240,7 @@ mod tests {
                 "compressedOpen",
                 "contextWindow",
                 "crashKinds",
+                "directoryScan",
                 "encodingOverride",
                 "exportFormats",
                 "queryAggregate",
@@ -2906,5 +2972,108 @@ mod tests {
         assert!(value["hits"][0]["encoding"].is_null());
         assert_eq!(value["hits"][0]["text"], "needle here");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── 目录时间覆盖扫描（dir-timeline）──
+
+    fn begin_dir(root: &std::path::Path) -> (i32, *mut DirScanJob) {
+        let text = CString::new(root.to_string_lossy().to_string()).unwrap();
+        let mut job: *mut DirScanJob = std::ptr::null_mut();
+        let code = logcore_begin_dir_scan(text.as_ptr(), &mut job);
+        (code, job)
+    }
+
+    fn poll_dir(job: *mut DirScanJob) -> Value {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let code = logcore_poll_dir_scan_events(job, &mut out);
+        assert_eq!(code, OK);
+        take(out)
+    }
+
+    /// 轮询到终态，返回累积事件与终态类型。
+    fn drain_dir(job: *mut DirScanJob) -> (Vec<Value>, String) {
+        let acc: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+        let terminal: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let ok = wait_until(|| {
+            for event in poll_dir(job).as_array().cloned().unwrap_or_default() {
+                if let Some(kind) = event["type"].as_str() {
+                    if matches!(kind, "done" | "cancelled" | "error") {
+                        *terminal.lock().unwrap() = kind.to_string();
+                    }
+                }
+                acc.lock().unwrap().push(event);
+            }
+            !terminal.lock().unwrap().is_empty()
+        });
+        let acc = acc.into_inner().unwrap();
+        assert!(ok, "目录扫描应在期限内终结：{acc:?}");
+        (acc, terminal.into_inner().unwrap())
+    }
+
+    #[test]
+    fn begin_poll_cancel_roundtrip() {
+        let dir = temp_dir("ffi-dirscan");
+        text_file(&dir, "a.log", &["11-14 12:00:01.123  1  2 I Tag: hello"]);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        text_file(&dir.join("sub"), "b.log", &["11-14 12:00:05.000  1  2 I Tag: deep"]);
+
+        let (code, job) = begin_dir(&dir);
+        assert_eq!(code, OK);
+        let (events, terminal) = drain_dir(job);
+        assert_eq!(terminal, "done");
+        let files: Vec<&Value> = events.iter().filter(|e| e["type"] == "file").collect();
+        assert_eq!(files.len(), 2, "递归枚举应上报两个文件：{events:?}");
+        let paths: Vec<&str> = files.iter().filter_map(|e| e["path"].as_str()).collect();
+        assert!(paths.contains(&"sub/b.log"), "路径应含子目录段");
+        let range = events
+            .iter()
+            .find(|e| e["type"] == "range" && e["path"] == "a.log")
+            .expect("应有范围事件");
+        assert_eq!(range["first"], "11-14 12:00:01");
+        assert_eq!(logcore_free_dir_scan(job), OK);
+
+        // 取消路径：大文件扫描中途取消，终态恰为一条且为取消或完成（不重复上报）。
+        let big = temp_dir("ffi-dirscan-cancel");
+        let path = big.join("big.log");
+        let mut content = String::new();
+        for i in 0..120_000 {
+            content.push_str(&format!("11-14 12:00:{:02}.000  1  2 I Tag: {i}\n", i % 60));
+        }
+        std::fs::write(&path, content).unwrap();
+        let (code, job) = begin_dir(&big);
+        assert_eq!(code, OK);
+        assert_eq!(logcore_cancel_dir_scan(job), OK);
+        let (events, terminal) = drain_dir(job);
+        assert!(terminal == "cancelled" || terminal == "done", "终态={terminal}");
+        assert_eq!(events.last().unwrap()["type"].as_str(), Some(terminal.as_str()));
+        assert_eq!(logcore_free_dir_scan(job), OK);
+
+        // 空 / 非法句柄：null 释放幂等，轮询与取消按参数错误拒绝。
+        assert_eq!(logcore_free_dir_scan(std::ptr::null_mut()), OK);
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            logcore_poll_dir_scan_events(std::ptr::null_mut(), &mut out),
+            INVALID_ARG
+        );
+        assert_eq!(
+            logcore_cancel_dir_scan(std::ptr::null_mut()),
+            INVALID_ARG
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&big);
+    }
+
+    #[test]
+    fn abi_info_reports_directory_scan_capability() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        assert_eq!(logcore_abi_info(&mut out), OK);
+        let value = take(out);
+        let caps: Vec<&str> = value["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(caps.contains(&"directoryScan"), "能力集须报告目录扫描支持");
     }
 }

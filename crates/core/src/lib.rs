@@ -8,6 +8,7 @@ pub mod aggregate;
 pub mod compress;
 pub mod crash;
 pub mod descriptor;
+pub mod dir_scan;
 pub mod encoding;
 pub mod error;
 pub mod events;

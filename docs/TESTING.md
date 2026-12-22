@@ -10,8 +10,8 @@
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **954** | 普通终端 954/954；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1171 + cabi 76 = 1247 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1099** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **468**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 461、97 skip（abi-info 套件级与 dll 门控）为既有行为 |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1125** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **474**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 466、98 skip（abi-info 套件级与 dll 门控）为既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 
@@ -441,11 +441,12 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 | `npm --prefix mcp run test:coverage` | 同上并输出 Node 内置覆盖率 |
 | `npm --prefix mcp run harness` | 手工验收台：网页把 stdio 服务端桥成 HTTP（需先 build） |
 
-- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **468/468 零跳过**；
+- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：主 run **474/474 零跳过**；
   发现链回退 run（清空变量走 devtree，CI 同款步骤）**1/1**——探针断言命中 devtree 后，
   只跑一条真实数据访问用例（`--test-name-pattern` 定点），其余业务断言由主 run 覆盖。
 - **引擎 e2e 门控**：端到端用例需要真实 dll，找不到时跳过并计数——CI 与 ci-check.sh
-  先构建引擎再注入环境变量；无 dll 口径总数 461、97 skip（abi-info 套件级与 dll 门控）为既有行为。
+  先构建引擎再注入环境变量；无 dll 口径总数 466、98 skip（abi-info 套件级与 dll 门控，
+  含 dir-timeline 新增的能力面覆盖用例）为既有行为。
 - **慢用例独立文件**：`log-access-slow.test.ts` 承载两条墙钟用例（大样本打开取消 / 进度通知）
   与 200 万行夹具；node --test 的并行在文件级、文件内恒串行，拆分后它们与 export e2e 重叠。
   回退 run 只定点一条用例，天然不含这两条（避免回退验证重复支付墙钟用例）。
@@ -467,7 +468,7 @@ glob 支持自 22.6.0 起，故 `engines` 要求 `>=22.6.0`。CI 的 mcp 作业�
 | --- | --- |
 | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj` | 互操作绑定（页布局解码/查询句柄/标记/导出作业/能力自省）、真实 core 端到端、视口与选择集、命中视图供给、过滤状态与高级条件、采集控制器与跟随、装载进度与状态栏、文件代理、存储根、最近文件、双语目录键与占位符、语义 token、输入法护栏、源码接线守卫 |
 
-- **当前基线**：**1099**（2026-12-20）。
+- **当前基线**：**1125**（2026-12-22，dir-timeline change 增 26 条：目录扫描互操作、时间轴弹窗寿命、列表面板、双语断言、工作区存储 / 切换器 / 跨会话恢复、跳转到时间）。
 - **前置**：同样要求先 `cargo build`（装载层按旧查看器同一探测顺序回退到
   `logcore/target/debug/logcore.dll`，另支持 `LOGCORE_DLL` 与应用目录显式定位）。
 - 双语目录以 JSON 文件随输出复制（`Strings\`），不用 EmbeddedResource——Avalonia
