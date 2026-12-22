@@ -21,6 +21,8 @@ mcp/dist/
 mcp/coverage/
 # MCP 运行时缓存（部署目录即缓存落点；开发树内为 mcp/cache/）
 mcp/cache/
+# MCP 开发树内由自举逻辑落出的 rgsearch 配置（配置文件只在部署根有意义）
+mcp/search.json
 # Rust 的 src/bin/ 是源码目录（如测试代理），不是构建产物
 !logcore/src/bin/
 !logcore/src/bin/*.rs

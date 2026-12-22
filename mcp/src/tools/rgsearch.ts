@@ -171,7 +171,9 @@ export const rgsearchToolDescription =
   'config file "search.json" at the server deployment root, next to the dist directory); ' +
   'when no allow-roots are configured the tool is entirely disabled and every call fails ' +
   'with TOOL_PATH_FORBIDDEN — the error message explains how to configure it, and a ' +
-  'denied call lists the current allow-roots so you can pick a valid path. Configuration ' +
+  'denied call lists the current allow-roots so you can pick a valid path. When that file ' +
+  'is missing the server writes it with built-in defaults (empty allow-roots, so the tool ' +
+  'stays disabled until an allow-root is filled in). Configuration ' +
   'changes take effect on the next call (no server restart needed). Truncation: when the cap is ' +
   'reached the scan stops and "truncated" is true (hits returned equal the cap); in ' +
   '"count" mode the total is never truncated. Errors: a missing path fails with ' +

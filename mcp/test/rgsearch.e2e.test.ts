@@ -166,6 +166,7 @@ describe('rgsearch 引擎端到端', () => {
       assert.match(message, /disabled/, '要素一：禁用原因');
       assert.match(message, /search\.json/, '要素二：配置文件落位');
       assert.match(message, /without restarting/, '要素三：重试即生效');
+      assert.match(message, /writes a default one/, '要素四：缺失时自动生成缺省配置');
       const code = (result.structuredContent as { error: { code: string } }).error.code;
       assert.equal(code, 'TOOL_PATH_FORBIDDEN');
     } finally {

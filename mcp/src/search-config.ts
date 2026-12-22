@@ -6,7 +6,7 @@
  * 允许根未配置或为空 → rgsearch 整体禁用（BREAKING，见 proposal）。
  * 单项取值非法时逐项回落缺省并经标准错误输出诊断，不致启动或调用失败。
  */
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -45,6 +45,23 @@ export interface SearchConfig {
   defaultExcludes: string[];
   /** 搜索超时时限（毫秒），随每次搜索下发给引擎。 */
   timeoutMs: number;
+}
+
+/**
+ * 内置缺省策略（design D1）：自动写出的文件内容与各项回落值都取自这里，
+ * 避免「写出来的」与「回落到的」两套定义漂移。
+ */
+function defaultConfig(): SearchConfig {
+  return {
+    allowRoots: [],
+    defaultExcludes: [...BUILTIN_DEFAULT_EXCLUDES],
+    timeoutMs: DEFAULT_SEARCH_TIMEOUT_MS,
+  };
+}
+
+/** 序列化内置缺省配置（固定键序、两空格缩进、尾换行，design D4）。 */
+export function serializeBuiltinDefaultConfig(): string {
+  return `${JSON.stringify(defaultConfig(), null, 2)}\n`;
 }
 
 /** 逐项校验辅助：数组元素全为非空字符串时返回过滤后的副本，否则 null。 */
@@ -103,12 +120,8 @@ function parseConfig(raw: unknown): SearchConfig {
   return config;
 }
 
-/** 配置文件解析：环境变量显式指定 → 部署根（dist 父目录）缺省落位。 */
-function configPath(): string {
-  const fromEnv = process.env['LOGCAT_MCP_SEARCH_CONFIG'];
-  if (fromEnv !== undefined && fromEnv !== '') {
-    return fromEnv;
-  }
+/** 缺省落位：部署根（dist 父目录）的 `search.json`。 */
+function defaultConfigPath(): string {
   // 本模块编译产物位于 dist/src/（或 ts 源 src/）：dist 根 = dist/src 的父目录，
   // 部署根 = dist 根的父目录（search.json 与 dist/、vendor/ 平级）。
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -117,24 +130,73 @@ function configPath(): string {
   return join(deployRoot, 'search.json');
 }
 
-/** 读取搜索配置（每次 rgsearch 调用调用一次；读取/解析失败按未配置口径）。 */
-export function loadSearchConfig(): SearchConfig {
-  const file = configPath();
+/** 生效路径解析：环境变量显式指定优先，否则回落到部署根缺省落位。 */
+function resolveConfigPath(): { file: string; explicit: boolean } {
+  const fromEnv = process.env['LOGCAT_MCP_SEARCH_CONFIG'];
+  if (fromEnv !== undefined && fromEnv !== '') {
+    return { file: fromEnv, explicit: true };
+  }
+  return { file: defaultConfigPath(), explicit: false };
+}
+
+/** 已尝试过自动写出的路径（进程内每路径至多一次，design D2）。 */
+const bootstrapAttempted = new Set<string>();
+
+/**
+ * 缺失时写出内置缺省配置（design D2/D3/D5）。
+ *
+ * 每路径只尝试一次，且只写不存在的文件：`wx` 旗标保证绝不覆盖已存在文件；
+ * 写出失败只输出诊断并按缺省继续，不阻断服务端启动或调用。
+ */
+function bootstrapConfigFile(file: string): void {
+  if (bootstrapAttempted.has(file)) return;
+  bootstrapAttempted.add(file);
+  try {
+    writeFileSync(file, serializeBuiltinDefaultConfig(), { encoding: 'utf8', flag: 'wx' });
+    diagnostic(`no config file found; wrote the built-in defaults to ${file}`);
+  } catch (error) {
+    // 并发下文件刚被创建：不覆盖，也不算写出失败。
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return;
+    const detail = error instanceof Error ? error.message : String(error);
+    diagnostic(`could not write the built-in default config (${detail}); continuing with built-in defaults`);
+  }
+}
+
+/** 按指定路径装载配置；`writeWhenMissing` 决定文件不存在时是否写出内置缺省。 */
+export function loadSearchConfigFrom(
+  file: string,
+  options: { writeWhenMissing?: boolean } = {},
+): SearchConfig {
+  if (!existsSync(file)) {
+    if (options.writeWhenMissing === true) bootstrapConfigFile(file);
+    return defaultConfig();
+  }
+
   let text: string;
   try {
     text = readFileSync(file, 'utf8');
-  } catch {
-    // 无配置文件 = 未配置允许根 = rgsearch 整体禁用（spec 口径）。
-    return { allowRoots: [], defaultExcludes: BUILTIN_DEFAULT_EXCLUDES, timeoutMs: DEFAULT_SEARCH_TIMEOUT_MS };
+  } catch (error) {
+    // 存在但不可读（design D7）：不写出、不改写，按缺省口径继续并诊断。
+    const detail = error instanceof Error ? error.message : String(error);
+    diagnostic(`file exists but could not be read (${detail}); using built-in defaults without touching the file`);
+    return defaultConfig();
   }
+
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch {
     diagnostic('file is not valid JSON; all search policy falls back to defaults (rgsearch disabled)');
-    return { allowRoots: [], defaultExcludes: BUILTIN_DEFAULT_EXCLUDES, timeoutMs: DEFAULT_SEARCH_TIMEOUT_MS };
+    return defaultConfig();
   }
   return parseConfig(raw);
+}
+
+/** 读取搜索配置（每次 rgsearch 调用调用一次；读取/解析失败按未配置口径）。 */
+export function loadSearchConfig(): SearchConfig {
+  const { file, explicit } = resolveConfigPath();
+  // 环境变量属显式指定：进程不向调用方指定的位置创建文件（design D3）。
+  return loadSearchConfigFrom(file, { writeWhenMissing: !explicit });
 }
 
 /** Windows 路径比对统一小写（大小写不敏感文件系统）。 */
@@ -154,7 +216,9 @@ function disabledMessage(): string {
     'rgsearch is disabled because no search allow-roots are configured (this is not a path or pattern error). ' +
     'To enable it, edit the search config file "search.json" at the server deployment root (next to the dist directory) ' +
     'and set "allowRoots" to a list of directory paths that searches may access, then retry the same call - ' +
-    'configuration changes take effect immediately without restarting the server.'
+    'configuration changes take effect immediately without restarting the server. ' +
+    'If that file does not exist yet, the server writes a default one there when it first loads the configuration ' +
+    '(its "allowRoots" is empty, so the tool stays disabled until you fill it in).'
   );
 }
 
@@ -162,7 +226,8 @@ function deniedMessage(pathInput: string, allowRoots: string[]): string {
   return (
     `path "${pathInput}" is outside the configured search allow-roots [${allowRoots.join(', ')}]. ` +
     'Pick a path inside one of the listed roots, or edit "allowRoots" in the search config file ' +
-    '"search.json" at the server deployment root - changes take effect on retry without restarting the server.'
+    '"search.json" at the server deployment root - changes take effect on retry without restarting the server. ' +
+    'The server creates that file with built-in defaults when it is missing.'
   );
 }
 

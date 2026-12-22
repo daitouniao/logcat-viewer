@@ -76,7 +76,7 @@ describe('源码的引擎与文件系统访问收敛', () => {
    * - logcore/storage-roots.ts：解析缓存/配置/临时产物落点，并探测目录可写性；
    * - docs/manager.ts：源文件 stat（size/mtimeMs 身份比对，只读）。
    * - tools/info.ts：缓存目录占用的只读遍历（info 自述，mcp-hygiene-close-schema-info）。
-   * - search-config.ts：读取 rgsearch 允许根/排除/超时配置文件 search.json（只读 + 越界路径 stat 探测）。
+   * - search-config.ts：读取 rgsearch 允许根/排除/超时配置文件 search.json，并在文件缺失时写出内置缺省（越界路径 stat 探测）。
    * 其余源码不得触碰文件系统——IO 一律经引擎或上述入口。
    */
   const fsAllowlist = new Set([

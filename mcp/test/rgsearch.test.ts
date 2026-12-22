@@ -227,6 +227,11 @@ describe('rgsearch 描述与标题断言', () => {
     assert.match(rgsearchToolDescription, /the error message explains how to configure it/);
     assert.match(rgsearchToolDescription, /denied call lists the current allow-roots/);
     assert.match(rgsearchToolDescription, /take effect on the next call \(no server restart needed\)/);
+    assert.match(
+      rgsearchToolDescription,
+      /When that file is missing the server writes it with built-in defaults/,
+      '描述点明缺失时自动生成配置（rgsearch-config-bootstrap）',
+    );
   });
 
   it('描述声明超时部分结果：软上限、timedOut 与截断独立、部分计数不精确', () => {

@@ -342,6 +342,11 @@ Copy-Item -Recurse -Force <worktree 路径>\mcp\dist\* <部署目录>\dist\
 Copy-Item -Force <worktree 路径>\logcore\target\<档位>\logcore.dll <部署目录>\vendor\logcore.dll
 ```
 
+**④ 配置文件不参与部署**：`search.json`（rgsearch 策略配置）只在部署根由用户维护，
+部署与升级**不得**删除、覆盖或落位模板——仓库与分发包都已不带该文件，缺失时服务端
+在首次装载搜索策略时写出一份内置缺省（允许根为空，仍为禁用态）。因此按目录拷贝升级
+不会覆盖用户已填写的 `allowRoots`。
+
 ### 4. 部署冒烟清单
 
 在**部署副本自身**上逐项确认（不测工作树——工作树绿不代表部署到位）：
@@ -352,7 +357,8 @@ $env:LOGCAT_LOGCORE_DLL='<部署目录>\vendor\logcore.dll'
 node --test "dist/test/*.test.js"
 ```
 
-- [ ] 工具清单齐全：`info` / `list` / `search` / `rows` / `context` / `export` / `marks` 七个都在
+- [ ] 工具清单齐全：`info` / `list` / `search` / `rows` / `context` / `export` / `marks` / `crashes` / `summarize` / `close` / `rgsearch` 十一个都在
+- [ ] 配置文件不被覆盖：升级前后部署根 `search.json` 的内容与修改时间不变；另把 `dist/` 复制到无该文件的临时部署根启动一次，确认自动生成且 `allowRoots` 为空
 - [ ] 关键描述文案在位：`tools/list` 的描述含各自的失败码与口径关键句
 - [ ] 出参模式在位：`tools/list` 每项都带 `outputSchema`
 - [ ] 入参属性描述在位：`tools/list` 的 `inputSchema` 带属性级 `description`
