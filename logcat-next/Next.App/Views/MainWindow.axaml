@@ -90,6 +90,7 @@
         <MenuItem Header="{loc:Loc Key=Menu.ClearMarks}" Click="OnClearMarksClick" IsEnabled="{Binding CanClearMarks}" />
         <Separator />
         <MenuItem Header="{loc:Loc Key=Menu.StatsCrash}" Click="OnStatsClick" IsEnabled="{Binding StatsEnabled}" />
+        <MenuItem Header="{loc:Loc Key=Menu.DirTimeline}" Click="OnDirTimelineClick" />
       </MenuItem>
       <MenuItem Header="{loc:Loc Key=Menu.Language}">
         <MenuItem Header="{loc:Loc Key=Lang.Zh}" Tag="zh-CN" Click="OnLanguageClick" />

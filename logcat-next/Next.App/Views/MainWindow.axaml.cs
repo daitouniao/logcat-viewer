@@ -94,6 +94,9 @@ public partial class MainWindow : Window
     bool _captureWasActive;
     StatsPanelWindow? _statsWindow;
     StatsPanelViewModel? _statsPanelVm;
+    DirTimelineWindow? _dirTimelineWindow;
+    DirWorkspaceController? _dirWorkspace;
+    DispatcherTimer? _dirWorkspaceScrollSave;
 
     /// <summary>固定列 id → 表头控件（列集驱动显隐与定位；未声明列的表头隐藏）。</summary>
     readonly Dictionary<string, TextBlock> _headerLabels;
@@ -130,6 +133,16 @@ public partial class MainWindow : Window
         Canvas.Layout = _layout;
         BuildSeparators();
         LayoutHeader();
+        // 目录工作区（dir-timeline 4.1）：过滤生效即落盘；滚动防抖落盘；关窗兜底落盘
+        _vm.DirWorkspaceStateChanged += () => Dispatcher.UIThread.Post(SaveDirWorkspaceState);
+        _dirWorkspaceScrollSave = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+        _dirWorkspaceScrollSave.Tick += (_, _) =>
+        {
+            _dirWorkspaceScrollSave?.Stop();
+            SaveDirWorkspaceState();
+        };
+        Scroller.ScrollChanged += OnScrollerScrollChangedForWorkspace;
+        Closed += (_, _) => SaveDirWorkspaceState();
         _layout.Changed += OnLayoutWidthChanged;
         ActualThemeVariantChanged += (_, _) => RefreshSeparatorBrushes();
         _gesture = new SelectionGesture(_selection);
@@ -1456,6 +1469,126 @@ public partial class MainWindow : Window
         _statsWindow.Show(this);
     }
 
+    /// <summary>
+    /// 目录时间轴入口（dir-timeline spec「菜单入口与非模态弹窗」）：先选目录，再以非模态弹窗打开；
+    /// 已开则前置。扫描在 core 线程推进，主界面照常可滚动、过滤与打开文档。
+    /// </summary>
+    async void OnDirTimelineClick(object? sender, RoutedEventArgs e)
+    {
+        if (_dirTimelineWindow is { } existing && existing.IsVisible)
+        {
+            existing.Activate();
+            return;
+        }
+        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = LocalizationService.Instance["DirTimeline.PickFolder"],
+            AllowMultiple = false,
+        });
+        if (folders.Count == 0 || folders[0].TryGetLocalPath() is not { } path)
+        {
+            return;
+        }
+        var workspace = new DirWorkspaceController(DirWorkspaceStore.Default, path);
+        var viewModel = new DirTimelineViewModel(LocalizationService.Instance, path);
+        viewModel.OpenRequested += (fullPath, entry, jumpTime) =>
+            _ = OpenDirDocumentAsync(workspace, fullPath, entry, jumpTime);
+        _dirTimelineWindow = new DirTimelineWindow(LocalizationService.Instance, viewModel);
+        _dirTimelineWindow.Closed += (_, _) => _dirTimelineWindow = null;
+        _dirTimelineWindow.Show(this);
+    }
+
+    /// <summary>
+    /// 打开目录内文档（dir-timeline 4.2）：先落盘当前文档状态，再装载目标（旧源被顶替，
+    /// 不存在双文档并存）；随后按时刻跳转，或恢复该文件的每文件状态（4.3）。
+    /// </summary>
+    async Task OpenDirDocumentAsync(DirWorkspaceController workspace, string fullPath, string? entry, string? jumpTime)
+    {
+        if (_vm.CaptureActive)
+        {
+            _vm.ShowOpenDisabledWhileCapturing();
+            return;
+        }
+        SaveDirWorkspaceState();   // 先落盘再关旧（切换发起时当前文档状态先行落盘）
+        _dirWorkspace = workspace;
+        workspace.OnOpened(fullPath);
+        await _vm.LoadFileAsync(fullPath, entry: entry);
+        if (_vm.ViewRowCount == 0)
+        {
+            return;
+        }
+        if (jumpTime is { } time)
+        {
+            JumpToDirTime(time);
+            return;
+        }
+        // 无时刻打开：恢复每文件状态（过滤走既有生效链路；滚动仅全量视图）
+        if (workspace.StateOf(fullPath) is { } state)
+        {
+            await _vm.RestoreDirWorkspaceSnapshotAsync(state.Filter);
+            if (state.ScrollRow is { } row && !_vm.IsFilterActive && row < (long)_vm.ViewRowCount)
+            {
+                OnScrollRequested(row, 0);
+            }
+        }
+    }
+
+    /// <summary>跳转到时刻（dir-timeline 5.1）：定位首个 ≥ 时刻的行并走 jump-to-hit 链路。</summary>
+    void JumpToDirTime(string time)
+    {
+        if (_vm.LocateDocRowForTime(time) is not { } row)
+        {
+            return;
+        }
+        _gesture.Select(row);
+        OnScrollRequested(row, 0);
+        Scroller.Focus();
+    }
+
+    /// <summary>
+    /// 落盘当前目录工作区文档状态（dir-timeline 4.1）：过滤快照 + 滚动行；
+    /// 标记由引擎按文档路径自持久化，不在此重复。未跟踪文档（非目录工作区打开）忽略。
+    /// </summary>
+    void SaveDirWorkspaceState()
+    {
+        if (_dirWorkspace is not { } workspace || workspace.CurrentRel is null || _vm.Provider is null)
+        {
+            return;
+        }
+        long? scroll = null;
+        if (_vm.ViewRowCount > 0)
+        {
+            var first = (long)(Scroller.Offset.Y / RowHeight);
+            scroll = Math.Clamp(first, 0, (long)_vm.ViewRowCount - 1);
+        }
+        workspace.PersistCurrent(_vm.CaptureDirWorkspaceSnapshot(), scroll);
+    }
+
+    /// <summary>目录内 LRU 循环切换（Ctrl+Tab / Ctrl+Shift+Tab，dir-timeline 4.2）。</summary>
+    void CycleDirWorkspace(bool forward)
+    {
+        if (_dirWorkspace is not { } workspace || _vm.Provider is null)
+        {
+            return;
+        }
+        if (workspace.NextInLru(forward) is not { } rel)
+        {
+            return;
+        }
+        _ = OpenDirDocumentAsync(workspace, Path.Combine(workspace.Directory, rel.Replace('/', Path.DirectorySeparatorChar)), null, null);
+    }
+
+    /// <summary>滚动变化（dir-timeline 4.1）：防抖落盘滚动行，变更即落盘不待切换。</summary>
+    void OnScrollerScrollChangedForWorkspace(object? sender, ScrollChangedEventArgs e)
+    {
+        if (e.OffsetDelta.Y == 0 || _dirWorkspace is not { CurrentRel: not null })
+        {
+            return;
+        }
+        _dirWorkspaceScrollSave?.Stop();
+        _dirWorkspaceScrollSave?.Start();
+    }
+
     /// <summary>崩溃条目定位（design D6）：全量视图直达，过滤视图经查询解析最近命中行。</summary>
     void OnStatsCrashActivated(long docRow)
     {
@@ -1555,6 +1688,13 @@ public partial class MainWindow : Window
         {
             // 跳转文件尾部：滚动到最大偏移，画布按新视口取尾页
             Scroller.Offset = new Vector(Scroller.Offset.X, Scroller.Extent.Height - Scroller.Viewport.Height);
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Tab && e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        {
+            // 目录内 LRU 快速切换（dir-timeline 4.2）：Ctrl+Tab 向更旧、Ctrl+Shift+Tab 向更新
+            CycleDirWorkspace(forward: !e.KeyModifiers.HasFlag(KeyModifiers.Shift));
             e.Handled = true;
             return;
         }

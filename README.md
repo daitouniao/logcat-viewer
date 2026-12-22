@@ -58,6 +58,10 @@ Most logcat viewers choke on large captures. This one keeps the text on disk (mm
 - Export the current result, or only marked rows (one physical log line per record)
 - Copy as raw text or as tab-separated table rows
 
+## Directory timeline (logcat-next)
+
+The next UI adds a non-modal *Directory timeline* window (`File → Directory Timeline…`): pick a folder and it recursively scans every log file inside — plain text, DLT, gzip, and zip / 7z / tar.gz containers — and reports each file's time coverage range without loading it. Files are listed flat with relative paths, sorted by start time (time-unavailable entries last), and containers expand to per-entry ranges. Each file offers a direct open, or an open-and-jump to the displayed start / end moment (jump lands on the first row at or after the moment, clamped to the ends). Per-file filter conditions and scroll position are persisted immediately per directory; `Ctrl+Tab` / `Ctrl+Shift+Tab` cycle recently used files inside the directory, state is restored on return and across sessions, and marks are kept by the engine per file.
+
 ## ADB device features
 
 Toolbar provides live capture, device operations, and save:

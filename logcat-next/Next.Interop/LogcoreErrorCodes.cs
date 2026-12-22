@@ -43,6 +43,9 @@ public static class LogcoreErrorCodes
     /// <summary>协议不符：监听方握手不是预期代理；params 携带 pipeName 与 reason。</summary>
     public const int ProxyProtocolMismatch = 26;
 
+    /// <summary>分卷压缩不受支持（目录扫描拒收）；params 携带 path 与 family（"7z" / "zip"）。</summary>
+    public const int SplitArchive = 27;
+
     /// <summary>单页行数上限（与 core 的 MAX_PAGE_ROWS 一致）。</summary>
     public const int MaxPageRows = 4096;
 
@@ -73,6 +76,7 @@ public static class LogcoreErrorCodes
         EntryUnsupported => "ENTRY_UNSUPPORTED",
         ProxyNotConnected => "PROXY_NOT_CONNECTED",
         ProxyProtocolMismatch => "PROXY_PROTOCOL_MISMATCH",
+        SplitArchive => "SPLIT_ARCHIVE",
         _ => $"UNKNOWN_{code}",
     };
 }

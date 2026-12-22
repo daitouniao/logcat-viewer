@@ -264,6 +264,132 @@ public sealed class LogcoreExportEvent
 }
 
 /// <summary>
+/// 目录扫描事件（dir-timeline）：file / range / itemError / done / cancelled / error；
+/// 终态恰一条且最后。file 为清单项（分类完成即报），range 随后按文件 / entry / 聚合补齐。
+/// </summary>
+public sealed class LogcoreDirEvent
+{
+    public string Type { get; init; } = "";
+
+    /// <summary>相对扫描根的展示路径（`/` 分隔）；error 终态为空。</summary>
+    public string Path { get; init; } = "";
+
+    /// <summary>file：文件字节数。</summary>
+    public ulong? Size { get; init; }
+
+    /// <summary>file：分类 text / dlt / gzip / tarGz / zip / sevenZ / unsupported。</summary>
+    public string? Category { get; init; }
+
+    /// <summary>file：容器列举形态 directory / stream；非容器为 null。</summary>
+    public string? Listing { get; init; }
+
+    /// <summary>file：容器清单项（listing 为 directory 时随文件项一并上报）。</summary>
+    public IReadOnlyList<LogcoreEntryInfo> Entries { get; init; } = [];
+
+    /// <summary>range / itemError：容器 entry 名；散装文件与目录级错误为 null。</summary>
+    public string? Entry { get; init; }
+
+    /// <summary>range：首条时间；时间不可用时为 null。</summary>
+    public string? First { get; init; }
+
+    /// <summary>range：末条时间；时间不可用时为 null。</summary>
+    public string? Last { get; init; }
+
+    /// <summary>range：容器全 entry 的并集范围（散装文件与单 entry 为 false）。</summary>
+    public bool Aggregate { get; init; }
+
+    public int? Code { get; init; }
+    public IReadOnlyDictionary<string, JsonElement>? Params { get; init; }
+
+    public bool IsTerminal => Type is "done" or "cancelled" or "error";
+
+    /// <summary>时间范围是否可用（range 且首末均在）。</summary>
+    public bool HasRange => First is not null && Last is not null;
+
+    public static LogcoreDirEvent Parse(JsonElement root)
+    {
+        var type = root.GetProperty("type").GetString()!;
+        return type switch
+        {
+            "file" => new LogcoreDirEvent
+            {
+                Type = type,
+                Path = root.GetProperty("path").GetString()!,
+                Size = root.GetProperty("size").GetUInt64(),
+                Category = root.GetProperty("category").GetString(),
+                Listing = Text(root, "listing"),
+                Entries = ParseEntries(root.TryGetProperty("entries", out var entries) ? entries : default),
+            },
+            "range" => new LogcoreDirEvent
+            {
+                Type = type,
+                Path = root.GetProperty("path").GetString()!,
+                Entry = Text(root, "entry"),
+                First = Text(root, "first"),
+                Last = Text(root, "last"),
+                Aggregate = root.GetProperty("aggregate").GetBoolean(),
+            },
+            "itemError" => new LogcoreDirEvent
+            {
+                Type = type,
+                Path = root.GetProperty("path").GetString()!,
+                Entry = Text(root, "entry"),
+                Code = root.GetProperty("code").GetInt32(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
+            },
+            "error" => new LogcoreDirEvent
+            {
+                Type = type,
+                Code = root.GetProperty("code").GetInt32(),
+                Params = ParseParams(root.TryGetProperty("params", out var p) ? p : default),
+            },
+            _ => new LogcoreDirEvent { Type = type },
+        };
+    }
+
+    static string? Text(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    static IReadOnlyList<LogcoreEntryInfo> ParseEntries(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+        var entries = new List<LogcoreEntryInfo>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+            entries.Add(new LogcoreEntryInfo(
+                Text(item, "name") ?? "",
+                item.TryGetProperty("size", out var size) && size.TryGetUInt64(out var bytes) ? bytes : 0ul,
+                item.TryGetProperty("encrypted", out var encrypted) && encrypted.ValueKind == JsonValueKind.True,
+                // 缺 supported 按支持处理：未知不等于不支持
+                !(item.TryGetProperty("supported", out var supported) && supported.ValueKind == JsonValueKind.False)));
+        }
+        return entries;
+    }
+
+    static IReadOnlyDictionary<string, JsonElement> ParseParams(JsonElement p)
+    {
+        var result = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (p.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var item in p.EnumerateObject())
+            {
+                result[item.Name] = item.Value.Clone();
+            }
+        }
+        return result;
+    }
+}
+
+/// <summary>
 /// 一页解码结果：行模型与页头记录的首行结果集序号 <see cref="FirstOrd"/>。
 /// 空页的序号按 core 约定为 0（页头第 4 字段）。
 /// </summary>

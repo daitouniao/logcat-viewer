@@ -39,6 +39,7 @@ public static class LogcoreLibrary
     public delegate int ExportPollEventsFn(IntPtr job, out IntPtr json);
     public delegate int ExportCancelFn(IntPtr job);
     public delegate int ExportFreeFn(IntPtr job);
+    public delegate int DirScanBeginFn(IntPtr path, out IntPtr job);
     public delegate int AbiInfoFn(out IntPtr json);
     public delegate int ContextFn(
         IntPtr handle,
@@ -249,6 +250,25 @@ public sealed class Exports : IDisposable
     /// <summary>扫描事件轮询（可选导出，压缩 change）：旧引擎缺符号时为 null。</summary>
     public LogcoreLibrary.JsonOutFn? PollScanEvents { get; }
 
+    /// <summary>目录扫描发起（可选导出，dir-timeline）：旧引擎缺符号时为 null。</summary>
+    public LogcoreLibrary.DirScanBeginFn? BeginDirScan { get; }
+
+    /// <summary>目录扫描事件轮询（可选导出，dir-timeline）：旧引擎缺符号时为 null。</summary>
+    public LogcoreLibrary.JsonOutFn? PollDirScanEvents { get; }
+
+    /// <summary>目录扫描取消（可选导出，dir-timeline）：置位即返，终态由工作线程上报。</summary>
+    public LogcoreLibrary.HandleFn? CancelDirScan { get; }
+
+    /// <summary>目录扫描作业释放（可选导出，dir-timeline）：释放即取消并等待扫描线程结束。</summary>
+    public LogcoreLibrary.HandleFn? FreeDirScan { get; }
+
+    /// <summary>引擎是否四件目录扫描导出齐备（能力判定入口）。</summary>
+    public bool SupportsDirScan =>
+        BeginDirScan is not null
+        && PollDirScanEvents is not null
+        && CancelDirScan is not null
+        && FreeDirScan is not null;
+
     /// <summary>上下文窗口（可选导出）：旧引擎缺符号时为 null，上下文按不可用处理（design D1）。</summary>
     public LogcoreLibrary.ContextFn? Context { get; }
 
@@ -300,6 +320,10 @@ public sealed class Exports : IDisposable
             CommitEntry = TryBind<LogcoreLibrary.CommitEntryFn>("logcore_commit_entry");
             BeginEntryScan = TryBind<LogcoreLibrary.HandleFn>("logcore_begin_entry_scan");
             PollScanEvents = TryBind<LogcoreLibrary.JsonOutFn>("logcore_poll_scan_events");
+            BeginDirScan = TryBind<LogcoreLibrary.DirScanBeginFn>("logcore_begin_dir_scan");
+            PollDirScanEvents = TryBind<LogcoreLibrary.JsonOutFn>("logcore_poll_dir_scan_events");
+            CancelDirScan = TryBind<LogcoreLibrary.HandleFn>("logcore_cancel_dir_scan");
+            FreeDirScan = TryBind<LogcoreLibrary.HandleFn>("logcore_free_dir_scan");
             Context = TryBind<LogcoreLibrary.ContextFn>("logcore_context");
             FreeHandle = Bind<LogcoreLibrary.HandleFn>("logcore_free_handle");
             FreeString = Bind<LogcoreLibrary.FreeStringFn>("logcore_free_string");
