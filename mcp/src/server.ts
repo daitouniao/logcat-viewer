@@ -35,6 +35,7 @@ import { createMarksTool } from './tools/marks.js';
 import { createCrashesTool } from './tools/crashes.js';
 import { createSummarizeTool } from './tools/summarize.js';
 import { createCloseTool } from './tools/close.js';
+import { createDirscanTool } from './tools/dirscan.js';
 import { UNAVAILABLE_ENGINE_INFO } from './tools/info.js';
 
 /** 服务端名称：出现在握手结果与工具描述中。 */
@@ -349,6 +350,7 @@ export function createAppServer(options: ServerOptions): AppServer {
         createCrashesTool(manager),
         createSummarizeTool(manager),
         createRgsearchTool(engine),
+        createDirscanTool(engine),
       );
     }
     if (options.includeInfoTool !== false) {

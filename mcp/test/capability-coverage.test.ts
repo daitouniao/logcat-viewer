@@ -68,7 +68,7 @@ const CAPABILITY_COVERAGE: Record<string, Coverage> = {
   },
   directoryScan: {
     kind: 'exempt',
-    note: '目录时间轴仅 next UI 消费（logcore_begin_dir_scan / poll / cancel / free 四件导出）；MCP 目前无目录级工具，待需要时再接工具并改登记为 gate',
+    note: '目录扫描由 dirscan 工具消费，但守卫按符号齐备判定（binding.supportsDirScan：begin/poll/cancel/free 四件可选导出缺一即 TOOL_ENGINE_UNAVAILABLE），不按本 abi 能力标识做三态分流',
   },
   encodingOverride: {
     kind: 'gate',

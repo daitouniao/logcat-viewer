@@ -30,6 +30,7 @@ import { contextInputSchema } from '../src/tools/context.js';
 import { contextOutputSchema } from '../src/tools/context.js';
 import { closeInputSchema, closeOutputSchema } from '../src/tools/close.js';
 import { crashesInputSchema, crashesOutputSchema } from '../src/tools/crashes.js';
+import { dirscanInputSchema, dirscanOutputSchema } from '../src/tools/dirscan.js';
 import { exportInputSchema, exportOutputSchema } from '../src/tools/export.js';
 import { infoInputSchema, infoOutputSchema } from '../src/tools/info.js';
 import { listInputSchema, listOutputSchema } from '../src/tools/list.js';
@@ -70,6 +71,7 @@ const REGISTERED_TOOLS = [
   'close',
   'context',
   'crashes',
+  'dirscan',
   'export',
   'info',
   'list',
@@ -85,6 +87,7 @@ const DECLARED_OUTPUT_SCHEMAS: Record<string, z.ZodType> = {
   close: closeOutputSchema,
   context: contextOutputSchema,
   crashes: crashesOutputSchema,
+  dirscan: dirscanOutputSchema,
   export: exportOutputSchema,
   info: infoOutputSchema,
   list: listOutputSchema,

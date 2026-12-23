@@ -77,11 +77,13 @@ describe('源码的引擎与文件系统访问收敛', () => {
    * - docs/manager.ts：源文件 stat（size/mtimeMs 身份比对，只读）。
    * - tools/info.ts：缓存目录占用的只读遍历（info 自述，mcp-hygiene-close-schema-info）。
    * - search-config.ts：读取 rgsearch 允许根/排除/超时配置文件 search.json，并在文件缺失时写出内置缺省（越界路径 stat 探测）。
+   * - tools/dirscan.ts：目录扫描的路径预检（stat）与超时候选路径的只读枚举（readdir，不读内容、不跟随符号链接；mcp-query-surface-batch）。
    * 其余源码不得触碰文件系统——IO 一律经引擎或上述入口。
    */
   const fsAllowlist = new Set([
     'version.ts',
     'tools/info.ts',
+    'tools/dirscan.ts',
     'logcore/discovery.ts',
     'logcore/package-root.ts',
     'logcore/config.ts',

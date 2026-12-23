@@ -121,7 +121,22 @@ export const FILTER_SHAPE_HINT =
   '{"values":["example"]} for text columns), array columns ("levels", "minutes", ' +
   '"crashKinds") take a JSON array such as [3], "timeRange" takes an object such as ' +
   '{"from":"12-21 10:00:00"} and "markedOnly" takes a boolean; a bare array, a scalar or ' +
-  'an unknown column name is rejected with an explicit shape error naming the column.';
+  'an unknown column name is rejected with an explicit shape error naming the column. ' +
+  'COLUMNS INTERSECT: conditions on different columns are AND-combined — a row matches ' +
+  'only when it satisfies EVERY column condition present, on both logcat and DLT ' +
+  'documents, for any combination of logcat columns ("levels", "pids", "tids", ' +
+  '"crashKinds", "tags", "msg"), DLT header columns ("ecus", "apids", "ctids", "types", ' +
+  '"subtypes", "sessions", "messageCounters", "noars") and the shared conditions ' +
+  '("tags", "msg", "timeRange", "markedOnly"). Combined examples: ' +
+  '{"levels":[4],"tags":{"values":["ActivityManager"]},"msg":{"values":["ANR"]}} matches ' +
+  'logcat rows that are level W AND tagged ActivityManager AND contain ANR in the message ' +
+  'body; {"ecus":{"values":["MGUL"]},"apids":{"values":["DAPP"]},"msg":{"values":["fail"]}} ' +
+  'matches DLT rows with that ECU AND that APID AND that message text. Rows lacking a ' +
+  'value for a column never match a positive condition on it and are kept when that ' +
+  'condition is "exclude" — combining a DLT-only column with a logcat document therefore ' +
+  'yields an empty result (0 hits), not an error. Reminder: "msg" matches the message ' +
+  'body only — a tag name must go into "tags"; for DLT rows the tag column shows the ' +
+  'composite "APID/CTID" string, so filter by application name with "apids" instead.';
 
 /** 普通对象判定（数组与 null 都不算）。 */
 function isPlainObject(value: unknown): value is Record<string, unknown> {

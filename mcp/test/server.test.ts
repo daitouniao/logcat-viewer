@@ -65,7 +65,7 @@ describe('工具注册与列举', () => {
 
     assert.deepEqual(
       tools.map((tool) => tool?.name).sort(),
-      ['close', 'context', 'crashes', 'export', 'info', 'list', 'marks', 'rgsearch', 'rows', 'search', 'summarize'],
+      ['close', 'context', 'crashes', 'dirscan', 'export', 'info', 'list', 'marks', 'rgsearch', 'rows', 'search', 'summarize'],
     );
     const tool = tools.find((candidate) => candidate?.name === 'info');
     assert.equal(typeof tool?.title, 'string');
@@ -291,7 +291,7 @@ describe('自述工具', () => {
       'path',
     ]);
     assert.equal(output.serverVersion, '0.0.0-test');
-    assert.equal(output.contractVersion, '0.10.0');
+    assert.equal(output.contractVersion, '0.11.0');
     assert.equal(output.transport, 'stdio');
     assert.equal(
       output.protocolVersion,

@@ -11,7 +11,7 @@
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **954** | 普通终端 954/954；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1171 + cabi 76 = 1247 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
 | next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1125** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **492**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 485、98 skip（abi-info 套件级与 dll 门控）为既有行为 |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **527**（主 run）+ **1**（发现链回退定点用例） | 引擎 e2e 启用时零跳过；无 dll 口径总数 505、97 skip（abi-info 套件级与 dll 门控）为既有行为 |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 

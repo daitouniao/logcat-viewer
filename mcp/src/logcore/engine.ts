@@ -241,6 +241,39 @@ export class LogcoreEngine {
     return this.call<void>('exportFree', { jobSlot });
   }
 
+  // ── 目录时间覆盖扫描（可选能力，mcp-query-surface-batch） ──
+
+  /** 四个目录扫描符号是否齐备；能力查询不触发引擎加载。 */
+  async dirScanSupported(): Promise<boolean> {
+    if (this.availability === 'unavailable') return false;
+    try {
+      await this.ensureWorker();
+    } catch {
+      return false;
+    }
+    return (await this.rawCall(this.worker, 'dirScanSupported', {})) as boolean;
+  }
+
+  /** begin_dir_scan：发起目录扫描，返回作业槽位（能力守卫由工具入口先行）。 */
+  beginDirScan(root: string): Promise<number> {
+    return this.call<number>('beginDirScan', { root });
+  }
+
+  /** poll_dir_scan：取走待处理事件数组（空数组表示暂无新事件）。 */
+  pollDirScan(jobSlot: number): Promise<Array<Record<string, unknown>>> {
+    return this.call('pollDirScan', { jobSlot });
+  }
+
+  /** cancel_dir_scan：异步置位，终态事件由扫描线程上报。 */
+  cancelDirScan(jobSlot: number): Promise<void> {
+    return this.call<void>('cancelDirScan', { jobSlot });
+  }
+
+  /** free_dir_scan：作业槽位收回；释放即取消并等待扫描线程结束；幂等。 */
+  freeDirScan(jobSlot: number): Promise<void> {
+    return this.call<void>('freeDirScan', { jobSlot });
+  }
+
   /**
    * query_export_with_options：结构化导出受理（logcore/export 新入口，design D1）。
    *

@@ -139,6 +139,18 @@ function dispatch(op: string, args: Record<string, unknown> | undefined): unknow
     case 'exportFree':
       binding.exportFree(a['jobSlot'] as SlotId);
       return null;
+    case 'dirScanSupported':
+      return binding.supportsDirScan;
+    case 'beginDirScan':
+      return binding.beginDirScan(a['root'] as string);
+    case 'pollDirScan':
+      return binding.pollDirScanEvents(a['jobSlot'] as SlotId);
+    case 'cancelDirScan':
+      binding.cancelDirScan(a['jobSlot'] as SlotId);
+      return null;
+    case 'freeDirScan':
+      binding.freeDirScan(a['jobSlot'] as SlotId);
+      return null;
     case 'disposeAll':
       binding.disposeAll();
       return null;

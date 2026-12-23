@@ -47,7 +47,7 @@ export class EngineUnavailableError extends Error {
 }
 
 interface Slot {
-  kind: 'source' | 'query' | 'export';
+  kind: 'source' | 'query' | 'export' | 'dirScan';
   handle: unknown;
 }
 
@@ -105,10 +105,12 @@ export class LogcoreBinding {
     this.dllPath = dllPath;
     this.dllSource = dllSource;
 
-    // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> / Box<ExportJob> 裸指针。
+    // 不透明句柄类型：引擎内是 Box<SourceHandle> / Box<QueryHandle> / Box<ExportJob>
+    // / Box<DirScanJob> 裸指针。
     const SourceHandle = koffi.pointer('SourceHandle', koffi.opaque());
     const QueryHandle = koffi.pointer('QueryHandle', koffi.opaque());
     const ExportJob = koffi.pointer('ExportJob', koffi.opaque());
+    const DirScanJob = koffi.pointer('DirScanJob', koffi.opaque());
     // 引擎堆分配字符串：转换后自动经 logcore_free_string 释放。
     const freeString = lib.func('void logcore_free_string(void *ptr)');
     const LogcoreStr = koffi.disposable('LogcoreStr', 'str', (ptr: unknown) => freeString(ptr));
@@ -172,7 +174,8 @@ export class LogcoreBinding {
 
     // 可选导出：缺失时只降级本项能力，不影响其它导出与整体可用性。
     // 当前可选导出：startupMaintain、abiInfo、context、queryAggregate、queryCrashes、
-    // queryExportWithOptions（结构化导出；须经 exportFormatsCapability 守卫后使用）。
+    // queryExportWithOptions（结构化导出；须经 exportFormatsCapability 守卫后使用）、
+    // 目录扫描四件（dir-timeline / mcp-query-surface-batch；须经 supportsDirScan 守卫）。
     this.optionalFns = {
       startupMaintain: this.tryBind(
         'int32_t logcore_startup_maintain(const char *request, _Out_ LogcoreStr *out_json)',
@@ -197,6 +200,16 @@ export class LogcoreBinding {
       rawSearch: this.tryBind(
         'int32_t logcore_raw_search(const char *request_json, _Out_ LogcoreStr *out_json)',
       ),
+      // 目录时间覆盖扫描（logcore/directory-scan）：路径入参 → 作业句柄；
+      // 事件经轮询取走（JSON 数组），取消异步置位，释放等待扫描线程结束。
+      beginDirScan: this.tryBind(
+        'int32_t logcore_begin_dir_scan(const char *root, _Out_ DirScanJob *out_job)',
+      ),
+      pollDirScanEvents: this.tryBind(
+        'int32_t logcore_poll_dir_scan_events(DirScanJob *job, _Out_ LogcoreStr *out_json)',
+      ),
+      cancelDirScan: this.tryBind('int32_t logcore_cancel_dir_scan(DirScanJob *job)'),
+      freeDirScan: this.tryBind('int32_t logcore_free_dir_scan(DirScanJob *job)'),
     };
   }
 
@@ -655,6 +668,87 @@ export class LogcoreBinding {
     }
   }
 
+  // ── 目录时间覆盖扫描（可选能力，mcp-query-surface-batch） ──
+
+  /** 四个目录扫描符号是否齐备；缺一即能力不可用（工具入口据此守卫）。 */
+  get supportsDirScan(): boolean {
+    const names = ['beginDirScan', 'pollDirScanEvents', 'cancelDirScan', 'freeDirScan'] as const;
+    return names.every((name) => this.optionalFns[name] !== undefined);
+  }
+
+  /**
+   * begin_dir_scan：发起目录时间覆盖扫描，返回作业槽位。
+   * 不建立源句柄、不装载文件、不写盘；重复发起即两个独立任务。
+   * 根目录不可读等失败由引擎经终态 error 事件上报，不在此抛出。
+   */
+  beginDirScan(root: string): SlotId {
+    const fn = this.optionalFns['beginDirScan'];
+    if (fn === undefined) {
+      throw new EngineOpError(-1, {
+        code: ToolErrorCode.EngineUnavailable,
+        message: 'The logcore engine artifact does not provide the directory scan capability',
+      });
+    }
+    const outJob = [null];
+    const rc = fn(root, outJob) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(taken?.engineCode ?? rc, taken?.mapped ?? mapEngineError(null));
+    }
+    const slot = this.nextSlot++;
+    this.slots.set(slot, { kind: 'dirScan', handle: outJob[0] });
+    return slot;
+  }
+
+  /** poll_dir_scan_events：取走待处理目录扫描事件数组（空数组表示暂无新事件）。 */
+  pollDirScanEvents(slot: SlotId): Array<Record<string, unknown>> {
+    const fn = this.optionalFns['pollDirScanEvents'];
+    if (fn === undefined) {
+      throw new EngineOpError(-1, {
+        code: ToolErrorCode.EngineUnavailable,
+        message: 'The logcore engine artifact does not provide the directory scan capability',
+      });
+    }
+    const out = [null];
+    const rc = fn(this.slotHandle(slot, 'dirScan'), out) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(taken?.engineCode ?? rc, taken?.mapped ?? mapEngineError(null));
+    }
+    const parsed: unknown = JSON.parse(String(out[0]));
+    return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+  }
+
+  /** cancel_dir_scan：异步置位，扫描线程在下一个检查点停止并上报终态。 */
+  cancelDirScan(slot: SlotId): void {
+    const fn = this.optionalFns['cancelDirScan'];
+    if (fn === undefined) return;
+    this.invokeOptional(fn, this.slotHandle(slot, 'dirScan'));
+  }
+
+  /** free_dir_scan：作业槽位收回；释放即取消并等待扫描线程结束；幂等。 */
+  freeDirScan(slot: SlotId): void {
+    const entry = this.slots.get(slot);
+    if (entry === undefined || entry.kind !== 'dirScan') return;
+    this.slots.delete(slot);
+    const fn = this.optionalFns['freeDirScan'];
+    if (fn === undefined) return;
+    try {
+      fn(entry.handle);
+    } catch {
+      // 引擎侧已不可释放时忽略，槽位不再复用。
+    }
+  }
+
+  /** 可选符号的统一调用收口：rc 非 0 即取错误并抛映射后的 EngineOpError。 */
+  private invokeOptional(fn: KoffiFn, ...args: unknown[]): void {
+    const rc = fn(...args) as number;
+    if (rc !== 0) {
+      const taken = this.takeError();
+      throw new EngineOpError(taken?.engineCode ?? rc, taken?.mapped ?? mapEngineError(null));
+    }
+  }
+
   /** 引擎全局收尾（进程退出前调用；引擎是否仍有活动句柄均可安全调用）。 */
   shutdown(): void {
     try {
@@ -877,7 +971,7 @@ export class LogcoreBinding {
     return info.capabilities.includes('exportFormats') ? 'supported' : 'unsupported';
   }
 
-  /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止。 */
+  /** 释放全部残余槽位（会话收尾兜底）。export 作业释放即取消并等待写盘停止；目录扫描作业释放即取消并等待扫描线程结束。 */
   disposeAll(): void {
     for (const [slot, entry] of [...this.slots.entries()]) {
       try {
@@ -886,6 +980,8 @@ export class LogcoreBinding {
           this.fn('freeHandle')(entry.handle);
         } else if (entry.kind === 'query') {
           this.fn('freeQuery')(entry.handle);
+        } else if (entry.kind === 'dirScan') {
+          this.optionalFns['freeDirScan']?.(entry.handle);
         } else {
           this.fn('exportFree')(entry.handle);
         }

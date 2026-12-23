@@ -12,6 +12,12 @@ import type { ZodType } from 'zod';
 import { closeToolDescription } from '../src/tools/close.js';
 import { contextInputSchema, contextToolDescription } from '../src/tools/context.js';
 import { crashesInputSchema, crashesToolDescription } from '../src/tools/crashes.js';
+import {
+  dirscanToolDescription,
+  dirscanToolTitle,
+  MAX_FILES,
+  MAX_PENDING,
+} from '../src/tools/dirscan.js';
 import { exportInputSchema, exportToolDescription } from '../src/tools/export.js';
 import { listOutputSchema, listToolDescription } from '../src/tools/list.js';
 import { marksInputSchema, marksToolDescription } from '../src/tools/marks.js';
@@ -129,8 +135,96 @@ describe('多文档会话的描述面（mcp-multi-doc-session）', () => {
       exportToolDescription,
       crashesToolDescription,
       summarizeToolDescription,
+      dirscanToolDescription,
     ]) {
       assert.doesNotMatch(description, /currently open document/);
     }
+  });
+});
+
+describe('工具描述：跨列联合过滤（mcp-query-surface-batch）', () => {
+  // FILTER_SHAPE_HINT 为四个过滤工具共用的尾注——描述与校验同源，一处扩写四处生效。
+  const filterTools: Array<[string, string]> = [
+    ['search', searchToolDescription],
+    ['rows', rowsToolDescription],
+    ['summarize', summarizeToolDescription],
+    ['export', exportToolDescription],
+  ];
+
+  it('四个过滤工具描述都带 COLUMNS INTERSECT 联合声明', () => {
+    for (const [name, description] of filterTools) {
+      assert.match(description, /COLUMNS INTERSECT/, `${name} 应声明列间取交集`);
+      assert.match(description, /satisfies EVERY column condition/, `${name} 应写明同行全列满足`);
+      assert.match(description, /both logcat and DLT documents/, `${name} 应写明两种源一致`);
+    }
+  });
+
+  it('四个过滤工具描述都带 logcat 与 DLT 组合示例', () => {
+    for (const [name, description] of filterTools) {
+      assert.match(
+        description,
+        /"levels":\[4\],"tags":\{"values":\["ActivityManager"\]\},"msg":\{"values":\["ANR"\]\}/,
+        `${name} 应带 logcat 三列组合示例`,
+      );
+      assert.match(
+        description,
+        /"ecus":\{"values":\["MGUL"\]\},"apids":\{"values":\["DAPP"\]\},"msg":\{"values":\["fail"\]\}/,
+        `${name} 应带 DLT 三列组合示例`,
+      );
+    }
+  });
+
+  it('四个过滤工具描述都写明缺失语义与 DLT 复合标签口径', () => {
+    for (const [name, description] of filterTools) {
+      assert.match(
+        description,
+        /never match a positive condition on it and are kept when that condition is "exclude"/,
+        `${name} 应写明缺失语义`,
+      );
+      assert.match(description, /empty result \(0 hits\), not an error/, `${name} 应写明跨格式组合不报错`);
+      assert.match(
+        description,
+        /the tag column shows the composite "APID\/CTID" string/,
+        `${name} 应写明 DLT 标签列为复合串`,
+      );
+      assert.match(description, /filter by application name with "apids"/, `${name} 应指路 apids`);
+    }
+  });
+});
+
+describe('工具描述：dirscan（mcp-query-surface-batch）', () => {
+  it('标题与描述写明只读、无允许根限制与不装载语义', () => {
+    assert.match(dirscanToolTitle, /directory/i);
+    assert.match(dirscanToolDescription, /READ-ONLY/);
+    assert.match(dirscanToolDescription, /without any allow-root restriction/);
+    assert.match(dirscanToolDescription, /never loads files/);
+    assert.match(dirscanToolDescription, /does not touch any resident document/);
+    assert.match(dirscanToolDescription, /no timezone conversion/);
+    assert.match(dirscanToolDescription, /never used as a substitute/);
+  });
+
+  it('描述写明超时部分结果、候选路径与上限数值', () => {
+    assert.match(dirscanToolDescription, /default 15000, max 120000/);
+    assert.match(dirscanToolDescription, /PARTIAL result instead of an error/);
+    assert.match(dirscanToolDescription, /listed under "pending"/);
+    assert.match(dirscanToolDescription, /path only, no category or time/);
+    assert.match(dirscanToolDescription, new RegExp(`"files" is capped at ${MAX_FILES} items`));
+    assert.match(dirscanToolDescription, new RegExp(`"pending" at ${MAX_PENDING}`));
+    assert.match(dirscanToolDescription, /"truncated": true/);
+    assert.match(dirscanToolDescription, /"timedOut" or "cancelled"/);
+    assert.match(dirscanToolDescription, /"scannedFiles" \(the number of classified file items before any cap\)/);
+  });
+
+  it('描述写明容器 entry 展开与能力守卫', () => {
+    assert.match(dirscanToolDescription, /expand to entries/);
+    assert.match(dirscanToolDescription, /per-entry time ranges/);
+    assert.match(dirscanToolDescription, /aggregate range/);
+    assert.match(dirscanToolDescription, /TOOL_ENGINE_UNAVAILABLE/);
+    assert.match(dirscanToolDescription, /no per-file fallback/);
+    assert.match(dirscanToolDescription, /TOOL_FAILED/);
+    assert.match(dirscanToolDescription, /TOOL_FILE_NOT_FOUND/);
+    assert.match(dirscanToolDescription, /the top-level "errors" list for paths that are not/);
+    assert.match(dirscanToolDescription, /are reported per item — the "error" /);
+    assert.match(dirscanToolDescription, /do not fail the whole scan/);
   });
 });

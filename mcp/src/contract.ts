@@ -39,8 +39,11 @@ import { z } from 'zod';
  * 给出列名/期望形状。既有客户端若按 `written > 0` 判断是否写入、或依赖引擎
  * 的泛化形状报错文本会受影响，属不向后兼容变更（见 change
  * `mcp-hygiene-b-batch`）。
+ * 0.11.0：新增 `dirscan` 工具（目录时间覆盖查询：整体范围 + 逐文件项 +
+ * 容器 entry 展开；超时/取消按部分结果返回并附候选路径）。工具清单增量的
+ * 向后兼容变更（见 change `mcp-query-surface-batch`）。
  */
-export const CONTRACT_VERSION = '0.10.0';
+export const CONTRACT_VERSION = '0.11.0';
 
 /** 传输形态标识：本能力下只承载标准输入输出。 */
 export const TRANSPORT = 'stdio';

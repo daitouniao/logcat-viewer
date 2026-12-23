@@ -138,8 +138,8 @@ describe('契约常量', () => {
     assert.match(CONTRACT_VERSION, /^\d+\.\d+\.\d+$/);
   });
 
-  it('契约版本随不兼容语义变更递增至 0.10.0', () => {
-    assert.equal(CONTRACT_VERSION, '0.10.0');
+  it('契约版本随新工具面递增至 0.11.0（dirscan 上线，mcp-query-surface-batch）', () => {
+    assert.equal(CONTRACT_VERSION, '0.11.0');
   });
 
   it('传输形态标识为标准输入输出', () => {

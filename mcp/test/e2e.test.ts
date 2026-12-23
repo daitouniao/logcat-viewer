@@ -36,7 +36,7 @@ describe('端到端链路', () => {
       const listed = (await server.waitForResponse(2)).result as { tools: Array<{ name: string }> };
       assert.deepEqual(
         listed.tools.map((tool) => tool.name).sort(),
-        ['close', 'context', 'crashes', 'export', 'info', 'list', 'marks', 'rgsearch', 'rows', 'search', 'summarize'],
+        ['close', 'context', 'crashes', 'dirscan', 'export', 'info', 'list', 'marks', 'rgsearch', 'rows', 'search', 'summarize'],
       );
 
       server.send(request(3, 'tools/call', { name: 'info', arguments: {} }));
@@ -49,7 +49,7 @@ describe('端到端链路', () => {
       const text = called.content[0]?.text ?? '';
       assert.ok(text.length > 0);
       assert.deepEqual(JSON.parse(text), called.structuredContent);
-      assert.equal(called.structuredContent.contractVersion, '0.10.0');
+      assert.equal(called.structuredContent.contractVersion, '0.11.0');
       assert.equal(called.structuredContent.transport, 'stdio');
     } finally {
       server.kill();
@@ -143,7 +143,7 @@ describe('引擎无关性', () => {
       server.send(request(2, 'tools/list'));
       const listed = (await server.waitForResponse(2)).result as { tools: unknown[] };
       assert.ok(Array.isArray(listed.tools));
-      assert.equal(listed.tools.length, 11);
+      assert.equal(listed.tools.length, 12);
     } finally {
       server.kill();
     }
