@@ -120,6 +120,15 @@ describe('多文档会话的描述面（mcp-multi-doc-session）', () => {
     assert.match(listToolDescription, /TOOL_DOC_NOT_FOUND/, '失效标识口径披露');
   });
 
+  it('list 描述的无路径口径与实现一致：无驻留文档返回空数组而非错误', () => {
+    assert.match(listToolDescription, /empty "docs" array/, '无驻留文档时返回空数组须披露');
+    assert.doesNotMatch(
+      listToolDescription,
+      /omitting "path" with no open document fails/,
+      '「无驻留文档报 TOOL_DOC_NOT_FOUND」的旧表述已退役（与 spec 与实现不符）',
+    );
+  });
+
   it('close 描述披露按标识关闭与其余文档保留', () => {
     assert.match(closeToolDescription, /optional "doc"/);
     assert.match(closeToolDescription, /other resident documents stay resident/);
@@ -242,5 +251,18 @@ describe('工具描述：仅检索实例（mcp-toolset-split）', () => {
     assert.match(infoToolDescription, /does not enumerate the registered tools/);
     assert.match(infoToolDescription, /tools\/list/);
     assert.match(infoToolDescription, /search-only subset/);
+  });
+});
+
+describe('工具描述：rgsearch 上下文行（before/after）', () => {
+  it('描述披露 before/after 用法、不计入 maxHits 与模式限制', () => {
+    assert.match(rgsearchToolDescription, /Context lines: "before" and "after"/);
+    assert.match(rgsearchToolDescription, /never counts toward "maxHits"/);
+    assert.match(rgsearchToolDescription, /ignored in "count"\/"files" modes/);
+  });
+
+  it('描述显式否掉 "context" 参数名（避免调用方猜键被 strict 校验拒绝）', () => {
+    assert.match(rgsearchToolDescription, /no "context" parameter/);
+    assert.match(rgsearchToolDescription, /read them back from each hit's "context" array/);
   });
 });

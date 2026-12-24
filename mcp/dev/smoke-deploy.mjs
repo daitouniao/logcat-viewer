@@ -251,6 +251,17 @@ try {
       /evicted/.test(listTool?.description ?? ''),
   );
   check(
+    'list 描述的无路径口径与实现一致（无驻留文档返回空数组而非错误）',
+    /empty "docs" array/.test(listTool?.description ?? '') &&
+      !/omitting "path" with no open document fails/.test(listTool?.description ?? ''),
+  );
+  const rgsearchTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'rgsearch');
+  check(
+    'rgsearch 描述披露 before/after 上下文行用法',
+    /Context lines: "before" and "after"/.test(rgsearchTool?.description ?? '') &&
+      /no "context" parameter/.test(rgsearchTool?.description ?? ''),
+  );
+  check(
     'close 描述披露按标识关闭与活跃文档口径',
     /optional "doc"/.test(closeTool?.description ?? '') &&
       /active document/.test(closeTool?.description ?? ''),

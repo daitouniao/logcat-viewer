@@ -149,7 +149,13 @@ export const rgsearchToolDescription =
   'uppercase). Caps: "maxHits" defaults to 100 and caps hits in "content" mode or listed ' +
   'files in "files" mode; the engine hard cap is 1000 and exceeding it is rejected by the ' +
   'engine (value-domain validation is the engine\'s authority — the server validates ' +
-  'argument shape only). Globs follow rg -g semantics matched against the path relative ' +
+  'argument shape only). Context lines: "before" and "after" (integers, default 0) add that ' +
+  'many surrounding lines to each hit in "content" mode; every context line carries its own ' +
+  'line number and raw text, it never counts toward "maxHits", and the window is clamped at ' +
+  'the file boundary; both are ignored in "count"/"files" modes. They are the only context ' +
+  'arguments — there is no "context" parameter, unknown arguments are rejected outright, so ' +
+  'request surrounding lines with "before"/"after" and read them back from each hit\'s ' +
+  '"context" array. Globs follow rg -g semantics matched against the path relative ' +
   'to the search root with "!" exclusion taking precedence; a whitelist glob (one without ' +
   '"!") overrides any other ignore logic (ripgrep wording: "This always overrides any ' +
   'other ignore logic"), so files it matches are searched even when they are hidden or ' +

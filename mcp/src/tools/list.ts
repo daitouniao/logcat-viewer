@@ -106,8 +106,9 @@ export const listToolDescription =
   'encoding requires an engine that supports it. Binary files are rejected. Failure codes: ' +
   'a path that does not exist (or cannot be read) fails with TOOL_FILE_NOT_FOUND; a readable ' +
   'file that is not a supported log format (e.g. a binary such as an mp4) fails with ' +
-  'TOOL_FORMAT_UNSUPPORTED; omitting "path" with no open document fails with ' +
-  'TOOL_DOC_NOT_FOUND. The "format" ' +
+  'TOOL_FORMAT_UNSUPPORTED; omitting "path" is always a successful inspection that returns an ' +
+  'empty "docs" array when nothing is resident, so treat an empty array as "no document" ' +
+  'instead of waiting for an error. The "format" ' +
   'field identifies the source format ("Logcat", "Dlt", ...) and "columns" is the ordered ' +
   'declared column pool (each entry carries "id", "labelKey", "width" and "defaultVisible") — ' +
   'use the column ids to build query and export conditions; "defaultVisible" tells whether ' +
