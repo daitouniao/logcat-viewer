@@ -56,6 +56,32 @@ export interface ToolDefinition {
   handle(args: Record<string, unknown>, ctx?: ToolContext): Promise<unknown> | unknown;
 }
 
+/** 工具集取值：`all` = 全部已实现工具；`search` = 仅通用文件检索工具与自述工具。 */
+export type Toolset = 'all' | 'search';
+
+/** 工具集配置的环境变量名：部署与 MCP 客户端注册都通过环境变量传参。 */
+export const TOOLSET_ENV = 'LOGCAT_MCP_TOOLSET';
+
+/**
+ * 解析工具集取值。
+ *
+ * 缺省（未设置或空串）与非法取值一律回落 `all`——宁可多注册，也不静默少注册；
+ * 非法原值随结果回传，由入口写标准错误诊断（诊断不污染协议流）。
+ */
+export function resolveToolset(value: string | undefined): {
+  toolset: Toolset;
+  invalidValue: string | null;
+} {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  if (raw === '' || raw === 'all') {
+    return { toolset: 'all', invalidValue: null };
+  }
+  if (raw === 'search') {
+    return { toolset: 'search', invalidValue: null };
+  }
+  return { toolset: 'all', invalidValue: raw };
+}
+
 export interface ServerOptions {
   /** 服务端版本：取自工程自身的版本声明。 */
   serverVersion: string;
@@ -72,6 +98,14 @@ export interface ServerOptions {
    * 默认注册。测试可用 false 得到纯壳层服务端（引擎完全不被触碰）。
    */
   includeDataTools?: boolean;
+  /**
+   * 本次实例注册的工具集：缺省 `all`（全部已实现工具）。
+   *
+   * `search` 只注册通用文件检索工具与自述工具，且不建文档管理器、不解析
+   * 存储根、不写缓存。既有 includeDataTools / includeInfoTool 优先于本项：
+   * `includeDataTools: false` 仍得到纯壳层服务端。
+   */
+  toolset?: Toolset;
 }
 
 /** info 工具的运行时自述来源：引擎门面与缓存目录；纯壳层时为 null。 */
@@ -312,46 +346,53 @@ export interface AppServer {
 
 export function createAppServer(options: ServerOptions): AppServer {
   let dispose: () => Promise<void> = async () => {};
+  const toolset: Toolset = options.toolset ?? 'all';
   const server = createServerWithTools((srv) => {
     const tools: ToolDefinition[] = [];
     let runtime: InfoRuntimeSource = { engine: null, cacheDir: null };
     if (options.includeDataTools !== false) {
-      const roots = resolveStorageRootsDetailed();
-      for (const diagnostic of roots.diagnostics) {
-        reportDiagnostic(diagnostic);
-      }
-      reportDiagnostic(
-        `cache dir ${roots.cacheDir} (source: ${roots.cacheDirSource}), config dir ${roots.configDir}`,
-      );
       const engine = new LogcoreEngine();
-      const manager = new DocumentManager(
-        engine,
-        roots.tempDir,
-        roots.cacheDir,
-        {
-          entryLimitBytes: roots.config.entryLimitBytes,
-          dirLimitBytes: roots.config.dirLimitBytes,
-        },
-        // 每次打开读取设置（不缓存），与界面宿主同源（design D9）。
-        () => readFileProxySettings(roots.configDir, roots.config),
-        // 驻留文档数上限（config.json maxResidentDocs；缺省由管理器取默认值）。
-        roots.config.maxResidentDocs,
-      );
-      dispose = () => manager.dispose();
-      runtime = { engine, cacheDir: roots.cacheDir };
-      tools.push(
-        createListTool(manager),
-        createSearchTool(manager),
-        createRowsTool(manager),
-        createContextTool(manager),
-        createCloseTool(manager),
-        createExportTool(manager),
-        createMarksTool(manager),
-        createCrashesTool(manager),
-        createSummarizeTool(manager),
-        createRgsearchTool(engine),
-        createDirscanTool(engine),
-      );
+      if (toolset === 'search') {
+        // 仅检索实例：只注册检索工具，不建文档管理器、不解析存储根、不写缓存。
+        tools.push(createRgsearchTool(engine));
+        runtime = { engine, cacheDir: null };
+      } else {
+        const roots = resolveStorageRootsDetailed();
+        for (const diagnostic of roots.diagnostics) {
+          reportDiagnostic(diagnostic);
+        }
+        reportDiagnostic(
+          `cache dir ${roots.cacheDir} (source: ${roots.cacheDirSource}), config dir ${roots.configDir}`,
+        );
+        const manager = new DocumentManager(
+          engine,
+          roots.tempDir,
+          roots.cacheDir,
+          {
+            entryLimitBytes: roots.config.entryLimitBytes,
+            dirLimitBytes: roots.config.dirLimitBytes,
+          },
+          // 每次打开读取设置（不缓存），与界面宿主同源（design D9）。
+          () => readFileProxySettings(roots.configDir, roots.config),
+          // 驻留文档数上限（config.json maxResidentDocs；缺省由管理器取默认值）。
+          roots.config.maxResidentDocs,
+        );
+        dispose = () => manager.dispose();
+        runtime = { engine, cacheDir: roots.cacheDir };
+        tools.push(
+          createListTool(manager),
+          createSearchTool(manager),
+          createRowsTool(manager),
+          createContextTool(manager),
+          createCloseTool(manager),
+          createExportTool(manager),
+          createMarksTool(manager),
+          createCrashesTool(manager),
+          createSummarizeTool(manager),
+          createRgsearchTool(engine),
+          createDirscanTool(engine),
+        );
+      }
     }
     if (options.includeInfoTool !== false) {
       tools.push(createInfoTool(srv, options.serverVersion, runtime));

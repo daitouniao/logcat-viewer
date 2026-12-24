@@ -19,8 +19,10 @@ import {
   MAX_PENDING,
 } from '../src/tools/dirscan.js';
 import { exportInputSchema, exportToolDescription } from '../src/tools/export.js';
+import { infoToolDescription } from '../src/tools/info.js';
 import { listOutputSchema, listToolDescription } from '../src/tools/list.js';
 import { marksInputSchema, marksToolDescription } from '../src/tools/marks.js';
+import { rgsearchToolDescription } from '../src/tools/rgsearch.js';
 import { rowSchema, rowsInputSchema, rowsToolDescription } from '../src/tools/rows.js';
 import { searchInputSchema, searchToolDescription } from '../src/tools/search.js';
 import { summarizeInputSchema, summarizeToolDescription } from '../src/tools/summarize.js';
@@ -226,5 +228,19 @@ describe('工具描述：dirscan（mcp-query-surface-batch）', () => {
     assert.match(dirscanToolDescription, /the top-level "errors" list for paths that are not/);
     assert.match(dirscanToolDescription, /are reported per item — the "error" /);
     assert.match(dirscanToolDescription, /do not fail the whole scan/);
+  });
+});
+
+describe('工具描述：仅检索实例（mcp-toolset-split）', () => {
+  it('rgsearch 描述披露可作为仅检索实例单独提供且行为不变', () => {
+    assert.match(rgsearchToolDescription, /search-only server instance/);
+    assert.match(rgsearchToolDescription, /log tools are then not registered/);
+    assert.match(rgsearchToolDescription, /arguments, results and errors are identical/);
+  });
+
+  it('info 描述披露不列举已注册工具、清单以 tools\/list 为准', () => {
+    assert.match(infoToolDescription, /does not enumerate the registered tools/);
+    assert.match(infoToolDescription, /tools\/list/);
+    assert.match(infoToolDescription, /search-only subset/);
   });
 });

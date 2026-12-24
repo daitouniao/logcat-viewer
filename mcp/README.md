@@ -144,6 +144,37 @@ MCP 不提供查询或修改代理配置的工具。设置文件发现顺序：�
 - **上限与截断**：`files` 上限 1000、`pending` 上限 500，超出置 `truncated`；
 - **错误不扩散**：引擎缺目录扫描能力时以 `TOOL_ENGINE_UNAVAILABLE` 拒绝（不做逐文件打开降级）；单个文件或子目录的项级错误随项上报，不中断整体扫描。
 
+## 工具集：并列注册（change `mcp-toolset-split`）
+
+同一份 `dist` 可按工具集起两种实例，客户端并列注册即可同时拿到两套工具面：
+
+- **全量（缺省）**：`LOGCAT_MCP_TOOLSET` 未设置或为 `all`——注册全部已实现工具，行为与此前一致。
+- **仅检索**：`LOGCAT_MCP_TOOLSET=search`——只注册 `rgsearch` 与 `info`；日志数据工具调用返回
+  `TOOL_NOT_FOUND`（不打开文档、不触碰引擎），且该实例不建文档管理器、不解析存储根、不写缓存
+  （`info` 的缓存自述如实呈现不可用）。
+- **非法取值**回落全量，并在标准错误输出诊断（`unknown LOGCAT_MCP_TOOLSET value ...`）；正常启动的
+  诊断行会写明生效工具集（`toolset all` / `toolset search`）。
+- 两个实例共用同一部署目录、同一 `vendor/logcore.dll` 与同一 `search.json`——**仅检索实例同样依赖
+  引擎库**，检索能力来自引擎的 raw-search 原语，不是第二套 grep 实现。
+
+并列注册示例（同一命令、不同工具集）：
+
+```json
+{
+  "mcpServers": {
+    "logcat": { "command": "node", "args": ["<部署目录>/dist/src/index.js"] },
+    "logcat-search": {
+      "command": "node",
+      "args": ["<部署目录>/dist/src/index.js"],
+      "env": { "LOGCAT_MCP_TOOLSET": "search" }
+    }
+  }
+}
+```
+
+自检方法：对某实例调用 `tools/list`，返回的清单即真相；部署冒烟支持按实例断言
+（`node dev/smoke-deploy.mjs <部署目录> --toolset search`）。
+
 ## 本地开发
 
 ```bash

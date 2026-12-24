@@ -65,7 +65,8 @@ export const infoToolDescription =
   'whether it is loaded) and cache directory usage (path and bytes). Use it to verify ' +
   'the connection is healthy, learn which contract version you are talking to, or ' +
   'check the engine library and cache disk usage. It reads no log data, does not load ' +
-  'the engine, and never modifies the cache.';
+  'the engine, and never modifies the cache. It does not enumerate the registered tools: ' +
+  'call tools/list for the tool set of this instance, which may be a search-only subset.';
 
 /** 自述工具的输入模式：无需入参。 */
 export const infoInputSchema = z.object({}).strict();

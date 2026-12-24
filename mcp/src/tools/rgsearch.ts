@@ -124,7 +124,10 @@ export const rgsearchToolTitle = 'Search files and directories with the ripgrep 
 export const rgsearchToolDescription =
   'Search files or directory trees with the ripgrep engine (grep-regex / grep-searcher): ' +
   'recursive multi-file line search that is completely independent of any open document — ' +
-  '"path" may be any file or directory inside the configured allow-roots and no "doc" routing is involved. Hit text is the RAW ' +
+  '"path" may be any file or directory inside the configured allow-roots and no "doc" routing is involved. ' +
+  'This tool can also be served as the only data tool of a search-only server instance (the ' +
+  'log tools are then not registered at all); its arguments, results and errors are identical ' +
+  'in either instance. Hit text is the RAW ' +
   'line content with 1-based PHYSICAL line numbers: lines are never re-mapped to parsed ' +
   'document rows, no log parsing or folding is applied, and physical line numbers have no ' +
   'mapping to document row numbers. Regular expressions use Rust regex syntax; a ' +

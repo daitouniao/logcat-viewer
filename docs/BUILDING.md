@@ -355,9 +355,14 @@ Copy-Item -Force <worktree 路径>\logcore\target\<档位>\logcore.dll <部署�
 cd <部署目录>
 $env:LOGCAT_LOGCORE_DLL='<部署目录>\vendor\logcore.dll'
 node --test "dist/test/*.test.js"
+
+# 工具集两种形态各冒烟一次（同一份 dist、两个环境变量取值）
+node <仓库根>\mcp\dev\smoke-deploy.mjs <部署目录>
+node <仓库根>\mcp\dev\smoke-deploy.mjs <部署目录> --toolset search
 ```
 
-- [ ] 工具清单齐全：`info` / `list` / `search` / `rows` / `context` / `export` / `marks` / `crashes` / `summarize` / `close` / `rgsearch` 十一个都在
+- [ ] 工具清单齐全：全量实例十二个都在（`info` / `list` / `search` / `rows` / `context` / `export` / `marks` / `crashes` / `summarize` / `close` / `rgsearch` / `dirscan`）；仅检索实例为 `info` + `rgsearch`
+- [ ] 工具集生效：仅检索实例的启动诊断含 `toolset search`，调用任一日志数据工具返回 `TOOL_NOT_FOUND`
 - [ ] 配置文件不被覆盖：升级前后部署根 `search.json` 的内容与修改时间不变；另把 `dist/` 复制到无该文件的临时部署根启动一次，确认自动生成且 `allowRoots` 为空
 - [ ] 关键描述文案在位：`tools/list` 的描述含各自的失败码与口径关键句
 - [ ] 出参模式在位：`tools/list` 每项都带 `outputSchema`

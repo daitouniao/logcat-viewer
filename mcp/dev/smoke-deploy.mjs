@@ -2,7 +2,10 @@
  * 部署副本冒烟（一次性脚本，不入库）：断言部署副本的工具清单、关键描述文案
  * 与多文档会话语义在位，且能用部署副本的引擎产物真实取一次崩溃清单与分布。
  *
- * 用法：node mcp/dev/smoke-deploy.mjs <部署目录>
+ * 用法：node mcp/dev/smoke-deploy.mjs <部署目录> [--toolset all|search]
+ *
+ * 工具集按 `--toolset` 断言：`all`（缺省）跑全量面，`search` 只断言检索工具
+ * 与自述工具，并真实跑一次检索（change `mcp-toolset-split`）。
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -10,7 +13,32 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const deployDir = process.argv[2] ?? 'D:\\06.install\\LogcatUse\\logcat-mcp';
+const toolsetFlag = process.argv.indexOf('--toolset');
+const toolset = toolsetFlag > 0 ? (process.argv[toolsetFlag + 1] ?? 'all') : 'all';
+if (toolset !== 'all' && toolset !== 'search') {
+  console.error(`未知 --toolset 取值：${toolset}（支持 all / search）`);
+  process.exit(2);
+}
 const entry = path.join(deployDir, 'dist', 'src', 'index.js');
+
+/** 工具集 → 期望清单（与测试侧同一张表的口径）。 */
+const TOOLSETS = {
+  all: [
+    'close',
+    'context',
+    'crashes',
+    'dirscan',
+    'export',
+    'info',
+    'list',
+    'marks',
+    'rgsearch',
+    'rows',
+    'search',
+    'summarize',
+  ],
+  search: ['info', 'rgsearch'],
+};
 
 const fixtureDir = mkdtempSync(path.join(tmpdir(), 'logcat-mcp-smoke-'));
 const fixturePath = path.join(fixtureDir, 'smoke.log');
@@ -27,10 +55,22 @@ writeFileSync(
 // 第二份夹具：多文档会话冒烟（两档并存、按标识取档、按标识关闭）。
 const secondPath = path.join(fixtureDir, 'smoke-second.log');
 writeFileSync(secondPath, '12-01 10:00:00.000  1301  1301 I Second: only in second\n', 'utf8');
+// 检索冒烟的允许根（显式配置文件，避免依赖部署副本的 search.json）。
+const searchConfigPath = path.join(fixtureDir, 'search.json');
+writeFileSync(
+  searchConfigPath,
+  `${JSON.stringify({ allowRoots: [fixtureDir] }, null, 2)}\n`,
+  'utf8',
+);
 
 const child = spawn(process.execPath, [entry], {
   stdio: ['pipe', 'pipe', 'pipe'],
-  env: { ...process.env, LOGCAT_MCP_CACHE_DIR: path.join(fixtureDir, 'cache') },
+  env: {
+    ...process.env,
+    LOGCAT_MCP_CACHE_DIR: path.join(fixtureDir, 'cache'),
+    LOGCAT_MCP_SEARCH_CONFIG: searchConfigPath,
+    LOGCAT_MCP_TOOLSET: toolset,
+  },
 });
 child.stdout.setEncoding('utf8');
 const pending = new Map();
@@ -86,27 +126,44 @@ try {
 
   const listed = await send('tools/list', {});
   const tools = (listed.result?.tools ?? []).map((tool) => tool.name);
-  const expectedTools = [
-    'close',
-    'context',
-    'crashes',
-    'export',
-    'info',
-    'list',
-    'marks',
-    'rgsearch',
-    'rows',
-    'search',
-    'summarize',
-  ];
+  const expectedTools = TOOLSETS[toolset];
   check(
-    '工具清单齐全',
+    `工具清单齐全（${toolset}）`,
     expectedTools.every((name) => tools.includes(name)),
     `实际 ${tools.join(',')}`,
   );
   check('工具清单无多余项', tools.length === expectedTools.length, `实际 ${tools.length}`);
 
-  const crashesTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'crashes');
+  if (toolset !== 'all') {
+    const infoTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'info');
+    check(
+      'info 描述披露不列举已注册工具',
+      /does not enumerate the registered tools/.test(infoTool?.description ?? ''),
+    );
+    const rejected = await send('tools/call', { name: 'list', arguments: { path: fixturePath } });
+    check(
+      '仅检索实例调用日志数据工具返回 TOOL_NOT_FOUND',
+      rejected.result?.structuredContent?.error?.code === 'TOOL_NOT_FOUND',
+      JSON.stringify(rejected.result?.structuredContent ?? {}),
+    );
+    const searched = await send('tools/call', {
+      name: 'rgsearch',
+      arguments: { path: fixturePath, pattern: 'FATAL' },
+    });
+    const hits = searched.result?.structuredContent?.hits ?? [];
+    check(
+      '仅检索实例真实检索成功',
+      searched.result?.isError !== true && hits.length === 1,
+      JSON.stringify(searched.result?.structuredContent ?? {}),
+    );
+    const info = await send('tools/call', { name: 'info', arguments: {} });
+    check(
+      '仅检索实例自述缓存如实不可用',
+      info.result?.isError !== true && info.result?.structuredContent?.cache?.available === false,
+      JSON.stringify(info.result?.structuredContent?.cache ?? {}),
+    );
+  } else {
+    const crashesTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'crashes');
   const summarizeTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'summarize');
   check(
     'crashes 描述含类别命名枚举与代价说明',
@@ -255,6 +312,7 @@ try {
       /only in second/.test(String(rowsRemaining.result?.structuredContent?.rows?.[0]?.text ?? '')),
     JSON.stringify(rowsRemaining.result?.structuredContent ?? {}),
   );
+  }
 } finally {
   child.kill();
   rmSync(fixtureDir, { recursive: true, force: true });
