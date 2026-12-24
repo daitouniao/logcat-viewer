@@ -210,7 +210,7 @@ cargo build -p logcore # 只建引擎 cdylib（MCP 作业用）
 - **从源码构建**：.NET 10 SDK、Rust 工具链、Node ≥ 22.6（MCP）
 - **旧版双 exe**：Windows x64；框架依赖包需 .NET 10 Desktop Runtime
 
-> **预编译发行版**：Release 页面目前仍是**旧版双 exe** 的包（`logcat-V<版本>-win-x64.zip` 自包含 / `-win-x64-fd.zip` 框架依赖；当前工程版本 V0.2.0，实际以 Release 页为准）。next 客户端与 MCP 服务端目前按 [docs/BUILDING.md](docs/BUILDING.md) 从源码构建 / 部署到本机。
+> **预编译发行版**：每个版本发两个包——`logcat-V<版本>-win-x64.zip`（自包含，无需 .NET）与 `logcat-V<版本>-win-x64-fd.zip`（框架依赖，须预装 .NET 10 Desktop Runtime）。两个包都内含日志查看器、工具箱、Next 新 UI 与 MCP 服务端；当前工程版本 V0.2.0，实际以 Release 页为准。
 
 ### 构建
 

@@ -208,7 +208,7 @@ cargo build -p logcore # engine cdylib only (used by the MCP job)
 - **To build from source**: .NET 10 SDK, a Rust toolchain, Node ≥ 22.6 (MCP)
 - **Legacy pair**: Windows x64; the framework-dependent zip needs the .NET 10 Desktop Runtime
 
-> **Prebuilt releases**: the release pages still carry the **legacy pair's** packages (`logcat-V<version>-win-x64.zip` self-contained / `-win-x64-fd.zip` framework-dependent; the project version is V0.2.0 — check the release page for what is actually published). The next client and the MCP server are currently built from source and deployed locally as described in [docs/BUILDING.md](docs/BUILDING.md).
+> **Prebuilt releases**: each release carries two packages — `logcat-V<version>-win-x64.zip` (self-contained, no .NET needed) and `logcat-V<version>-win-x64-fd.zip` (framework-dependent, requires the .NET 10 Desktop Runtime). Both bundle the log viewer, the toolbox, the next client and the MCP server; the project version is V0.2.0 — check the release page for what is actually published.
 
 ## Build
 
