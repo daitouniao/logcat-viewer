@@ -4,7 +4,7 @@ using Next.Interop;
 
 namespace Next.App.Services;
 
-/// <summary>上下文区一行：文档行号（1 基，与「完整记录」标题口径一致）、整行规范文本与锚点标记。</summary>
+/// <summary>上下文区一行：对外行号（与 `#` 列、「完整记录」标题同口径）、整行规范文本与锚点标记。</summary>
 public sealed record RecordContextLine(long LineNumber, string Text, bool IsAnchor);
 
 /// <summary>上下文读取结果：可用时携带行集（升序），任何失败降级为不可用（design D4）。</summary>
@@ -25,10 +25,12 @@ public sealed class RecordContextReader
     public const int DefaultAfter = 10;
 
     readonly IContextFetcher _fetcher;
+    readonly LogcoreLineNumbering _numbering;
 
-    public RecordContextReader(IContextFetcher fetcher)
+    public RecordContextReader(IContextFetcher fetcher, LogcoreLineNumbering? numbering = null)
     {
         _fetcher = fetcher ?? throw new ArgumentNullException(nameof(fetcher));
+        _numbering = numbering ?? LogcoreLineNumbering.Document;
     }
 
     public RecordContextResult Read(long anchor)
@@ -39,7 +41,7 @@ public sealed class RecordContextReader
             var lines = rows
                 .OrderBy(static row => row.Ord)
                 .Select(row => new RecordContextLine(
-                    row.Ord,
+                    _numbering.ToDisplay(row.Ord),
                     Encoding.UTF8.GetString(row.Raw),
                     row.Ord == anchor))
                 .ToArray();

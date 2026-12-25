@@ -129,12 +129,12 @@ describe('rgsearch 描述与标题断言', () => {
     assert.match(rgsearchToolDescription, /Rust regex syntax/);
   });
 
-  it('描述声明物理行号与原始行文本、不经日志解析、与文档行号无映射', () => {
+  it('描述声明 0 基物理行号与原始行文本、不经日志解析、不映射到文档行', () => {
     assert.match(rgsearchToolDescription, /RAW line content/);
-    assert.match(rgsearchToolDescription, /1-based PHYSICAL line numbers/);
+    assert.match(rgsearchToolDescription, /0-based PHYSICAL line numbers/);
     assert.match(rgsearchToolDescription, /never re-mapped to parsed/);
     assert.match(rgsearchToolDescription, /no log parsing/);
-    assert.match(rgsearchToolDescription, /no mapping to document row numbers/);
+    assert.match(rgsearchToolDescription, /same .*numbering the log tools use/);
   });
 
   it('描述声明独立于驻留文档', () => {

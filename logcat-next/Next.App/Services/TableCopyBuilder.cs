@@ -15,11 +15,14 @@ internal static class TableCopyBuilder
 {
     /// <param name="isDltFormat">源描述格式轴是否为 Dlt。</param>
     /// <param name="visibleColumnIds">Dlt 源界面当前可见数据列（含正文列，按界面列序）；Logcat 格式源不取列，忽略。</param>
+    /// <param name="numbering">对外行号口径（序数列与 `#` 列同口径；缺省文档行号）。</param>
     internal static string Build(
         IEnumerable<LogcorePageRow> rows,
         IReadOnlyList<string> visibleColumnIds,
-        bool isDltFormat)
+        bool isDltFormat,
+        LogcoreLineNumbering? numbering = null)
     {
+        var lineNumbering = numbering ?? LogcoreLineNumbering.Document;
         // Logcat 格式源：源文本行本身信息完整（threadtime 原始格式），按行序原样输出。
         if (!isDltFormat)
         {
@@ -34,7 +37,7 @@ internal static class TableCopyBuilder
                 builder.Append('\n');
             }
             firstRow = false;
-            builder.Append(row.Ord);
+            builder.Append(lineNumbering.ToDisplay(row.Ord));
             foreach (var columnId in visibleColumnIds)
             {
                 builder.Append(';');

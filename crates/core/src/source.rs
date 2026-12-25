@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::descriptor::{Descriptor, Format, LoadMode, Route, WarningEntry};
+use crate::descriptor::{Descriptor, Format, LineNumbering, LoadMode, Route, WarningEntry};
 use crate::encoding::{self, Encoding};
 use crate::error::{
     io_error, CoreError, CoreResult, CLOSED, DIRECT_OPEN_FAILED, DLT_DECODE_FAILED,
@@ -1381,6 +1381,11 @@ impl SourceHandle {
         let payload = indexer.into_payload();
         {
             let mut g = lock_inner(&self.inner);
+            if let Some(desc) = g.descriptor.as_mut() {
+                // 提升后成为文件源：对外行号改按采集文件的物理行计号（design §2.7）
+                desc.line_numbering = LineNumbering::physical();
+                desc.line_numbering.skipped = payload.skipped.clone();
+            }
             g.payload = Some(Arc::new(payload));
             g.source_file = Some(file);
             // 查询 / 装载态取页的显示与错误路径都取 request.path；采集请求该字段为空。
@@ -2602,6 +2607,13 @@ fn compressed_load_core(
     enter_stage(shared, Stage::Decoding, estimate);
     let plan_format = inner.lock().unwrap().format;
     let direct_decode = info.kind == CKind::Gzip && plan_format == Format::Dlt;
+    if direct_decode {
+        // 解压流直解为规范文本：与解码产物同口径，对外行号回退文档行号
+        let mut g = inner.lock().unwrap();
+        if let Some(desc) = g.descriptor.as_mut() {
+            desc.line_numbering = LineNumbering::document();
+        }
+    }
     let snap_len = inner.lock().unwrap().request.options.dlt_payload_snapshot;
     let mut recorder = DiagRecorder::new(snap_len);
     // gzip+DLT 直解的诊断文件：解码对象 = 解压流（元数据头如实标识，design D4）
@@ -2979,6 +2991,10 @@ fn store_result(
     if let Some(desc) = g.descriptor.as_mut() {
         desc.row_count = rows;
         desc.doc_size = doc_size;
+        // 物理行源的跳过行区间随索引结果下发（回退文档行号的源不携带）
+        if desc.line_numbering.physical {
+            desc.line_numbering.skipped = payload.skipped.clone();
+        }
     }
     g.payload = Some(payload);
     g.source_file = Some(source_file);
@@ -3037,6 +3053,8 @@ fn load_decode(
             desc.format = Format::Dlt;
             desc.encoding = Encoding::Utf8;
             desc.load_mode = LoadMode::Progressive;
+            // 解码产物是宿主不可寻址的中间文本：对外行号回退文档行号
+            desc.line_numbering = LineNumbering::document();
             if !from_spool {
                 // 装载开始复核身份（规范「三轴源描述」：本地解码源复核后更新）
                 if let Ok(identity) = Identity::capture(Path::new(decode_src)) {

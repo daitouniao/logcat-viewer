@@ -731,7 +731,7 @@ describe('export e2e', () => {
       assert.equal(exported['bytes'], statSync(target).size);
 
       // 逐字节一致：文件第 i 行 == rows 第 i 行的原文。
-      const paged = assertSuccess(await callTool(server, 4, 'rows', { start: 1, count: 2000 }));
+      const paged = assertSuccess(await callTool(server, 4, 'rows', { start: 0, count: 2000 }));
       const rowTexts = (paged['rows'] as Array<{ text: string }>).map((r) => r.text);
       const fileLines = readFileSync(target, 'utf8').split('\n');
       assert.equal(fileLines[fileLines.length - 1], '', '文件以换行结尾');
@@ -744,8 +744,8 @@ describe('export e2e', () => {
       assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
 
       // 导出后查询照常（spec R6）。
-      const again = assertSuccess(await callTool(server, 5, 'rows', { start: 1, count: 1 }));
-      assert.equal(((again['rows'] as Array<Record<string, unknown>>)[0])?.['line'], 1);
+      const again = assertSuccess(await callTool(server, 5, 'rows', { start: 0, count: 1 }));
+      assert.equal(((again['rows'] as Array<Record<string, unknown>>)[0])?.['line'], 0);
     } finally {
       server.kill();
     }

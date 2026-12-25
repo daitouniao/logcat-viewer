@@ -118,12 +118,12 @@ describe('export long line e2e', () => {
       await initialize(server, 1);
       assertSuccess(await callTool(server, 2, 'list', { path: logPath }));
 
-      // 行读取：第 2 行截断并显式标记；第 1/3 行原文完整。
-      const rows = assertSuccess(await callTool(server, 3, 'rows', { start: 1, count: 10 }));
+      // 行读取：第 2 行（对外行号 1）截断并显式标记；第 1/3 行原文完整。
+      const rows = assertSuccess(await callTool(server, 3, 'rows', { start: 0, count: 10 }));
       const records = rows.rows as Array<{ line: number; text: string; truncated?: boolean; originalLength?: number }>;
       assert.equal(records.length, 3);
       const fullLongLine = logLine(2, LONG_MESSAGE);
-      const longRow = records.find((row) => row.line === 2);
+      const longRow = records.find((row) => row.line === 1);
       assert.ok(longRow, '第 2 行必须返回');
       assert.equal(longRow.truncated, true, '超长行须显式标记截断');
       assert.equal(longRow.originalLength, fullLongLine.length, 'originalLength 为截断前原始长度');

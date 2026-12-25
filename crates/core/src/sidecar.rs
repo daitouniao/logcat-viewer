@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use crate::encoding::Encoding;
 use crate::identity::{fnv1a, Identity};
 
-pub const FORMAT_VERSION: i32 = 2;
+pub const FORMAT_VERSION: i32 = 3;
 pub const SEGMENT_COUNT: usize = 8;
 pub const WIDTHS: [u8; 8] = [8, 4, 4, 1, 4, 4, 1, 4];
 pub const MAGIC: [u8; 4] = *b"LCSC";
@@ -49,6 +49,9 @@ pub struct Payload {
     pub exc_types: Vec<String>,
     pub pkgs: Vec<String>,
     pub crashes: Vec<CrashEntry>,
+    /// 未成记录的物理行区间（0 基闭区间，升序、互不重叠且不相邻）：
+    /// 版本 3 起随索引持久化，供宿主换算对外行号（design §2.2）；空表示无跳过行。
+    pub skipped: Vec<(u32, u32)>,
     /// DLT 头部字段元数据：仅 DLT 源填充，只驻内存（sidecar 不落盘）。
     pub dlt: Option<DltMeta>,
 }
@@ -123,6 +126,15 @@ fn header_size(p: &Payload) -> i64 {
         + (CRASH_ENTRY_SIZE as i64) * p.crashes.len() as i64
 }
 
+/// 跳过行区间表体量：空表不写字节（与版本 2 字节布局一致）。
+fn skipped_size(p: &Payload) -> i64 {
+    if p.skipped.is_empty() {
+        0
+    } else {
+        4 + 8 * p.skipped.len() as i64
+    }
+}
+
 pub fn encode(identity: &Identity, payload: &Payload, version: i32) -> Vec<u8> {
     let mut out = Vec::new();
     write_to(&mut out, identity, payload, version).expect("内存写入不失败");
@@ -138,7 +150,7 @@ pub fn write_to<W: Write>(
     version: i32,
 ) -> std::io::Result<()> {
     let seg = payload.segment_lengths();
-    let total = header_size(payload) + seg.iter().sum::<i64>();
+    let total = header_size(payload) + seg.iter().sum::<i64>() + skipped_size(payload);
     w.write_all(&MAGIC)?;
     w.write_all(&version.to_le_bytes())?;
     w.write_all(&(payload.row_count() as i32).to_le_bytes())?;
@@ -174,6 +186,14 @@ pub fn write_to<W: Write>(
     write_i32s(w, &payload.tids)?;
     w.write_all(&payload.lvls)?;
     write_i32s(w, &payload.tag_ids)?;
+    // 跳过行区间表置于列数据之后：空表不占字节（版本 2 布局逐字节不变）
+    if !payload.skipped.is_empty() {
+        w.write_all(&(payload.skipped.len() as i32).to_le_bytes())?;
+        for (start, end) in &payload.skipped {
+            w.write_all(&(*start as i32).to_le_bytes())?;
+            w.write_all(&(*end as i32).to_le_bytes())?;
+        }
+    }
     Ok(())
 }
 
@@ -350,7 +370,9 @@ fn decode_reader<R: Read>(r: &mut R, expected: Option<&Identity>) -> Result<Payl
         + dict_size(&pkgs)
         + 4
         + (CRASH_ENTRY_SIZE as i64) * crash_count as i64;
-    if total != header_len + data_length {
+    // 列数据之外的字节 = 跳过行区间表（版本 3 起；空表不占字节）
+    let fixed_len = header_len + data_length;
+    if total < fixed_len {
         return Err("总长与头部声明不符".into());
     }
     if let Some(expected) = expected {
@@ -373,6 +395,7 @@ fn decode_reader<R: Read>(r: &mut R, expected: Option<&Identity>) -> Result<Payl
         exc_types,
         pkgs,
         crashes,
+        skipped: read_skipped_r(r, total - fixed_len)?,
         dlt: None,
     };
     // 字典 id 越界属结构损坏；-1 是「无 tag」的合法编码（与 C# 基线一致）
@@ -389,6 +412,30 @@ fn read_i32_r<R: Read>(r: &mut R) -> Result<i32, String> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b).map_err(|_| "数据截断".to_string())?;
     Ok(i32::from_le_bytes(b))
+}
+
+/// 跳过行区间表：`extra` 为总长扣除定长头部与列数据后的字节数（0 = 无表）。
+fn read_skipped_r<R: Read>(r: &mut R, extra: i64) -> Result<Vec<(u32, u32)>, String> {
+    if extra == 0 {
+        return Ok(Vec::new());
+    }
+    if extra < 4 {
+        return Err("总长与头部声明不符".into());
+    }
+    let count = read_i32_r(r).map_err(|_| "数据截断".to_string())?;
+    if count < 0 || count > MAX_TABLE_COUNT || extra != 4 + 8 * count as i64 {
+        return Err("总长与头部声明不符".into());
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let start = read_i32_r(r)?;
+        let end = read_i32_r(r)?;
+        if start < 0 || end < start {
+            return Err("跳过行区间非法".into());
+        }
+        out.push((start as u32, end as u32));
+    }
+    Ok(out)
 }
 
 fn read_u8_r<R: Read>(r: &mut R) -> Result<u8, String> {
@@ -779,6 +826,7 @@ pub mod tests {
                 tid: 200,
                 kind: 1,
             }],
+            skipped: Vec::new(),
             dlt: None,
         }
     }
@@ -1077,16 +1125,68 @@ pub mod tests {
 
     #[test]
     fn old_format_version_entry_rejected() {
-        assert_eq!(FORMAT_VERSION, 2, "崩溃归属语义变更后版本应为 2");
-        let bytes = encode(&sample_identity(), &sample_payload(), 1);
-        assert!(
-            decode(&bytes, Some(&sample_identity())).is_err(),
-            "版本 1 条目必须按未命中处理"
+        assert_eq!(FORMAT_VERSION, 3, "跳过行区间持久化后版本应为 3");
+        for old in [1, 2] {
+            let bytes = encode(&sample_identity(), &sample_payload(), old);
+            assert!(
+                decode(&bytes, Some(&sample_identity())).is_err(),
+                "版本 {old} 条目必须按未命中处理"
+            );
+            assert!(
+                probe_header(&bytes, bytes.len() as u64, &sample_identity()).is_none(),
+                "版本 {old} 头部探测必须不识别"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_roundtrip_skipped_ranges() {
+        let mut payload = sample_payload();
+        payload.skipped = vec![(0, 0), (15, 16)];
+        let bytes = encode(&sample_identity(), &payload, FORMAT_VERSION);
+        let decoded = decode(&bytes, Some(&sample_identity())).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.skipped, vec![(0, 0), (15, 16)]);
+        // 表置于列数据之后且仅在非空时占字节：空表条目与版本 2 布局等长
+        let plain = encode(&sample_identity(), &sample_payload(), FORMAT_VERSION);
+        assert_eq!(bytes.len(), plain.len() + 4 + 8 * 2);
+        let header = probe_header(&bytes[..HEADER_SIZE], bytes.len() as u64, &sample_identity())
+            .expect("带区间表的条目头部仍可命中");
+        assert_eq!(header.rows, 3);
+    }
+
+    #[test]
+    fn sidecar_old_version_rescan() {
+        let dir = temp_dir("old-version-rescan");
+        let store = CacheStore::new(dir.clone(), 1 << 30, 4 << 30);
+        let src = "C:\\logs\\rescan.log".to_string();
+        let entry = store.entry_path(&src, Encoding::Utf8);
+        fs::write(&entry, encode(&sample_identity(), &sample_payload(), 2)).unwrap();
+        // 版本 2 条目按未命中处理（不报错），装载侧据此全量重扫
+        assert!(store.probe_header(&src, &sample_identity(), Encoding::Utf8).is_none());
+        assert!(store.load(&src, &sample_identity(), Encoding::Utf8).is_none());
+        let fresh = crate::parse::parse_bytes(
+            b"--------- beginning of main\n11-14 12:00:01.123  1  2 I T: a\n\n11-14 12:00:02.000  3  4 E T: b\n",
         );
-        assert!(
-            probe_header(&bytes, bytes.len() as u64, &sample_identity()).is_none(),
-            "版本 1 头部探测必须不识别"
+        assert_eq!(fresh.skipped, vec![(0, 0), (2, 2)]);
+        assert!(store.save(&src, Some(&sample_identity()), &sample_identity(), &fresh, Encoding::Utf8));
+        let restored = store.load(&src, &sample_identity(), Encoding::Utf8).expect("重扫落盘后应命中");
+        assert_eq!(restored.skipped, fresh.skipped, "重扫结果的区间按当前版本持久化");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_restore_matches_fresh_scan() {
+        let fresh = crate::parse::parse_bytes(
+            b"11-14 12:00:01.123  1  2 I T: a\n\n\n11-14 12:00:03.000  3  4 E T: b\n",
         );
+        assert_eq!(fresh.skipped, vec![(1, 2)]);
+        let decoded = decode(
+            &encode(&sample_identity(), &fresh, FORMAT_VERSION),
+            Some(&sample_identity()),
+        )
+        .unwrap();
+        assert_eq!(decoded, fresh, "缓存恢复与全量重扫得到同一区间");
     }
 
     #[test]

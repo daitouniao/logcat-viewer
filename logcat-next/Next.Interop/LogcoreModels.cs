@@ -20,6 +20,78 @@ public sealed record LogcoreColumnDef(string Id, string LabelKey, uint Width, bo
 /// <summary>解码警告计数（引擎契约：`{ code, count }`，非解码型源恒空）。</summary>
 public sealed record LogcoreWarning(string Code, ulong Count);
 
+/// <summary>未成记录的物理行区间（0 基闭区间，含两端；升序且互不相邻）。</summary>
+public readonly record struct LogcoreLineRange(uint Start, uint End);
+
+/// <summary>
+/// 对外行号口径（descriptor.lineNumbering）：`physical` = 0 基物理行号（空行与横幅行占号，
+/// 与源文件行序恒差 1）；`document` = 0 基文档行号（无物理行源回退）。旧引擎缺该键时按
+/// `document` 处理，数值与改动前一致。
+/// </summary>
+public sealed class LogcoreLineNumbering
+{
+    public const string PhysicalMode = "physical";
+    public const string DocumentMode = "document";
+
+    /// <summary>回退文档行号（换算恒等）。</summary>
+    public static readonly LogcoreLineNumbering Document = new(DocumentMode, []);
+
+    public LogcoreLineNumbering(string mode, IReadOnlyList<LogcoreLineRange> skippedRanges)
+    {
+        Mode = mode;
+        SkippedRanges = skippedRanges;
+    }
+
+    public string Mode { get; }
+
+    /// <summary>未成记录的物理行区间：文本源由引擎下发，其余源为空。</summary>
+    public IReadOnlyList<LogcoreLineRange> SkippedRanges { get; }
+
+    public bool IsPhysical => Mode == PhysicalMode;
+
+    /// <summary>文档行号 → 对外行号：逐个跳过区间顺推（区间升序，单遍）。</summary>
+    public uint ToDisplay(uint docRow)
+    {
+        if (!IsPhysical)
+        {
+            return docRow;
+        }
+        var line = docRow;
+        foreach (var range in SkippedRanges)
+        {
+            if (line < range.Start)
+            {
+                break;
+            }
+            line += range.End - range.Start + 1;
+        }
+        return line;
+    }
+
+    /// <summary>
+    /// 对外行号 → 文档行号：扣除严格小于该行的跳过物理行。落在空行上的行号按其后首条
+    /// 记录收敛（窗口锚点允许落空行，由调用方按区间取记录）。
+    /// </summary>
+    public uint ToDocument(uint displayLine)
+    {
+        if (!IsPhysical)
+        {
+            return displayLine;
+        }
+        uint removed = 0;
+        foreach (var range in SkippedRanges)
+        {
+            if (range.Start >= displayLine)
+            {
+                break;
+            }
+            var end = Math.Min(range.End, displayLine - 1);
+            removed += end - range.Start + 1;
+        }
+        return displayLine - removed;
+    }
+}
+
 /// <summary>源描述（线格式字段名与 core 一致）。新壳只消费其中展示所需字段。</summary>
 public sealed class LogcoreDescriptor
 {
@@ -38,6 +110,9 @@ public sealed class LogcoreDescriptor
     /// <summary>解码警告计数；无警告或旧引擎缺该字段时为空列表。</summary>
     public IReadOnlyList<LogcoreWarning> Warnings { get; init; } = [];
 
+    /// <summary>对外行号口径；缺该键或形状不符时回退文档行号（旧引擎兼容）。</summary>
+    public LogcoreLineNumbering LineNumbering { get; init; } = LogcoreLineNumbering.Document;
+
     public static LogcoreDescriptor Parse(JsonElement root) => new()
     {
         Channel = root.GetProperty("channel").GetString()!,
@@ -52,7 +127,44 @@ public sealed class LogcoreDescriptor
         SourcePath = root.GetProperty("sourcePath").GetString()!,
         Columns = ParseColumns(root.TryGetProperty("columns", out var c) ? c : default),
         Warnings = ParseWarnings(root.TryGetProperty("warnings", out var w) ? w : default),
+        LineNumbering = ParseLineNumbering(root.TryGetProperty("lineNumbering", out var n) ? n : default),
     };
+
+    /// <summary>
+    /// 行号口径按原始 JSON 读：只在 `mode` 为 physical 时启用物理换算；区间条目形状不符
+    /// （非二元数组、负数、末项小于首项）整组作废并回退文档行号，不拖垮装载。
+    /// </summary>
+    static LogcoreLineNumbering ParseLineNumbering(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty("mode", out var mode)
+            || mode.ValueKind != JsonValueKind.String
+            || mode.GetString() != LogcoreLineNumbering.PhysicalMode)
+        {
+            return LogcoreLineNumbering.Document;
+        }
+        var ranges = new List<LogcoreLineRange>();
+        if (element.TryGetProperty("skippedRanges", out var skipped))
+        {
+            if (skipped.ValueKind != JsonValueKind.Array)
+            {
+                return LogcoreLineNumbering.Document;
+            }
+            foreach (var item in skipped.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Array
+                    || item.GetArrayLength() != 2
+                    || !item[0].TryGetUInt32(out var start)
+                    || !item[1].TryGetUInt32(out var end)
+                    || end < start)
+                {
+                    return LogcoreLineNumbering.Document;
+                }
+                ranges.Add(new LogcoreLineRange(start, end));
+            }
+        }
+        return new LogcoreLineNumbering(LogcoreLineNumbering.PhysicalMode, ranges);
+    }
 
     /// <summary>列集按原始 JSON 读：缺字段、形状不符或含非对象元素时整组为空（不拖垮装载）。</summary>
     static IReadOnlyList<LogcoreColumnDef> ParseColumns(JsonElement element)

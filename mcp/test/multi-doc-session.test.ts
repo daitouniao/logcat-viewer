@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 多文档会话（change `mcp-multi-doc-session`）的契约测试，不依赖真实 dll。
  *
  * 以 FakeEngine 为每份文档分配独立 slot、按源文件内容生成行快照，覆盖：
@@ -325,13 +325,13 @@ describe('多文档驻留模型', () => {
     const a = await manager.open(aPath);
     await manager.open(bPath);
 
-    const implicit = await manager.rows({ start: 1, count: 5 });
+    const implicit = await manager.rows({ start: 0, count: 5 });
     assert.match(String(implicit.rows[0]?.['text']), /b-line-1/, '缺省作用于最近打开的 B');
 
-    const explicit = await manager.rows({ start: 1, count: 5 }, a.docId);
+    const explicit = await manager.rows({ start: 0, count: 5 }, a.docId);
     assert.match(String(explicit.rows[0]?.['text']), /a-line-1/, '显式标识取到 A 的行');
 
-    const again = await manager.rows({ start: 1, count: 5 });
+    const again = await manager.rows({ start: 0, count: 5 });
     assert.match(String(again.rows[0]?.['text']), /b-line-1/, '显式引用 A 后缺省仍作用于 B');
     assert.equal(manager.list().find((doc) => doc.docId === a.docId)?.active, false);
   });
@@ -342,7 +342,7 @@ describe('多文档驻留模型', () => {
     const aPath = writeDoc('unknown-a.log', ['a-line-1']);
     const a = await manager.open(aPath);
 
-    await assertDocNotFound(manager.rows({ start: 1, count: 1 }, 'doc-999'));
+    await assertDocNotFound(manager.rows({ start: 0, count: 1 }, 'doc-999'));
     assert.deepEqual(manager.list().map((doc) => doc.docId), [a.docId]);
   });
 
@@ -380,7 +380,7 @@ describe('多文档驻留模型', () => {
     const slotB = engine.slotOfPath.get(bPath);
 
     // 以 A 的标识引用一次 → B 变成最久未被使用者。
-    await manager.rows({ start: 1, count: 1 }, a.docId);
+    await manager.rows({ start: 0, count: 1 }, a.docId);
     const c = await manager.open(cPath);
 
     const docs = manager.list();
@@ -391,10 +391,10 @@ describe('多文档驻留模型', () => {
       [slotB],
       '只释放被淘汰档的句柄（刚加入者不淘汰）',
     );
-    await assertDocNotFound(manager.rows({ start: 1, count: 1 }, b.docId));
+    await assertDocNotFound(manager.rows({ start: 0, count: 1 }, b.docId));
     // 其余两档仍可用。
-    assert.equal((await manager.rows({ start: 1, count: 1 }, a.docId)).returned, 1);
-    assert.equal((await manager.rows({ start: 1, count: 1 })).returned, 1);
+    assert.equal((await manager.rows({ start: 0, count: 1 }, a.docId)).returned, 1);
+    assert.equal((await manager.rows({ start: 0, count: 1 })).returned, 1);
     assert.notEqual(slotA, slotB);
   });
 
@@ -417,7 +417,7 @@ describe('多文档驻留模型', () => {
     assert.equal(docs[1]?.rowCount, 2, 'A 的行数反映新内容');
     assert.equal(docs[0]?.active, true, '重建不改活跃文档');
     assert.equal(engine.slotOfPath.get(bPath), slotBBefore, 'B 未被重建');
-    assert.equal((await manager.rows({ start: 1, count: 5 }, b.docId)).returned, 2);
+    assert.equal((await manager.rows({ start: 0, count: 5 }, b.docId)).returned, 2);
   });
 
   it('会话收尾关闭全部驻留文档', async () => {
@@ -553,12 +553,12 @@ describe('文档访问工具按标识取档', () => {
     const a = await manager.open(aPath);
     await manager.open(bPath);
 
-    const onA = await tool.handle({ doc: a.docId, anchor: 2, before: 1, after: 1 }, ctx);
+    const onA = await tool.handle({ doc: a.docId, anchor: 1, before: 1, after: 1 }, ctx);
     assert.deepEqual(
       (onA.rows as Array<Record<string, unknown>>).map((row) => row['text']),
       ['a1', 'a2', 'a3'],
     );
-    assert.equal(onA.windowEnd, 3, 'A 只有三行（窗口在 B 的第四行之外）');
+    assert.equal(onA.windowEnd, 2, 'A 只有三行（末条对外行号 2，B 的行不参与）');
   });
 
   it('marks：按标识写入标记只影响该档的标记集', async () => {
@@ -570,7 +570,7 @@ describe('文档访问工具按标识取档', () => {
     const a = await manager.open(aPath);
     await manager.open(bPath);
 
-    const marked = await tool.handle({ doc: a.docId, action: 'mark', row: 1 }, ctx);
+    const marked = await tool.handle({ doc: a.docId, action: 'mark', row: 0 }, ctx);
     assert.equal(marked.markedCount, 1, 'A 的标记数为 1');
     const docs = manager.list();
     assert.equal(docs.find((doc) => doc.docId === a.docId)?.markedCount, 1);
@@ -657,7 +657,8 @@ describe('close 工具按标识关闭', () => {
     const docs = manager.list();
     assert.deepEqual(docs.map((doc) => doc.docId), [b.docId]);
     assert.equal(docs[0]?.active, true);
-    await assertDocNotFound(manager.rows({ start: 1, count: 1 }, a.docId));
-    assert.equal((await manager.rows({ start: 1, count: 1 })).returned, 1);
+    await assertDocNotFound(manager.rows({ start: 0, count: 1 }, a.docId));
+    assert.equal((await manager.rows({ start: 0, count: 1 })).returned, 1);
   });
 });
+

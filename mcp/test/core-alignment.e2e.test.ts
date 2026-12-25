@@ -173,7 +173,7 @@ describe('UTF-16 显式编码打开（引擎端到端）', () => {
       const doc = (opened.structuredContent["docs"] as Array<Record<string, unknown>>)[0]!;
       assert.equal(doc['encoding'], 'Utf16Le');
 
-      const page = await callTool(server, 3, 'rows', { start: 1, count: 10 });
+      const page = await callTool(server, 3, 'rows', { start: 0, count: 10 });
       assert.ok(!page.isError);
       const rows = page.structuredContent['rows'] as Array<Record<string, unknown>>;
       assert.equal(rows.length, 3, 'UTF-16LE 三行全部读出');

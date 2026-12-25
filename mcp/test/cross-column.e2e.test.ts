@@ -218,7 +218,7 @@ describe('logcat 多列交集（引擎端到端）', dllGate, () => {
       );
       const rows = page['rows'] as Array<Record<string, unknown>>;
       assert.equal(rows.length, 1);
-      assert.equal(rows[0]?.line, 1);
+      assert.equal(rows[0]?.line, 0, '命中行为 0 基物理行号（源文件首行）');
       assert.equal(rows[0]?.tag, 'Alpha');
       assert.match(String(rows[0]?.text), /ANR/);
     } finally {
@@ -285,9 +285,9 @@ describe('时间区间与标记组合（引擎端到端）', dllGate, () => {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: logcatPath });
 
-      // 会话内标记行 2 与 5（marks 工具写入，与打开恢复的标记同口径）。
-      assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 2 }));
-      assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 5 }));
+      // 会话内标记行（0 基对外行号 1 与 4，对应源文件第 2、5 行）。
+      assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 1 }));
+      assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 4 }));
 
       const joint = await hitCount(server, 5, {
         timeRange: { from: '10-08 00:00:01', to: '10-08 00:00:06' },

@@ -51,6 +51,24 @@ describe('list 出参模式：defaultVisible', () => {
   });
 });
 
+describe('工具描述：行号为 0 基物理行号', () => {
+  it('行号相关工具描述声明 0 基物理行号口径', () => {
+    // physical-line-number：对外行号统一为 0 基物理行号（恒与编辑器差 1），
+    // 无物理行源回退 0 基文档行号；描述漂移必须显式断言（不能只看进程能起）。
+    for (const description of [
+      rowsToolDescription,
+      searchToolDescription,
+      contextToolDescription,
+      marksToolDescription,
+      crashesToolDescription,
+      rgsearchToolDescription,
+    ]) {
+      assert.match(description, /0-based (physical )?line number/i);
+      assert.doesNotMatch(description, /1-based/i, '不得残留 1 基口径');
+    }
+  });
+});
+
 describe('工具描述：时间戳与缺省可见', () => {
   it('rows 描述披露 timestamp 形态与来源', () => {
     assert.match(rowsToolDescription, /"timestamp"/);

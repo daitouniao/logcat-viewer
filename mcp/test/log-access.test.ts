@@ -48,8 +48,10 @@ const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e r
 // ── 夹具 ──
 
 const FIXTURE_ROW_COUNT = 40;
-/** 命中 "ANR" 的行号（1 基）：断言与夹具同步。 */
+/** 命中 "ANR" 的行号（1 基序号，夹具生成用）：断言与夹具同步。 */
 const ANR_LINES = [5, 12, 19, 26, 33, 37];
+/** 同一批命中的对外行号（0 基物理行号 = 序号 − 1）。 */
+const ANR_LINE_NUMBERS = ANR_LINES.map((seq) => seq - 1);
 const FIXTURE_LONG_LINE = 21;
 const FIXTURE_CHINESE_LINE = 8;
 
@@ -74,6 +76,8 @@ function logLine(n: number): string {
 
 let fixtureDir: string;
 let fixturePath: string;
+/** 物理行号夹具：首行横幅 + 第 3 行空行，对外行号为 0 基物理行号。 */
+let physicalPath: string;
 /** GBK 夹具路径（编码判定与正文归一的端到端取证）。 */
 let gbkPath: string;
 /** 夹具逐行字节长度（侧车夹具的行偏移复验口径）。 */
@@ -88,6 +92,19 @@ before(() => {
   }
   appendFileSync(fixturePath, `${lines.join('\n')}\n`, 'utf8');
   fixtureLineBytes = lines.map((line) => Buffer.byteLength(line, 'utf8'));
+
+  physicalPath = path.join(fixtureDir, 'physical.log');
+  writeFileSync(
+    physicalPath,
+    [
+      '--------- beginning of main',
+      logLine(1),
+      '',
+      logLine(2),
+      logLine(3),
+    ].join('\n') + '\n',
+    'utf8',
+  );
 
   // GBK 夹具：GBK 字节字面量（固定字节，不用编码器生成，避免同库自证）。
   // 首行含 "中文" 的 GBK 字节（d6 d0 ce c4），落在引擎头部判定窗口内。
@@ -324,11 +341,12 @@ describe('search count tool', () => {
 // ── rows tool（契约） ──
 
 describe('rows tool', () => {
-  it('start 为 0 返回 TOOL_FAILED', async () => {
+  it('start 为负数与非整数按倒数 / 参数错误处理（0 为合法首行）', async () => {
     const server = startServer();
     try {
       await initialize(server, 1);
-      const result = await callTool(server, 2, 'rows', { start: 0, count: 10 });
+      // 0 已合法（0 基对外行号）：非整数仍被拒绝
+      const result = await callTool(server, 2, 'rows', { start: 1.5, count: 10 });
       assertFailure(result, 'TOOL_FAILED');
     } finally {
       server.kill();
@@ -404,12 +422,12 @@ describe('rows tool', () => {
     }
   });
 
-  it('rows_backward_rejects_invalid_end: end 为 0、负数或非整数返回 TOOL_FAILED', async () => {
+  it('rows_backward_rejects_invalid_end: end 为负数或非整数返回 TOOL_FAILED（0 为合法空页）', async () => {
     const server = startServer();
     try {
       await initialize(server, 1);
       let id = 2;
-      for (const end of [0, -3, 2.5]) {
+      for (const end of [-3, 2.5]) {
         const result = await callTool(server, id, 'rows', { end });
         assertFailure(result, 'TOOL_FAILED');
         id += 1;
@@ -445,13 +463,11 @@ describe('context tool', () => {
     }
   });
 
-  it('锚点为 0 或负数返回 TOOL_FAILED', async () => {
+  it('锚点为负数返回 TOOL_FAILED（0 为合法首行）', async () => {
     const server = startServer();
     try {
       await initialize(server, 1);
-      const zero = await callTool(server, 2, 'context', { anchor: 0 });
-      assertFailure(zero, 'TOOL_FAILED');
-      const negative = await callTool(server, 3, 'context', { anchor: -5 });
+      const negative = await callTool(server, 2, 'context', { anchor: -5 });
       assertFailure(negative, 'TOOL_FAILED');
     } finally {
       server.kill();
@@ -582,7 +598,7 @@ describe('doc session lifecycle', () => {
       const page = assertSuccess(await callTool(server, 3, 'rows', { start: -1 }));
       assert.equal(page.returned, 1);
       const row = (page.rows as Array<Record<string, unknown>>)[0];
-      assert.equal(row?.line, FIXTURE_ROW_COUNT + 1);
+      assert.equal(row?.line, FIXTURE_ROW_COUNT, '新增尾行为第 41 条物理行 → 对外行号 40');
       assert.match(String(row?.text), /appended tail line/);
 
       const refreshed = assertSuccess(await callTool(server, 4, 'list', {}));
@@ -615,7 +631,7 @@ describe('doc session lifecycle', () => {
 
       const onA = assertSuccess(await callTool(server, 4, 'rows', { doc: aId, count: 1 }));
       const rowA = (onA.rows as Array<Record<string, unknown>>)[0];
-      assert.equal(rowA?.line, 1);
+      assert.equal(rowA?.line, 0);
       assert.doesNotMatch(String(rowA?.text), /second doc only line/, 'A 的标识取到的是 A 的内容');
 
       // 按标识关闭 A：B 仍可用，A 的标识走既有文档不存在通道。
@@ -847,29 +863,29 @@ describe('log access e2e', () => {
 
       const full = assertSuccess(await callTool(server, 3, 'rows', {}));
       assert.equal(full.returned, FIXTURE_ROW_COUNT);
-      assert.equal(full.start, 1);
+      assert.equal(full.start, 0);
       assert.equal(full.hitCount, null);
       const rows = full.rows as Array<Record<string, unknown>>;
       assert.equal(rows.length, FIXTURE_ROW_COUNT);
       const first = rows[0];
-      assert.equal(first?.line, 1);
+      assert.equal(first?.line, 0);
       assert.ok(typeof first?.pid === 'number');
       assert.ok(typeof first?.tid === 'number');
       assert.ok(typeof first?.level === 'number');
       assert.match(String(first?.text), /routine event|ANR in|加载完成/);
 
-      const tail = assertSuccess(await callTool(server, 4, 'rows', { start: 31, count: 20 }));
+      const tail = assertSuccess(await callTool(server, 4, 'rows', { start: 30, count: 20 }));
       assert.equal(tail.returned, 10);
-      assert.equal(tail.start, 31);
+      assert.equal(tail.start, 30);
       const tailRows = tail.rows as Array<Record<string, unknown>>;
-      assert.equal((tailRows[0] as { line: number }).line, 31);
-      assert.equal((tailRows[9] as { line: number }).line, 40);
+      assert.equal((tailRows[0] as { line: number }).line, 30);
+      assert.equal((tailRows[9] as { line: number }).line, 39);
 
       const last = assertSuccess(await callTool(server, 5, 'rows', { start: -10 }));
       assert.equal(last.returned, 10);
-      assert.equal(last.start, FIXTURE_ROW_COUNT - 10 + 1);
+      assert.equal(last.start, FIXTURE_ROW_COUNT - 10);
       const lastRows = last.rows as Array<Record<string, unknown>>;
-      assert.equal((lastRows[0] as { line: number }).line, 31);
+      assert.equal((lastRows[0] as { line: number }).line, 30);
     } finally {
       server.kill();
     }
@@ -891,7 +907,7 @@ describe('log access e2e', () => {
 
       // 按行号锚点翻页直至取完命中行。
       const collected: number[] = [];
-      let anchor = 1;
+      let anchor = 0;
       let callId = 4;
       for (;;) {
         const page = assertSuccess(
@@ -916,7 +932,7 @@ describe('log access e2e', () => {
         assert.ok(rows.length > 0, '翻页必须推进');
         anchor = (rows[rows.length - 1]!.line as number) + 1;
       }
-      assert.deepEqual(collected, ANR_LINES);
+      assert.deepEqual(collected, ANR_LINE_NUMBERS);
 
       const after = statSync(fixturePath);
       assert.equal(after.size, before.size, '查询只读：文件尺寸不变');
@@ -931,7 +947,7 @@ describe('log access e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_LONG_LINE, count: 1 }));
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_LONG_LINE - 1, count: 1 }));
       const row = (page.rows as Array<Record<string, unknown>>)[0];
       assert.equal(row?.truncated, true);
       assert.ok((row?.originalLength as number) > 3000);
@@ -946,7 +962,7 @@ describe('log access e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_CHINESE_LINE, count: 1 }));
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: FIXTURE_CHINESE_LINE - 1, count: 1 }));
       const row = (page.rows as Array<Record<string, unknown>>)[0];
       assert.match(String(row?.text), /加载完成，用时 9994ms/);
     } finally {
@@ -962,7 +978,7 @@ describe('log access e2e', () => {
       const doc = (opened.docs as Array<Record<string, unknown>>)[0];
       assert.equal(doc?.encoding, 'Gbk', '编码标识取引擎判定结果');
 
-      const page = assertSuccess(await callTool(server, 3, 'rows', { start: 1, count: 2 }));
+      const page = assertSuccess(await callTool(server, 3, 'rows', { start: 0, count: 2 }));
       const rows = page.rows as Array<Record<string, unknown>>;
       assert.match(String(rows[0]?.text), /中文/, 'GBK 正文归一为可读中文');
       assert.doesNotMatch(String(rows[0]?.text), /\uFFFD/, '不得出现替换字符（乱码）');
@@ -1001,6 +1017,8 @@ describe('marks e2e', () => {
   // 标记侧车夹具：缓存目录经 LOGCAT_MCP_CACHE_DIR 注入（resolveStorageRoots 口径）。
   // 夹具标记行覆盖中文行（8）、超长行（21）与 ANR 行（37）。
   const MARKED_LINES = [3, 8, 21, 37];
+  /** 同一批标记的对外行号（0 基物理行号 = 序号 − 1）。 */
+  const MARKED_LINE_NUMBERS = MARKED_LINES.map((seq) => seq - 1);
   let marksRoot: string;
   let emptyRoot: string;
 
@@ -1090,7 +1108,7 @@ describe('marks e2e', () => {
         await callTool(server, 3, 'rows', { filter: { markedOnly: true } }),
       );
       const rows = result.rows as Array<{ line: number; marked: boolean }>;
-      assert.deepEqual(rows.map((r) => r.line), MARKED_LINES, '恢复标记行按行号升序返回');
+      assert.deepEqual(rows.map((r) => r.line), MARKED_LINE_NUMBERS, '恢复标记行按行号升序返回');
       for (const row of rows) assert.equal(row.marked, true, '标记行的行记录标记状态为已标记');
       assert.equal(result.hitCount, MARKED_LINES.length);
     } finally {
@@ -1108,17 +1126,17 @@ describe('marks e2e', () => {
       const rows = full.rows as Array<{ line: number; marked: boolean }>;
       assert.equal(rows.length, FIXTURE_ROW_COUNT);
       for (const row of rows) {
-        assert.equal(row.marked, MARKED_LINES.includes(row.line), `行 ${row.line} 标记状态`);
+        assert.equal(row.marked, MARKED_LINE_NUMBERS.includes(row.line), `行 ${row.line} 标记状态`);
       }
 
-      // 过滤页：命中 [5,12,19,26,33,37]，标记 [3,8,21,37] → 仅行 37 为已标记。
+      // 过滤页：命中 [4,11,18,25,32,36]，标记 [2,7,20,36] → 仅行 36 为已标记。
       const filtered = assertSuccess(
         await callTool(server, 4, 'rows', { filter: { msg: { values: ['ANR'], mode: 'substring' } } }),
       );
       const hits = filtered.rows as Array<{ line: number; marked: boolean }>;
-      assert.deepEqual(hits.map((r) => r.line), ANR_LINES);
+      assert.deepEqual(hits.map((r) => r.line), ANR_LINE_NUMBERS);
       for (const row of hits) {
-        assert.equal(row.marked, MARKED_LINES.includes(row.line), `命中行 ${row.line} 标记状态`);
+        assert.equal(row.marked, MARKED_LINE_NUMBERS.includes(row.line), `命中行 ${row.line} 标记状态`);
       }
     } finally {
       server.kill();
@@ -1145,19 +1163,19 @@ describe('marks e2e', () => {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
 
-      const page = assertSuccess(await callTool(server, 3, 'rows', { end: 21, count: 10 }));
+      const page = assertSuccess(await callTool(server, 3, 'rows', { end: 20, count: 10 }));
       const rows = page.rows as Array<{ line: number }>;
-      assert.deepEqual(rows.map((r) => r.line), [11, 12, 13, 14, 15, 16, 17, 18, 19, 20], '终点排他且页内升序');
-      assert.equal(page.start, 11);
+      assert.deepEqual(rows.map((r) => r.line), [10, 11, 12, 13, 14, 15, 16, 17, 18, 19], '终点排他且页内升序');
+      assert.equal(page.start, 10);
 
-      const empty = assertSuccess(await callTool(server, 4, 'rows', { end: 1 }));
-      assert.deepEqual(empty.rows, [], '终点行 1 返回空页而非错误');
+      const empty = assertSuccess(await callTool(server, 4, 'rows', { end: 0 }));
+      assert.deepEqual(empty.rows, [], '终点行 0 返回空页而非错误');
       assert.equal(empty.returned, 0);
 
       const tail = assertSuccess(await callTool(server, 5, 'rows', { end: 100, count: 10 }));
       assert.deepEqual(
         (tail.rows as Array<{ line: number }>).map((r) => r.line),
-        [31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+        [30, 31, 32, 33, 34, 35, 36, 37, 38, 39],
         '终点越界返回行集末段',
       );
     } finally {
@@ -1171,12 +1189,12 @@ describe('marks e2e', () => {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
 
-      // 命中 [5,12,19,26,33,37]：end=37 → [26,33]；end=26 → [12,19]；end=12 → [5]；end=5 → 空页。
+      // 命中 [4,11,18,25,32,36]：end=36 → [25,32]；end=25 → [11,18]；end=11 → [4]；end=4 → 空页。
       const steps: Array<{ end: number; expected: number[] }> = [
-        { end: 37, expected: [26, 33] },
-        { end: 26, expected: [12, 19] },
-        { end: 12, expected: [5] },
-        { end: 5, expected: [] },
+        { end: 36, expected: [25, 32] },
+        { end: 25, expected: [11, 18] },
+        { end: 11, expected: [4] },
+        { end: 4, expected: [] },
       ];
       let id = 3;
       for (const step of steps) {
@@ -1224,13 +1242,13 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 20, before: 3, after: 4 }));
-      assert.equal(result.anchor, 20);
-      assert.equal(result.windowStart, 17);
-      assert.equal(result.windowEnd, 24);
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 19, before: 3, after: 4 }));
+      assert.equal(result.anchor, 19);
+      assert.equal(result.windowStart, 16);
+      assert.equal(result.windowEnd, 23);
       assert.equal(result.returned, 8);
       const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
-      assert.deepEqual(lines, [17, 18, 19, 20, 21, 22, 23, 24]);
+      assert.deepEqual(lines, [16, 17, 18, 19, 20, 21, 22, 23]);
     } finally {
       server.kill();
     }
@@ -1241,9 +1259,9 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 30 }));
-      assert.equal(result.windowStart, 1, '前界收缩为 1');
-      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT, '后界收缩为总行数');
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 29 }));
+      assert.equal(result.windowStart, 0, '前界收缩为 0');
+      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT - 1, '后界收缩为末条行号');
       assert.equal(result.returned, FIXTURE_ROW_COUNT);
     } finally {
       server.kill();
@@ -1255,11 +1273,11 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 2, before: 5, after: 3 }));
-      assert.equal(result.windowStart, 1);
-      assert.equal(result.windowEnd, 5);
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 1, before: 5, after: 3 }));
+      assert.equal(result.windowStart, 0);
+      assert.equal(result.windowEnd, 4);
       const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
-      assert.deepEqual(lines, [1, 2, 3, 4, 5]);
+      assert.deepEqual(lines, [0, 1, 2, 3, 4]);
     } finally {
       server.kill();
     }
@@ -1270,11 +1288,11 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 38, before: 3, after: 10 }));
-      assert.equal(result.windowStart, 35);
-      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT);
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 37, before: 3, after: 10 }));
+      assert.equal(result.windowStart, 34);
+      assert.equal(result.windowEnd, FIXTURE_ROW_COUNT - 1);
       const lines = (result.rows as Array<Record<string, unknown>>).map((row) => row.line);
-      assert.deepEqual(lines, [35, 36, 37, 38, 39, 40]);
+      assert.deepEqual(lines, [34, 35, 36, 37, 38, 39]);
     } finally {
       server.kill();
     }
@@ -1285,18 +1303,18 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const backwardOnly = assertSuccess(await callTool(server, 3, 'context', { anchor: 10, before: 2, after: 0 }));
+      const backwardOnly = assertSuccess(await callTool(server, 3, 'context', { anchor: 9, before: 2, after: 0 }));
       const backLines = (backwardOnly.rows as Array<Record<string, unknown>>).map((row) => row.line);
-      assert.deepEqual(backLines, [8, 9, 10]);
-      assert.equal(backwardOnly.windowStart, 8);
-      assert.equal(backwardOnly.windowEnd, 10);
+      assert.deepEqual(backLines, [7, 8, 9]);
+      assert.equal(backwardOnly.windowStart, 7);
+      assert.equal(backwardOnly.windowEnd, 9);
 
-      const anchorOnly = assertSuccess(await callTool(server, 4, 'context', { anchor: 10, before: 0, after: 0 }));
+      const anchorOnly = assertSuccess(await callTool(server, 4, 'context', { anchor: 9, before: 0, after: 0 }));
       assert.equal(anchorOnly.returned, 1);
-      assert.equal(anchorOnly.windowStart, 10);
-      assert.equal(anchorOnly.windowEnd, 10);
+      assert.equal(anchorOnly.windowStart, 9);
+      assert.equal(anchorOnly.windowEnd, 9);
       const onlyLine = (anchorOnly.rows as Array<Record<string, unknown>>)[0];
-      assert.equal(onlyLine?.line, 10);
+      assert.equal(onlyLine?.line, 9);
     } finally {
       server.kill();
     }
@@ -1307,7 +1325,7 @@ describe('context e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: fixturePath });
-      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 21, before: 1, after: 1 }));
+      const result = assertSuccess(await callTool(server, 3, 'context', { anchor: 20, before: 1, after: 1 }));
       const rows = result.rows as Array<Record<string, unknown>>;
       assert.equal(rows.length, 3);
       const longRow = rows[1];
@@ -1315,8 +1333,8 @@ describe('context e2e', () => {
       assert.ok(Number(longRow?.originalLength) > 2000, '行记录含原始长度');
       assert.ok(String(longRow?.text).length <= 2000, '文本按上限截断');
       assert.equal(rows[0]?.truncated, undefined, '邻行不受影响');
-      assert.equal(result.windowStart, 20);
-      assert.equal(result.windowEnd, 22, '窗口起止不受截断影响');
+      assert.equal(result.windowStart, 19);
+      assert.equal(result.windowEnd, 21, '窗口起止不受截断影响');
     } finally {
       server.kill();
     }
@@ -1329,6 +1347,122 @@ describe('context e2e', () => {
       await callTool(server, 2, 'list', { path: fixturePath });
       const result = await callTool(server, 3, 'context', { anchor: FIXTURE_ROW_COUNT + 1 });
       assertFailure(result, 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+});
+
+/**
+ * 0 基物理行号（physical-line-number）：源文件为「物理 0 横幅、1 记录A、2 空行、
+ * 3 记录B、4 记录C」，对外行号恒等于物理行号：记录落在 1 / 3 / 4，文档行号 0 / 1 / 2。
+ */
+describe('physical line numbering e2e', () => {
+  it('rows 的 start / end / 反向取页按对外行号解释', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      const opened = assertSuccess(await callTool(server, 2, 'list', { path: physicalPath }));
+      assert.equal((opened.docs as Array<Record<string, unknown>>)[0]?.rowCount, 3, '记录数不含横幅与空行');
+
+      const page = assertSuccess(await callTool(server, 3, 'rows', { count: 10 }));
+      assert.equal(page.start, 0);
+      assert.equal(page.returned, 3);
+      assert.deepEqual(
+        (page.rows as Array<{ line: number }>).map((row) => row.line),
+        [1, 3, 4],
+        '空行与横幅行占号，记录不连续',
+      );
+
+      const fromThree = assertSuccess(await callTool(server, 4, 'rows', { start: 3 }));
+      assert.deepEqual(
+        (fromThree.rows as Array<{ line: number }>).map((row) => row.line),
+        [3, 4],
+      );
+
+      // 终点行 0：行集中无对外行号小于 0 的行 → 空页（不报错）
+      const empty = assertSuccess(await callTool(server, 5, 'rows', { end: 0 }));
+      assert.equal(empty.returned, 0);
+      assert.deepEqual(empty.rows, []);
+
+      // 终点 4：对外行号 < 4 的记录自后向前 2 条 → 1 与 3
+      const backward = assertSuccess(await callTool(server, 6, 'rows', { end: 4, count: 2 }));
+      assert.deepEqual(
+        (backward.rows as Array<{ line: number }>).map((row) => row.line),
+        [1, 3],
+      );
+      assert.equal(backward.start, 1);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('context 允许锚点落空行，窗口起止按对外行号收缩', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: physicalPath });
+
+      // 锚点 2 是空行：窗口 [0, 4] 内的记录为 1 / 3 / 4
+      const blank = assertSuccess(await callTool(server, 3, 'context', { anchor: 2, before: 2, after: 2 }));
+      assert.equal(blank.windowStart, 0, '前界收缩为 0');
+      assert.equal(blank.windowEnd, 4, '后界为末条记录行');
+      assert.deepEqual(
+        (blank.rows as Array<Record<string, unknown>>).map((row) => row.line),
+        [1, 3, 4],
+      );
+
+      // 锚点 0 是横幅：before 0 → 窗口 [0, 2]，只有行 1 一条记录
+      const banner = assertSuccess(await callTool(server, 4, 'context', { anchor: 0, before: 0, after: 2 }));
+      assert.deepEqual(
+        (banner.rows as Array<Record<string, unknown>>).map((row) => row.line),
+        [1],
+      );
+
+      // 锚点越界：末条对外行号为 4
+      assertFailure(await callTool(server, 5, 'context', { anchor: 5 }), 'TOOL_FAILED');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('marks 按对外行号写入 / 导航，空行不可标记', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: physicalPath });
+
+      assertFailure(await callTool(server, 3, 'marks', { action: 'mark', row: 2 }), 'TOOL_FAILED');
+
+      const marked = assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 3 }));
+      assert.equal(marked.written, 1);
+
+      const list = assertSuccess(await callTool(server, 5, 'marks', { action: 'listMarks' }));
+      assert.deepEqual(list.rows, [3], '清单为对外行号');
+
+      const next = assertSuccess(await callTool(server, 6, 'marks', { action: 'next', anchor: 0 }));
+      assert.equal(next.row, 3);
+      const prev = assertSuccess(await callTool(server, 7, 'marks', { action: 'prev', anchor: 4 }));
+      assert.equal(prev.row, 3);
+
+      // 区间批量：0 合法，区间内的空行不产生写入
+      const batch = assertSuccess(await callTool(server, 8, 'marks', { action: 'mark', range: { from: 0, to: 4 } }));
+      assert.equal(batch.written, 2, '仅 1 与 4 两条记录新增（3 已标记）');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('search resolve 的距离按对外行号计算', dllGate, async () => {
+    const server = startServer({ LOGCAT_LOGCORE_DLL: DLL_PATH ?? '' });
+    try {
+      await initialize(server, 1);
+      await callTool(server, 2, 'list', { path: physicalPath });
+      const query = { msg: { values: ['routine event 2'], mode: 'substring' } };
+      // 命中在文档行 1（对外行号 3）：锚点 2 只在物理意义上贴近它
+      const resolved = assertSuccess(await callTool(server, 3, 'search', { mode: 'resolve', query, anchor: 2 }));
+      assert.equal(resolved.row, 3);
+      assert.equal(resolved.count, 1);
     } finally {
       server.kill();
     }

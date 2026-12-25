@@ -204,7 +204,7 @@ pub fn validate_warnings(warnings: &[WarningEntry]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Descriptor {
     pub route: Route,
     /// 格式轴（design D14）：受理骨架期即定值，装载期不变。
@@ -219,6 +219,33 @@ pub struct Descriptor {
     pub source_path: String,
     /// 警告计数（design D7）：装载推进中累加并随快照更新，非 DLT 源恒空。
     pub warnings: Vec<WarningEntry>,
+    /// 对外行号口径（physical-line-number design §2.1）：文本源按物理行计号并携带
+    /// 未成记录的物理行区间；无物理行源（解码型 / 采集流）回退文档行号。
+    pub line_numbering: LineNumbering,
+}
+
+/// 对外行号口径：`physical` 时下发未成记录的物理行区间，供宿主换算文档行号。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineNumbering {
+    /// 是否按物理行计号（false = 回退文档行号，描述只给出模式、不带区间）。
+    pub physical: bool,
+    /// 未成记录的物理行区间（0 基闭区间，升序、互不重叠且不相邻）。
+    pub skipped: Vec<(u32, u32)>,
+}
+
+impl LineNumbering {
+    /// 回退文档行号（二进制 DLT、压缩包内二进制 DLT、实时采集流）。
+    pub fn document() -> Self {
+        Self::default()
+    }
+
+    /// 文本源：按物理行计号，区间随装载结果补齐。
+    pub fn physical() -> Self {
+        Self {
+            physical: true,
+            skipped: Vec::new(),
+        }
+    }
 }
 
 impl Descriptor {
@@ -242,6 +269,12 @@ impl Descriptor {
             display_path,
             source_path,
             warnings: Vec::new(),
+            line_numbering: if route == Route::DeviceStream {
+                // 采集流无物理行：回退文档行号（design §2.1）
+                LineNumbering::document()
+            } else {
+                LineNumbering::physical()
+            },
         }
     }
 
@@ -264,6 +297,8 @@ impl Descriptor {
             display_path: Some(display_path),
             source_path,
             warnings: Vec::new(),
+            // 解码型格式的规范文本为宿主不可寻址的中间产物：回退文档行号
+            line_numbering: LineNumbering::document(),
         }
     }
 
@@ -296,6 +331,20 @@ impl Descriptor {
         }
     }
 
+    /// 对外行号口径的线格式（design §2.1）：physical 时携带跳过行区间，
+    /// document 时只给模式（调用方回退文档行号）。
+    fn line_numbering_json(&self) -> Value {
+        if !self.line_numbering.physical {
+            return json!({ "mode": "document" });
+        }
+        json!({
+            "mode": "physical",
+            "skippedRanges": self.line_numbering.skipped.iter()
+                .map(|(start, end)| json!([start, end]))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "channel": self.route.channel(),
@@ -321,6 +370,7 @@ impl Descriptor {
             })).collect::<Vec<_>>(),
             "displayPath": self.display_path,
             "sourcePath": self.source_path,
+            "lineNumbering": self.line_numbering_json(),
         })
     }
 
@@ -483,6 +533,7 @@ mod tests {
             "warnings",
             "displayPath",
             "sourcePath",
+            "lineNumbering",
         ];
         for key in expected {
             assert!(obj.contains_key(key), "缺字段 {key}");
@@ -748,5 +799,67 @@ mod tests {
     fn localdecode_route_wire_and_channel() {
         assert_eq!(Route::LocalDecode.wire(), "LocalDecode");
         assert_eq!(Route::LocalDecode.channel(), "Local");
+    }
+
+    #[test]
+    fn descriptor_line_numbering_physical() {
+        // 文本源恒下发物理口径与跳过行区间（0 基闭区间，保持输入顺序）
+        let mut desc = d(Route::LocalDirect);
+        desc.line_numbering.skipped = vec![(0, 0), (15, 16)];
+        let json = desc.to_json();
+        assert_eq!(json["lineNumbering"]["mode"], "physical");
+        assert_eq!(
+            json["lineNumbering"]["skippedRanges"],
+            json!([[0, 0], [15, 16]])
+        );
+        // 无跳过行时区间为空数组而非缺键
+        assert_eq!(
+            d(Route::ProxySpool).to_json()["lineNumbering"]["skippedRanges"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn descriptor_line_numbering_document_fallback() {
+        // 采集流与解码型格式回退文档行号：只给 mode，不带区间
+        for desc in [d(Route::DeviceStream), dlt_desc()] {
+            let json = desc.to_json();
+            assert_eq!(json["lineNumbering"]["mode"], "document");
+            assert!(
+                json["lineNumbering"].get("skippedRanges").is_none(),
+                "回退口径不得携带跳过行区间"
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_line_numbering_stable_on_reopen() {
+        // 同一描述重复序列化与重开：口径与区间不漂移（spec「映射与索引一致」）
+        let mut desc = d(Route::LocalDirect);
+        desc.line_numbering.skipped = vec![(2, 3), (9, 9)];
+        let first = desc.to_json()["lineNumbering"].clone();
+        assert_eq!(first, desc.to_json()["lineNumbering"].clone());
+        let reopened = d(Route::LocalDirect);
+        assert_eq!(
+            reopened.to_json()["lineNumbering"]["mode"],
+            first["mode"],
+            "同源码重开口径不变"
+        );
+    }
+
+    #[test]
+    fn descriptor_line_numbering_dlt_document_mode() {
+        // 二进制 DLT（含压缩包内解码产物）与外部导出文本 DLT 的区别由装载侧决定：
+        // 骨架给 document，文本导出源在装载时显式改回 physical
+        let json = dlt_desc().to_json();
+        assert_eq!(json["format"], "Dlt");
+        assert_eq!(json["lineNumbering"]["mode"], "document");
+        let mut text_dlt = d(Route::LocalDirect);
+        text_dlt.format = Format::Dlt;
+        assert_eq!(
+            text_dlt.to_json()["lineNumbering"]["mode"],
+            "physical",
+            "文本源 DLT 按物理行计号"
+        );
     }
 }

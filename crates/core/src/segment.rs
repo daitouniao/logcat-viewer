@@ -107,6 +107,10 @@ pub struct Store {
     current: Segment,
     rows: usize,
     seg_start: usize,
+    /// 已喂入的物理行数（含空行与横幅行）：对外行号的计号基准。
+    phys_rows: u32,
+    /// 未成记录的物理行区间（0 基闭区间、升序、互不重叠且不相邻）。
+    skipped: Vec<(u32, u32)>,
     meta_cache: Option<Arc<LiveMeta>>,
     meta_dirty: bool,
 }
@@ -151,14 +155,34 @@ impl Store {
         meta
     }
 
+    /// 未成记录的物理行区间只读视图（对外行号换算依据，design §2.1）。
+    pub fn skipped_ranges(&self) -> &[(u32, u32)] {
+        &self.skipped
+    }
+
+    /// 记入一条未成记录的物理行：相邻 / 重叠区间就地合并（调用按物理行序递增）。
+    fn mark_skipped(&mut self, phys: u32) {
+        match self.skipped.last_mut() {
+            Some(last) if last.1.saturating_add(1) >= phys => {
+                if phys > last.1 {
+                    last.1 = phys;
+                }
+            }
+            _ => self.skipped.push((phys, phys)),
+        }
+    }
+
     /// 追加一行；空行 / 横幅返回 false（不成记录）。`offset` 为该行在文档中的起始字节。
     /// 解析坐标取归一文本，`lens` 始终记文件字节长度。
     pub fn push_line(&mut self, raw: &[u8], offset: u64) -> bool {
         let raw_len = raw.len();
         let text = self.encoding.normalize(raw);
         let line: &[u8] = &text;
+        let phys = self.phys_rows;
+        self.phys_rows = self.phys_rows.saturating_add(1);
         if line.is_empty() || is_banner(line) {
             self.feed_pending(line);
+            self.mark_skipped(phys);
             return false;
         }
         let meta = parse_line(line);
@@ -307,6 +331,7 @@ impl Store {
         payload.exc_types = self.exc_types.into_iter().map(|s| s.to_string()).collect();
         payload.pkgs = self.pkgs.into_iter().map(|s| s.to_string()).collect();
         payload.crashes = self.crashes;
+        payload.skipped = self.skipped;
         (payload, segments)
     }
 
@@ -840,6 +865,80 @@ mod tests {
         assert_eq!(msg_text(b"Tag: msg", 5), "msg");
         assert_eq!(msg_text(b"Tag: msg", 8), "");
         assert_eq!(msg_text(b"Tag: msg", 9), "");
+    }
+
+    // ── 跳过行区间（physical-line-number design §2.1）──
+
+    const BANNER: &[u8] = b"--------- beginning of main";
+    const LOG_A: &[u8] = b"11-14 12:00:01.123  1  2 I T: a";
+    const LOG_B: &[u8] = b"11-14 12:00:02.000  3  4 E T: b";
+
+    /// 按物理行序喂入一组行（空串为空行），返回段装配器。
+    fn push_lines(lines: &[&[u8]]) -> Store {
+        let mut store = Store::new();
+        let mut off = 0u64;
+        for line in lines {
+            store.push_line(line, off);
+            off += line.len() as u64 + 1;
+        }
+        store
+    }
+
+    #[test]
+    fn skipped_ranges_record_banner_and_blank() {
+        // 首行横幅 + 第 3 行空行：两条记录分别落到物理行 1 与 3
+        let store = push_lines(&[BANNER, LOG_A, b"", LOG_B]);
+        assert_eq!(store.rows(), 2);
+        assert_eq!(store.skipped_ranges(), &[(0, 0), (2, 2)]);
+    }
+
+    #[test]
+    fn skipped_ranges_merge_contiguous() {
+        let store = push_lines(&[LOG_A, BANNER, BANNER, b"", b"", LOG_B]);
+        assert_eq!(store.rows(), 2);
+        assert_eq!(store.skipped_ranges(), &[(1, 4)], "相邻跳过行合并为一段");
+    }
+
+    #[test]
+    fn skipped_ranges_empty_when_dense() {
+        let store = push_lines(&[LOG_A, LOG_B]);
+        assert!(store.skipped_ranges().is_empty());
+    }
+
+    #[test]
+    fn skipped_ranges_trailing_blank() {
+        let store = push_lines(&[LOG_A, b"", b""]);
+        assert_eq!(store.rows(), 1);
+        assert_eq!(store.skipped_ranges(), &[(1, 2)], "尾部空行占号");
+    }
+
+    #[test]
+    fn skipped_ranges_none_for_dense_log() {
+        let payload = crate::parse::parse_bytes(sample_lines(5).as_slice());
+        assert_eq!(payload.row_count(), 5);
+        assert!(payload.skipped.is_empty());
+    }
+
+    #[test]
+    fn skipped_ranges_empty_document() {
+        let payload = crate::parse::parse_bytes(b"");
+        assert_eq!(payload.row_count(), 0);
+        assert!(payload.skipped.is_empty());
+    }
+
+    #[test]
+    fn skipped_ranges_survive_chunked_load() {
+        let mut data = Vec::new();
+        data.extend_from_slice(BANNER);
+        data.extend_from_slice(b"\n\n");
+        data.extend_from_slice(sample_lines(4).as_slice());
+        data.extend_from_slice(b"\n");
+        let whole = crate::parse::parse_bytes(&data);
+        assert_eq!(whole.skipped, vec![(0, 1), (6, 6)], "首行横幅与两个空行段均占号");
+        for (first, steady) in [(7, 5), (64, 32)] {
+            let (chunked, _) = parse_chunked(&data, first, steady);
+            assert_eq!(chunked.skipped, whole.skipped, "分块装载的跳过行区间与整份一致");
+        }
     }
 
     #[test]

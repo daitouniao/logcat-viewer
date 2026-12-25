@@ -17,7 +17,7 @@ export const MAX_PAGE_ROWS = 2000;
 
 export const rowSchema = z
   .object({
-    /** 行号（1 基，与文档总行数口径一致）。 */
+    /** 行号（0 基对外行号：文本源为物理行号，无物理行源为文档行号）。 */
     line: z.number().int().nonnegative(),
     level: z.number().int(),
     /** logcat 专属；DLT 文档省略。 */
@@ -84,23 +84,25 @@ export const rowsInputSchema = z
   .object({
     /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档）。 */
     doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
-    /** 起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法。与 end 互斥。 */
+    /** 起始行号（0 基对外行号）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）。与 end 互斥。 */
     start: z
       .number()
       .int()
       .optional()
-      .describe('起始行号（1 基）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；0 非法；与 end 互斥'),
+      .describe(
+        '起始行号（0 基；文本源为物理行号，与编辑器行号恒差 1）；缺省自首行；负数自尾部倒数（-N = 自倒数第 N 行起）；与 end 互斥',
+      ),
     /**
-     * 排他终点行号（1 基）；与 start 互斥。返回行集中文档行号小于该终点行的行中
-     * 自终点向前计数的页，页内升序；终点行本身不返回。终点为 1 时返回空页；
-     * 终点越界（大于总行数）时返回行集末段。非整数、0 或负数非法。
+     * 排他终点行号（0 基对外行号）；与 start 互斥。返回行集中行号小于该终点行的行中
+     * 自终点向前计数的页，页内升序；终点行本身不返回。终点为 0 时返回空页；
+     * 终点越界（大于末条行号）时返回行集末段。非整数或负数非法。
      */
     end: z
       .number()
       .int()
       .optional()
       .describe(
-        '排他终点行号（1 基）；与 start 互斥；终点行本身不返回；终点为 1 返回空页；越界时返回行集末段；非整数、0 或负数非法',
+        '排他终点行号（0 基）；与 start 互斥；终点行本身不返回；终点为 0 返回空页；越界时返回行集末段；非整数或负数非法',
       ),
     /** 页大小；缺省 500，上限 2000，超限拒绝。 */
     count: z
@@ -112,8 +114,8 @@ export const rowsInputSchema = z
       .describe('页大小；缺省 500，上限 2000，超限按参数错误拒绝'),
     /**
      * 过滤条件（形状同 "search" 的 query，按列分键、原样透传）。缺省对全
-     * 文档行分页；携带时对命中行集分页——正向返回文档行号 ≥ start 的前 count
-     * 条命中行（行号锚点语义），反向返回文档行号 < end 的末尾命中行，
+     * 文档行分页；携带时对命中行集分页——正向返回对外行号 ≥ start 的前 count
+     * 条命中行（行号锚点语义），反向返回对外行号 < end 的末尾命中行，
      * "hitCount" 为命中总数。
      */
     filter: logFilterSchema
@@ -131,11 +133,15 @@ export const rowsToolDescription =
   'read — it defaults to the active document (the one opened most recently in this ' +
   'session; several documents can stay resident and are listed by "list"), and an ' +
   'identifier that matches no resident document (closed, evicted, or never opened) fails ' +
-  'with TOOL_DOC_NOT_FOUND. Forward paging: "start" (1-based line ' +
-  'number; negative counts from the end, e.g. -50 reads the last 50 rows; 0 is invalid). ' +
-  'Backward paging: "end" (exclusive 1-based line number; mutually exclusive with "start") ' +
+  'with TOOL_DOC_NOT_FOUND. Every line number in this tool is a 0-based external line ' +
+  'number: for text sources it is the 0-based PHYSICAL line number (blank lines and "----' +
+  ' beginning of" banners keep their numbers, so it is always the editor line number minus ' +
+  'one); for sources without physical lines (binary DLT, DLT inside an archive, live ' +
+  'capture) it is the 0-based document row number. Forward paging: "start" (0-based line ' +
+  'number; negative counts from the end, e.g. -50 reads the last 50 rows). ' +
+  'Backward paging: "end" (exclusive 0-based line number; mutually exclusive with "start") ' +
   'returns the page of rows immediately before that line, in ascending order — useful for ' +
-  'stepping backwards through a filtered hit set. With "filter" (same column-keyed shape as ' +
+  'stepping backwards through a filtered hit set; "end": 0 returns an empty page. With "filter" (same column-keyed shape as ' +
   '"search", including regex mode, "markedOnly" and the "timeRange" interval condition ' +
   '{"from":"MM-DD HH:MM:SS","to":"MM-DD HH:MM:SS"} — a closed interval with at least one ' +
   'non-empty endpoint; the column value ranges are the same as ' +
@@ -209,18 +215,12 @@ export function createRowsTool(manager: DocumentManager): {
     outputSchema: withErrorEnvelope(rowsOutputSchema),
     async handle(args, ctx) {
       const start = typeof args['start'] === 'number' ? args['start'] : undefined;
-      if (start === 0) {
-        throw new ToolError(
-          ToolErrorCode.Failed,
-          'start must be a positive line number or a negative tail offset (0 is invalid)',
-        );
-      }
       const end = typeof args['end'] === 'number' ? args['end'] : undefined;
       if (end !== undefined) {
-        if (!Number.isInteger(end) || end < 1) {
+        if (!Number.isInteger(end) || end < 0) {
           throw new ToolError(
             ToolErrorCode.Failed,
-            'end must be an integer line number >= 1 (exclusive; the end row itself is not returned)',
+            'end must be an integer line number >= 0 (exclusive; the end row itself is not returned)',
           );
         }
         if (start !== undefined) {

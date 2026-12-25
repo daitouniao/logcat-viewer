@@ -48,6 +48,7 @@ internal static class MarkTestSupport
         ["Crash.Kind.Anr"] = "ANR",
         ["Crash.Kind.Tombstone"] = "Tombstone",
         ["Crash.Kind.Unknown"] = "未知崩溃",
+        ["Detail.Title"] = "记录 #{0}",
     };
 
     static readonly Dictionary<string, string> En = new()
@@ -91,6 +92,7 @@ internal static class MarkTestSupport
         ["Crash.Kind.Anr"] = "ANR",
         ["Crash.Kind.Tombstone"] = "Tombstone",
         ["Crash.Kind.Unknown"] = "Unknown crash",
+        ["Detail.Title"] = "Record #{0}",
     };
 
     public static LocalizationService Loc()

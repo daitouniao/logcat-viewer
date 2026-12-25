@@ -23,15 +23,15 @@ export const marksOutputSchema = z.object({
     'next',
     'prev',
   ]),
-  /** 导航命中的标记行号（1 基）；写入动作与无导航结果时为 null。 */
-  row: z.union([z.null(), z.number().int().positive()]),
+  /** 导航命中的标记行号（0 基对外行号）；写入动作与无导航结果时为 null。 */
+  row: z.union([z.null(), z.number().int().nonnegative()]),
   /**
    * 本次实际发生状态变化的行数：动作前后文档标记总数的差值（幂等重放为 0）。
    * 清空与导航动作为 null。
    */
   written: z.union([z.null(), z.number().int().nonnegative()]),
-  /** 当前全部标记行号（1 基升序）；仅 listMarks 携带。 */
-  rows: z.array(z.number().int().positive()).optional(),
+  /** 当前全部标记行号（0 基对外行号，升序）；仅 listMarks 携带。 */
+  rows: z.array(z.number().int().nonnegative()).optional(),
   /** 文档当前标记总数（动作执行后的实时值）。 */
   markedCount: z.number().int().nonnegative(),
   elapsedMs: z.number().nonnegative(),
@@ -41,14 +41,14 @@ export type MarksOutput = z.infer<typeof marksOutputSchema>;
 
 const rangeSchema = z
   .object({
-    /** 区间起点（1 基，含端点）。 */
-    from: z.number().int().min(1).describe('区间起点（1 基整数，含端点）'),
-    /** 区间终点（1 基，含端点，须 >= from 且不超过文档总行数）。 */
+    /** 区间起点（0 基对外行号，含端点）。 */
+    from: z.number().int().min(0).describe('区间起点（0 基整数，含端点）'),
+    /** 区间终点（0 基对外行号，含端点，须 >= from 且不超过末条行号）。 */
     to: z
       .number()
       .int()
-      .min(1)
-      .describe('区间终点（1 基整数，含端点，须不小于 from 且不超过文档总行数）'),
+      .min(0)
+      .describe('区间终点（0 基整数，含端点，须不小于 from 且不超过末条行号）'),
   })
   .strict()
   .describe('目标行号区间（含两端端点）；mark / unmark 与 row 二选一');
@@ -63,12 +63,12 @@ export const marksInputSchema = z
       .describe(
         '动作：mark / unmark 需携带 row 或 range（二选一）；markByFilter / unmarkByFilter 需携带 filter；clear、listMarks 无需行号；next / prev 可选携带 anchor',
       ),
-    /** 目标行号（1 基，与文档总行数口径一致）；mark / unmark 与 range 二选一。 */
+    /** 目标行号（0 基对外行号）；mark / unmark 与 range 二选一。 */
     row: z
       .number()
       .int()
       .optional()
-      .describe('目标行号（1 基整数，与文档总行数口径一致）；mark / unmark 与 range 二选一'),
+      .describe('目标行号（0 基整数；文本源为物理行号，与编辑器行号恒差 1）；mark / unmark 与 range 二选一'),
     /** 目标行号区间（含端点，可选）；mark / unmark 与 row 二选一。 */
     range: rangeSchema.optional(),
     /**
@@ -80,22 +80,28 @@ export const marksInputSchema = z
       .describe(
         '匹配条件：形状与 "search" 的 query 一致（至少含一个有效条件，空条件被拒绝），原样透传引擎；markByFilter / unmarkByFilter 必填，命中行数超过单次批量上限时拒绝并提示先计数',
       ),
-    /** 导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 可选。 */
+    /** 导航锚点行号（0 基对外行号整数，可为负数或超出末条行号，按定位语义执行）；next / prev 可选。 */
     anchor: z
       .number()
       .int()
       .optional()
-      .describe('导航锚点行号（1 基整数，可为负数或超出总行数，按引擎定位语义执行）；next / prev 动作可选'),
+      .describe('导航锚点行号（0 基整数，可为负数或超出末条行号，按定位语义执行）；next / prev 动作可选'),
   })
   .strict();
 
 export const marksToolTitle = 'Mark log rows, batch-mark by range or filter, and navigate marks';
 
 export const marksToolDescription =
-  'Mark or unmark rows and navigate between marks. Single-row write: "action": ' +
-  '"mark"/"unmark" with "row" (1-based line number). Batch by range: the same ' +
-  'actions with "range": {"from","to"} (both endpoints included, 1-based, ' +
-  '"to" must not exceed the row count) instead of "row" — "row" and "range" ' +
+  'Mark or unmark rows and navigate between marks. Every line number here is a 0-based ' +
+  'external line number: for text sources it is the 0-based PHYSICAL line number (blank ' +
+  'lines and banners keep their numbers, so it is the editor line number minus one), for ' +
+  'sources without physical lines (binary DLT, DLT inside an archive, live capture) it is ' +
+  'the 0-based document row number. Single-row write: "action": ' +
+  '"mark"/"unmark" with "row" (0-based line number; a blank or banner line has no record ' +
+  'and is rejected). Batch by range: the same ' +
+  'actions with "range": {"from","to"} (both endpoints included, 0-based, ' +
+  '"to" must not exceed the last line; lines inside the range that are not records are ' +
+  'skipped) instead of "row" — "row" and "range" ' +
   'are mutually exclusive. Batch by filter: "action": "markByFilter"/' +
   '"unmarkByFilter" with "filter" in the same shape as the "search" query ' +
   '(at least one valid condition is required; an empty condition is rejected ' +
@@ -268,16 +274,16 @@ export function createMarksTool(manager: DocumentManager): {
           `Action "${action}" requires a "row" (single-row write) or a "range" (batch write)`,
         );
       }
-      if (row < 1) {
+      if (row < 0) {
         throw new ToolError(
           ToolErrorCode.Failed,
-          'row must be an integer line number >= 1 (1-based, matching the total row count)',
+          'row must be an integer line number >= 0 (0-based external line number)',
         );
       }
       if (row > MAX_ENGINE_ROW) {
         throw new ToolError(ToolErrorCode.Failed, 'row is out of range for the log engine');
       }
-      const result = await manager.marksWrite(action as 'mark' | 'unmark', { row: row - 1 }, docId, openCtx);
+      const result = await manager.marksWrite(action as 'mark' | 'unmark', { row }, docId, openCtx);
       return {
         action,
         row: null,

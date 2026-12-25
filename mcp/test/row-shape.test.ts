@@ -51,7 +51,7 @@ describe('行记录对外形状', () => {
     assert.equal(row['subtype'], 'info');
     assert.equal(row['apid'], 'MON');
     assert.equal(row['ctid'], 'CPUS');
-    assert.equal(row['line'], 1);
+    assert.equal(row['line'], 0, '引擎文档行 0 即对外行号 0（无物理行源口径）');
   });
 
   it('context DLT shape', () => {
@@ -68,7 +68,7 @@ describe('行记录对外形状', () => {
     const row = presentRow(ENGINE_LOGCAT_ROW, 'Logcat');
 
     assert.deepEqual(row, {
-      line: 1,
+      line: 0,
       level: 4,
       pid: 1000,
       tid: 2000,

@@ -239,10 +239,10 @@ describe('rgsearch 引擎端到端', () => {
       const paths = out.hits.map((h) => h.path).sort();
       assert.deepEqual(paths, ['a.log', 'b.txt', 'sub/c.log']);
       const a = out.hits.find((h) => h.path === 'a.log')!;
-      assert.equal(a.line, 2);
+      assert.equal(a.line, 1, '命中行为 0 基物理行号（编辑器第 2 行）');
       assert.equal(a.text, 'error: disk full');
       const c = out.hits.find((h) => h.path === 'sub/c.log')!;
-      assert.equal(c.line, 1);
+      assert.equal(c.line, 0, '首行命中为 0');
       assert.ok(out.truncated === false);
       assert.ok(out.timedOut === false);
       assert.ok(out.elapsedMs >= 0);

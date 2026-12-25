@@ -20,8 +20,8 @@ export const crashesOutputSchema = z.object({
   /** 崩溃事件清单（按行号升序；可能已按上限截断）。 */
   crashes: z.array(
     z.object({
-      /** 崩溃所在行号（1 基，与文档行号口径一致）。 */
-      line: z.number().int().positive(),
+      /** 崩溃所在行号（0 基对外行号：文本源为物理行号，无物理行源为文档行号）。 */
+      line: z.number().int().nonnegative(),
       /** 崩溃类别（命名枚举）：java / native / anr / tombstone / unknown。 */
       crash: z.enum([...CRASH_KIND_NAMES, CRASH_KIND_UNKNOWN]),
       /** 异常类型；不可得时缺省。 */
@@ -79,7 +79,9 @@ export const crashesToolTitle = 'List crash events in the open log';
 
 export const crashesToolDescription =
   'List the crash events in the open document — "what crashed". Returns each ' +
-  'crash event with its 1-based line number, crash kind, exception type and ' +
+  'crash event with its 0-based external line number (for text sources the 0-based ' +
+  'physical line number, i.e. the editor line number minus one; for sources without ' +
+  'physical lines the 0-based document row number), crash kind, exception type and ' +
   'package name, plus the total number of crash events and a breakdown ' +
   'grouped by kind x exception type x package name (the grouping counts ' +
   'cover every matching crash event, so they do not change when the list ' +

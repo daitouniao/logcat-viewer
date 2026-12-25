@@ -64,6 +64,10 @@ public class LogCanvas : Control
     public static readonly StyledProperty<IMarkView?> MarkViewProperty =
         AvaloniaProperty.Register<LogCanvas, IMarkView?>(nameof(MarkView));
 
+    /// <summary>对外行号口径（physical-line-number design §2.6）：`#` 列按它换算文档行号。</summary>
+    public static readonly StyledProperty<LogcoreLineNumbering?> LineNumberingProperty =
+        AvaloniaProperty.Register<LogCanvas, LogcoreLineNumbering?>(nameof(LineNumbering));
+
     public IViewRowSource? Provider
     {
         get => GetValue(ProviderProperty);
@@ -103,6 +107,13 @@ public class LogCanvas : Control
         set => SetValue(MarkViewProperty, value);
     }
 
+    /// <summary>对外行号口径：装载完成、换文档与提升为文件源时随之更新并重绘。</summary>
+    public LogcoreLineNumbering? LineNumbering
+    {
+        get => GetValue(LineNumberingProperty);
+        set => SetValue(LineNumberingProperty, value);
+    }
+
     readonly Action _providerDataChanged;
     readonly Action _selectionChanged;
     readonly Action _marksChanged;
@@ -120,6 +131,7 @@ public class LogCanvas : Control
         SelectionProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleSelectionChanged(e));
         MarkViewProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleMarkViewChanged(e));
         LayoutProperty.Changed.AddClassHandler<LogCanvas>((c, e) => c.HandleLayoutChanged(e));
+        LineNumberingProperty.Changed.AddClassHandler<LogCanvas>((c, _) => c.InvalidateVisual());
     }
 
     void HandleMarkViewChanged(AvaloniaPropertyChangedEventArgs e)
@@ -219,6 +231,7 @@ public class LogCanvas : Control
         }
         var selection = Selection;
         var markView = MarkView;
+        var numbering = LineNumbering ?? LogcoreLineNumbering.Document;
         var layout = Layout ?? DefaultLayout;
         // 列集驱动绘制（本 change D1/D4）：按列 id 映射行字段，未声明的维度不画
         var dltLayout = IsDltLayout(layout);
@@ -278,7 +291,7 @@ public class LogCanvas : Control
             }
             var rowPaint = RowTextPaint.For(row.Level, marked);
             var levelBrush = TryBrush(rowPaint.LevelBrushKey) ?? muted;
-            var ordText = CrashPaint.NumberLabel(marked, row.Ord);
+            var ordText = NumberText(row, marked, numbering);
             DrawCell(context, layout, 0, y, ordText,
                 marked ? TryBrush(rowPaint.NumberBrushKey) ?? markTextBrush : levelBrush, NumberTextInset);
             for (var column = 1; column < layout.FixedColumnCount; column++)
@@ -338,6 +351,13 @@ public class LogCanvas : Control
             brush);
         context.DrawText(formatted, new Point(leftInset + x, y + PadTop));
     }
+
+    /// <summary>
+    /// `#` 列文本（physical-line-number design §2.6）：先按对外行号口径换算文档行号，
+    /// 再交给标记前缀逻辑（`● ` 前缀只加在换算后的数字前）。
+    /// </summary>
+    public static string NumberText(LogcorePageRow row, bool marked, LogcoreLineNumbering? numbering) =>
+        CrashPaint.NumberLabel(marked, (numbering ?? LogcoreLineNumbering.Document).ToDisplay(row.Ord));
 
     /// <summary>
     /// 列 id → 行单元格文本（design D7）：按列标识取值，缺失字段返回空串。

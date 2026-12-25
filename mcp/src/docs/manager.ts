@@ -33,6 +33,16 @@ import {
   type FileProxySettings,
 } from '../logcore/file-proxy.js';
 
+import {
+  DOCUMENT_NUMBERING,
+  isSkippedLine,
+  lastDisplayLine,
+  parseLineNumbering,
+  toDisplayLine,
+  toDocumentRow,
+  type LineNumbering,
+} from './line-numbering.js';
+
 /** 引擎身份摘要（descriptor.identity，透传给调用方）。 */
 export interface DocIdentity {
   size: number;
@@ -97,6 +107,8 @@ interface ResidentDoc {
   loadMode: string;
   /** 引擎实际读取路径（descriptor.sourcePath；缺失为 null）。 */
   sourcePath: string | null;
+  /** 对外行号口径（descriptor.lineNumbering）：文本源 0 基物理行号，其余回退文档行号。 */
+  lineNumbering: LineNumbering;
   markedCount: number;
   identity: DocIdentity | null;
   /** 描述符渠道轴：Local / FileProxy / DeviceStream（代理文档不按本地戳判新鲜度）。 */
@@ -548,6 +560,7 @@ export class DocumentManager {
         columns: descriptorColumns(descriptor),
         loadMode: typeof descriptor['loadMode'] === 'string' ? descriptor['loadMode'] : '',
         sourcePath: typeof descriptor['sourcePath'] === 'string' ? descriptor['sourcePath'] : null,
+        lineNumbering: parseLineNumbering(descriptor),
         markedCount,
         channel,
         // 序号在入表时由 openInner 赋值（调用方打开与查询重建分别取值）。
@@ -712,7 +725,8 @@ export class DocumentManager {
 
   /**
    * 标记写入（mcp/marks spec）：`op` 为引擎操作名（mark / unmark / clearMarks），
-   * 引擎行号（0 基）已由工具层换算。成功后取实时 mark_count 回填驻留快照
+   * `row` 为 0 基对外行号，入口换算为文档行号（标记侧车按文档行号存放）。
+   * 成功后取实时 mark_count 回填驻留快照
    * （design D5：decorateMarked 依赖该快照跳过 mark_bits，写后不同步会让
    * 后续行读取漏标），并作为结果返回。
    */
@@ -724,13 +738,14 @@ export class DocumentManager {
   ): Promise<{ markedCount: number; written: number | null; elapsedMs: number }> {
     const started = Date.now();
     const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    const engineRow = op === 'clearMarks' ? 0 : this.displayRowToDocument(doc, args.row);
     // 写前实时标记总数（清空动作不带 written，省一次多余调用）。
     const before =
       op === 'clearMarks' ? null : await this.engine.call<number>('markCount', { slot: doc.slot });
     if (op === 'clearMarks') {
       await this.engine.call('clearMarks', { slot: doc.slot });
     } else {
-      await this.engine.call(op, { slot: doc.slot, row: args.row });
+      await this.engine.call(op, { slot: doc.slot, row: engineRow });
     }
     const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
     // 回填驻留快照（按标识重新查找：重建后的条目可能已换对象）。
@@ -748,7 +763,8 @@ export class DocumentManager {
    * （含打开恢复与会话内变更）。缺省锚点按方向归一（design D7）：
    * next 传引擎 -1（负锚点取首个；传 0 会漏掉引擎 0 号行被标记的情形），
    * prev 传引擎口径总行数（严格排他 `< anchor`，末标记行必小于它）。
-   * 显式整数锚点透传换算（1 基 → 引擎 0 基 = anchor − 1），无结果为 null。
+   * 显式锚点为 0 基对外行号：next 取对外行号严格大于锚点的首个标记，
+   * prev 取严格小于的末个标记（均先换算为文档行号）。
    */
   async marksNavigate(
     direction: 'next' | 'prev',
@@ -761,8 +777,12 @@ export class DocumentManager {
     let engineAnchor: number;
     if (args.anchor === undefined) {
       engineAnchor = direction === 'next' ? -1 : doc.rowCount;
+    } else if (direction === 'next') {
+      // 严格大于锚点 ⇒ 文档行号下界为该锚点之后的记录
+      engineAnchor = toDocumentRow(doc.lineNumbering, args.anchor + 1) - 1;
     } else {
-      engineAnchor = args.anchor - 1;
+      // 严格小于锚点 ⇒ 文档行号上界为该锚点之前的记录数
+      engineAnchor = toDocumentRow(doc.lineNumbering, args.anchor);
     }
     const result =
       direction === 'next'
@@ -770,15 +790,16 @@ export class DocumentManager {
         : await this.engine.prevMark(doc.slot, engineAnchor);
     const markedCount = await this.engine.call<number>('markCount', { slot: doc.slot });
     return {
-      row: result === null ? null : result + 1,
+      row: result === null ? null : toDisplayLine(doc.lineNumbering, result),
       markedCount,
       elapsedMs: Date.now() - started,
     };
   }
 
   /**
-   * 区间批量标记 / 取消标记（mcp/marks spec）：区间含两端端点，1 基。
-   * 端点合法性在此兜底（工具层 schema 为主）；超限守卫在循环前判定，
+   * 区间批量标记 / 取消标记（mcp/marks spec）：区间含两端端点，0 基对外行号。
+   * 端点合法性在此兜底（工具层 schema 为主）；区间先换算为文档行号区间，
+   * 跳过行（空行 / 横幅行）不成为记录、不写入。超限守卫在循环前判定，
    * SHALL NOT 部分写入。循环内引擎失败按「报错 + 回报已写入数」收口
    * （design D3 开放问题的 apply 期决策：快速失败，重试幂等安全）。
    */
@@ -791,16 +812,19 @@ export class DocumentManager {
     const started = Date.now();
     const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
     const { from, to } = range;
-    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || from > to) {
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from > to) {
       throw new ToolError(
         ToolErrorCode.Failed,
-        'range must be integers with 1 <= from <= to (1-based, inclusive endpoints)',
+        'range must be integers with 0 <= from <= to (0-based, inclusive endpoints)',
       );
     }
-    if (to > doc.rowCount) {
+    const lastLine = lastDisplayLine(doc.lineNumbering, doc.rowCount);
+    if (lastLine === null || to > lastLine) {
       throw new ToolError(
         ToolErrorCode.Failed,
-        `range endpoint ${to} exceeds the document row count (${doc.rowCount})`,
+        `range endpoint ${to} exceeds the document's last line (${
+          lastLine === null ? 'none' : lastLine
+        })`,
       );
     }
     const span = to - from + 1;
@@ -810,17 +834,20 @@ export class DocumentManager {
         `batch range of ${span} rows exceeds the single-call limit of ${MAX_BATCH_MARKS}; split the range or narrow the filter (count first with "search")`,
       );
     }
+    // 对外行号区间 → 文档行号区间 [docFrom, docTo)：跳过行不占记录，逐条记录写入
+    const docFrom = toDocumentRow(doc.lineNumbering, from);
+    const docTo = Math.min(toDocumentRow(doc.lineNumbering, to + 1), doc.rowCount);
     const before = await this.engine.call<number>('markCount', { slot: doc.slot });
     let attempted = 0;
     try {
-      for (let row0 = from - 1; row0 < to; row0 += 1) {
+      for (let row0 = docFrom; row0 < docTo; row0 += 1) {
         await this.engine.call(op, { slot: doc.slot, row: row0 });
         attempted += 1;
       }
     } catch (error) {
       throw new ToolError(
         ToolErrorCode.Failed,
-        `Batch ${op} failed after ${attempted} rows written (${from}..${from + attempted - 1}); the action is idempotent and safe to retry: ${
+        `Batch ${op} failed after ${attempted} rows written (lines ${from}..${from + attempted - 1}); the action is idempotent and safe to retry: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -929,16 +956,17 @@ export class DocumentManager {
       const count = Math.min(CHUNK, doc.rowCount - start0);
       const bits = await this.engine.markBits(doc.slot, start0, count);
       for (let i = 0; i < bits.length; i += 1) {
-        if (bits[i] === 1) out.push(start0 + i + 1);
+        if (bits[i] === 1) out.push(toDisplayLine(doc.lineNumbering, start0 + i));
       }
     }
     return { rows: out, markedCount, elapsedMs: Date.now() - started };
   }
 
   /**
-   * 查询结果集定位（mcp/log-access spec）：openQuery 后先取命中总数，
-   * 再 query_resolve 取距锚点最近的结果行（引擎 0 基；缺省锚点传 0，clamp
-   * 语义下即首个结果行，design D7）。行号换算 1 基返回，空集为 null。
+   * 查询结果集定位（mcp/log-access spec；行号为 0 基对外行号）：openQuery 后先取
+   * 命中总数，再取距锚点最近的结果行（design D7）。缺省锚点取 0（即对外行号 0，
+   * 语义上等同「首个结果行」）。距离按对外行号差计算：取锚点两侧各一条命中后比较，
+   * 等距取较小行号（跳过行会改变两命中之间的间隔，不能沿用文档行号差）。空集为 null。
    */
   async resolve(
     query: Record<string, unknown>,
@@ -955,10 +983,36 @@ export class DocumentManager {
       });
     try {
       const count = await this.engine.call<number>('queryRowCount', { querySlot });
-      const engineAnchor = anchor === undefined ? 0 : anchor - 1;
-      const resolved = await this.engine.queryResolve(querySlot, engineAnchor);
+      const anchorLine = anchor === undefined ? 0 : anchor;
+      const numbering = doc.lineNumbering;
+      let resolved: number | null;
+      if (!numbering.physical) {
+        // 文档行号口径：引擎 resolve 的距离即对外距离，单次调用即可
+        resolved = await this.engine.queryResolve(querySlot, anchorLine);
+      } else {
+        const anchorDoc = toDocumentRow(numbering, anchorLine);
+        const forward = await this.engine
+          .call<Array<Record<string, unknown>>>('queryPage', {
+            querySlot,
+            start: anchorDoc,
+            count: 1,
+          })
+          .catch((error: unknown) => {
+            throw normalizeEngineError(error);
+          });
+        const backward = await this.engine
+          .call<Array<Record<string, unknown>>>('queryPageBackward', {
+            querySlot,
+            end: anchorDoc + 1,
+            count: 1,
+          })
+          .catch((error: unknown) => {
+            throw normalizeEngineError(error);
+          });
+        resolved = nearestByDisplayLine(numbering, anchorLine, [forward, backward]);
+      }
       return {
-        row: resolved === null ? null : resolved + 1,
+        row: resolved === null ? null : toDisplayLine(doc.lineNumbering, resolved),
         count,
         scannedRows: doc.rowCount,
         elapsedMs: Date.now() - started,
@@ -990,14 +1044,14 @@ export class DocumentManager {
   }
 
   /**
-   * 分页读行（design D7）：
-   * - 正向（start）：无 filter 自文档行读取；有 filter 返回文档行号 ≥ start
-   *   的前 count 条命中行（引擎 query_page 为行号锚点语义——2026-11-28 实测
-   *   钉死，序号式分页引擎不支持；契约随实测调整为行号锚点，见 spec）。
-   * - 反向（end）：排他终点行号（1 基），返回行集内文档行号小于终点行的行中
-   *   自终点向前计数的 count 行，页内升序。有 filter 走引擎 query_page_backward
-   *   （0 基排他终点 = end - 1）；无 filter 的行集为连续文档行，经正向 page
-   *   窗口换算完成，不加引擎调用。
+   * 分页读行（design D7；行号为 0 基对外行号）：
+   * - 正向（start）：无 filter 自文档读取；有 filter 返回文档行号 ≥ start 换算
+   *   后的文档行号的前 count 条命中行（引擎 query_page 为行号锚点语义——2026-11-28
+   *   实测钉死，序号式分页引擎不支持；契约随实测调整为行号锚点，见 spec）。
+   * - 反向（end）：排他终点行号（0 基对外行号），返回行集内对外行号小于终点行的
+   *   行中自终点向前计数的 count 行，页内升序；end 为 0 时无可用行，返回空页。
+   *   有 filter 走引擎 query_page_backward（排他终点换算为文档行号）；无 filter 的
+   *   行集为连续文档行，经正向 page 窗口换算完成，不加引擎调用。
    * - 行记录附 marked 标记状态（design D5）：文档无恢复标记时整体标注 false
    *   （零引擎调用）；有标记时按行跨度经 mark_bits 分块读取——引擎单次
    *   count 上限 4096（同 core 分页上限），过滤命中跨度可远超，必须分块。
@@ -1014,23 +1068,37 @@ export class DocumentManager {
   ): Promise<RowsPage> {
     const started = Date.now();
     const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
+    const numbering = doc.lineNumbering;
+    const lastLine = lastDisplayLine(numbering, doc.rowCount);
 
     const filter = args.filter;
     // 反向取页（end 与 start 互斥在工具层 schema + handle 校验，此处兜底）。
     if (args.end !== undefined) {
-      if (!Number.isInteger(args.end) || args.end < 1) {
-        throw new ToolError(ToolErrorCode.Failed, 'end must be an integer line number >= 1');
+      if (!Number.isInteger(args.end) || args.end < 0) {
+        throw new ToolError(ToolErrorCode.Failed, 'end must be an integer line number >= 0');
+      }
+      if (args.end === 0 || lastLine === null) {
+        // 终点行 0（及空文档）：排他终点之前无任何行，返回空页而非错误。
+        const hitCount = filter === undefined ? null : await this.countHits(doc, filter);
+        return {
+          rows: [],
+          start: args.end,
+          returned: 0,
+          hitCount,
+          elapsedMs: Date.now() - started,
+        };
       }
       if (filter === undefined) {
-        return this.rowsBackwardFull(doc, args.end, args.count, started);
+        return this.rowsBackwardFull(doc, args.end, args.count, started, lastLine);
       }
       return this.rowsBackwardFiltered(doc, args.end, args.count, filter, started);
     }
 
     if (filter === undefined) {
-      const total = doc.rowCount;
+      // 对外行号总数 = 末条对外行号 + 1（跳过行占号）
+      const total = lastLine === null ? 0 : lastLine + 1;
       const base = this.resolveStart(args.start, total);
-      const engineStart = base - 1; // 引擎 0 基
+      const engineStart = toDocumentRow(numbering, base);
       const decoded = await this.engine
         .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: engineStart, count: args.count })
         .catch((error: unknown) => {
@@ -1054,7 +1122,7 @@ export class DocumentManager {
     try {
       const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
       const base = this.resolveStart(args.start, hitCount);
-      const anchor = base - 1; // 引擎行号锚点：docRow ≥ anchor
+      const anchor = toDocumentRow(numbering, base); // 引擎行号锚点：docRow ≥ anchor
       const decoded = await this.engine
         .call<Array<Record<string, unknown>>>('queryPage', {
           querySlot,
@@ -1077,19 +1145,42 @@ export class DocumentManager {
     }
   }
 
-  /** 反向取页·全量行：行集为 [1, min(end-1, 总行数)) 的连续文档行，正向 page 窗口换算。 */
+  /** 命中总数（反向取页空页分支用，与 filter 查询同口径）。 */
+  private async countHits(doc: ResidentDoc, filter: Record<string, unknown>): Promise<number> {
+    const querySlot = await this.engine
+      .call<number>('openQuery', { slot: doc.slot, filterJson: JSON.stringify(filter) })
+      .catch((error: unknown) => {
+        throw normalizeEngineError(error);
+      });
+    try {
+      return await this.engine.call<number>('queryRowCount', { querySlot });
+    } finally {
+      await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 反向取页·全量行：窗口对外行号为 [0, min(end-1, 末条对外行号)] 的连续记录，
+   * 换算为文档行号区间后经正向 page 读取（跳过行不占记录位）。
+   */
   private async rowsBackwardFull(
     doc: ResidentDoc,
     end: number,
     count: number,
     started: number,
+    lastLine: number,
   ): Promise<RowsPage> {
-    const lastLine = Math.min(end - 1, doc.rowCount); // 期望窗口的末行（1 基）；终点越界截到文档末行
-    const wanted = Math.min(count, lastLine);
+    const windowLast = Math.min(end - 1, lastLine); // 窗口末个对外行号；终点越界截到末条
+    if (windowLast < 0) {
+      return { rows: [], start: end, returned: 0, hitCount: null, elapsedMs: Date.now() - started };
+    }
+    // 窗口内记录数 = 对外行号 < windowLast+1 的记录数（即其文档行号排他终点）
+    const docEnd = toDocumentRow(doc.lineNumbering, windowLast + 1);
+    const wanted = Math.min(count, docEnd);
     if (wanted <= 0) {
       return { rows: [], start: end, returned: 0, hitCount: null, elapsedMs: Date.now() - started };
     }
-    const start0 = lastLine - wanted; // 0 基窗口起点，不越文档边界
+    const start0 = docEnd - wanted; // 0 基文档行窗口起点，不越文档边界
     const decoded = await this.engine
       .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start0, count: wanted })
       .catch((error: unknown) => {
@@ -1098,14 +1189,14 @@ export class DocumentManager {
     const rows = await this.decorateMarked(doc, decoded);
     return {
       rows,
-      start: decoded.length > 0 ? start0 + 1 : end,
+      start: decoded.length > 0 ? toDisplayLine(doc.lineNumbering, start0) : end,
       returned: decoded.length,
       hitCount: null,
       elapsedMs: Date.now() - started,
     };
   }
 
-  /** 反向取页·过滤命中：引擎 query_page_backward，0 基排他终点 = end - 1。 */
+  /** 反向取页·过滤命中：引擎 query_page_backward，排他终点换算为文档行号。 */
   private async rowsBackwardFiltered(
     doc: ResidentDoc,
     end: number,
@@ -1120,14 +1211,15 @@ export class DocumentManager {
       });
     try {
       const hitCount = await this.engine.call<number>('queryRowCount', { querySlot });
-      if (end <= 1) {
-        // 终点行 1：行集内无文档行号小于 1 的行，返回空页而非错误（spec 口径）。
+      // 记录数（文档行号排他终点）：对外行号 < end 的记录数，且不越文档行数
+      const docEnd = Math.min(toDocumentRow(doc.lineNumbering, end), doc.rowCount);
+      if (docEnd <= 0) {
         return { rows: [], start: end, returned: 0, hitCount, elapsedMs: Date.now() - started };
       }
       const decoded = await this.engine
         .call<Array<Record<string, unknown>>>('queryPageBackward', {
           querySlot,
-          end: end - 1, // docRow < end - 1 ⇔ line < end
+          end: docEnd, // docRow < docEnd ⇔ 对外行号 < end
           count,
         })
         .catch((error: unknown) => {
@@ -1136,10 +1228,10 @@ export class DocumentManager {
       const rows = await this.decorateMarked(doc, decoded);
       const first0 = decoded.length > 0 && typeof decoded[0]?.['engineRow'] === 'number'
         ? (decoded[0] as { engineRow: number })['engineRow']
-        : end - 2;
+        : docEnd - 1;
       return {
         rows,
-        start: decoded.length > 0 ? first0 + 1 : end,
+        start: decoded.length > 0 ? toDisplayLine(doc.lineNumbering, first0) : end,
         returned: decoded.length,
         hitCount,
         elapsedMs: Date.now() - started,
@@ -1159,7 +1251,10 @@ export class DocumentManager {
   ): Promise<Array<Record<string, unknown>>> {
     if (decoded.length === 0) return [];
     if (doc.markedCount === 0) {
-      return decoded.map((row) => ({ ...presentRow(row, doc.format), marked: false }));
+      return decoded.map((row) => ({
+        ...presentRow(row, doc.format, doc.lineNumbering),
+        marked: false,
+      }));
     }
     const engineRows = decoded.map((row) =>
       typeof row['engineRow'] === 'number' ? row['engineRow'] : 0,
@@ -1177,28 +1272,50 @@ export class DocumentManager {
       bits.set(part.subarray(0, Math.min(chunk, part.length)), off);
     }
     return decoded.map((row, i) => ({
-      ...presentRow(row, doc.format),
+      ...presentRow(row, doc.format, doc.lineNumbering),
       marked: (bits[(engineRows[i] ?? first0) - first0] ?? 0) === 1,
     }));
   }
 
-  /** 起始行解析：缺省 1；负数自尾倒数；0 视为参数错误（design D7）。 */
+  /** 起始行解析（0 基对外行号）：缺省 0；负数自尾倒数并收敛到 0。 */
   private resolveStart(start: number | undefined, total: number): number {
-    if (start === undefined) return 1;
-    if (start === 0) {
-      throw new ToolError(ToolErrorCode.Failed, 'start must be a positive line number or a negative tail offset');
-    }
-    if (start > 0) return start;
-    const base = total + start + 1;
-    return Math.max(base, 1);
+    if (start === undefined) return 0;
+    if (start >= 0) return start;
+    const base = total + start;
+    return Math.max(base, 0);
   }
 
   /**
-   * 上下文窗口读取（context 工具 design D3/D4）：以锚点行号取前后窗口，
-   * 区间在文档边界收缩（前界 ≥1、后界 ≤ 总行数），收缩是正常结果非错误。
-   * 窗口合计可达 before+after+1 行；引擎能力标识 `contextWindow` 为 supported
-   * 时一次原语调用，否则按单次页上限分批顺序拼接。两条路径对调用方都是同一次
-   * 读取、一份行序列；旧引擎无需升级。
+   * 单行写入的对外行号 → 文档行号：必须是 ≥0 的整数、不越末条对外行号，
+   * 且必须指向一条记录（空行 / 横幅行没有可标记的记录，报错而非静默落到相邻行）。
+   */
+  private displayRowToDocument(doc: ResidentDoc, row: number | undefined): number {
+    if (row === undefined || !Number.isInteger(row) || row < 0) {
+      throw new ToolError(ToolErrorCode.Failed, 'row must be an integer line number >= 0');
+    }
+    const lastLine = lastDisplayLine(doc.lineNumbering, doc.rowCount);
+    if (lastLine === null || row > lastLine) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `row ${row} is beyond the document (last line: ${lastLine === null ? 'none' : lastLine})`,
+      );
+    }
+    if (isSkippedLine(doc.lineNumbering, row)) {
+      throw new ToolError(
+        ToolErrorCode.Failed,
+        `row ${row} does not correspond to a log record (blank or banner line)`,
+      );
+    }
+    return toDocumentRow(doc.lineNumbering, row);
+  }
+
+  /**
+   * 上下文窗口读取（context 工具 design D3/D4；行号为 0 基对外行号）：
+   * 以锚点行号取前后窗口，区间在文档边界收缩（前界 ≥0、后界 ≤ 末条对外行号），
+   * 收缩是正常结果非错误。锚点允许落在不含记录的行（空行）上，窗口按对外行号
+   * 区间取记录，可能为空序列。窗口区间先换算为文档行号区间：引擎能力标识
+   * `contextWindow` 为 supported 时一次原语调用（等价的连续记录窗口），否则按
+   * 单次页上限分批顺序拼接。两条路径对调用方都是同一次读取、一份行序列。
    */
   async window(
     args: { anchor: number; before: number; after: number },
@@ -1213,9 +1330,9 @@ export class DocumentManager {
     elapsedMs: number;
   }> {
     const started = Date.now();
-    // 校验在此兜底（工具层 schema 为主）：锚点必须 ≥1 的整数，前后窗非负整数。
-    if (!Number.isInteger(args.anchor) || args.anchor < 1) {
-      throw new ToolError(ToolErrorCode.Failed, 'anchor must be an integer line number >= 1');
+    // 校验在此兜底（工具层 schema 为主）：锚点必须 ≥0 的整数，前后窗非负整数。
+    if (!Number.isInteger(args.anchor) || args.anchor < 0) {
+      throw new ToolError(ToolErrorCode.Failed, 'anchor must be an integer line number >= 0');
     }
     if (!Number.isInteger(args.before) || args.before < 0) {
       throw new ToolError(ToolErrorCode.Failed, 'before must be a non-negative integer');
@@ -1225,43 +1342,51 @@ export class DocumentManager {
     }
 
     const doc = await this.ensureFresh(this.resolveResident(docId), ctx);
-    const total = doc.rowCount;
-    if (args.anchor > total) {
+    const numbering = doc.lineNumbering;
+    const lastLine = lastDisplayLine(numbering, doc.rowCount);
+    const upper = lastLine ?? 0;
+    if (args.anchor > upper) {
       throw new ToolError(
         ToolErrorCode.Failed,
-        `anchor line ${args.anchor} is beyond the document (total rows: ${total})`,
+        `anchor line ${args.anchor} is beyond the document (last line: ${lastLine === null ? 'none' : upper})`,
       );
     }
 
-    const windowStart = Math.max(1, args.anchor - args.before);
-    const windowEnd = Math.min(total, args.anchor + args.after);
+    const windowStart = Math.max(0, args.anchor - args.before);
+    const windowEnd = Math.min(upper, args.anchor + args.after);
+    // 窗口区间 → 文档行号区间（[docStart, docEnd)）；窗口内全是跳过行时为空
+    const docStart = toDocumentRow(numbering, windowStart);
+    const docEnd = Math.min(toDocumentRow(numbering, windowEnd + 1), doc.rowCount);
+    const wanted = docEnd - docStart;
     const rows: Array<Record<string, unknown>> = [];
-    // 能力标识为准：支持时一次原语调用；不支持或无法确认时按单次页上限分批拼接。
-    const capability = await this.engine.call<'supported' | 'unsupported' | 'unknown'>(
-      'contextWindowCapability',
-    );
-    if (capability === 'supported') {
-      const decoded = await this.engine
-        .call<Array<Record<string, unknown>>>('context', {
-          slot: doc.slot,
-          anchor: args.anchor - 1,
-          before: args.before,
-          after: args.after,
-        })
-        .catch((error: unknown) => {
-          throw normalizeEngineError(error);
-        });
-      rows.push(...decoded.map((row) => presentRow(row, doc.format)));
-    } else {
-      // 引擎 page 为 0 基起点；按服务端单次页上限分批（上限口径与 rows 一致）。
-      for (let start = windowStart; start <= windowEnd; start += MAX_PAGE_ROWS) {
-        const batchRows = Math.min(MAX_PAGE_ROWS, windowEnd - start + 1);
+    if (wanted > 0) {
+      // 能力标识为准：支持时一次原语调用；不支持或无法确认时按单次页上限分批拼接。
+      const capability = await this.engine.call<'supported' | 'unsupported' | 'unknown'>(
+        'contextWindowCapability',
+      );
+      if (capability === 'supported') {
         const decoded = await this.engine
-          .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start: start - 1, count: batchRows })
+          .call<Array<Record<string, unknown>>>('context', {
+            slot: doc.slot,
+            anchor: docStart,
+            before: 0,
+            after: wanted - 1,
+          })
           .catch((error: unknown) => {
             throw normalizeEngineError(error);
           });
-        rows.push(...decoded.map((row) => presentRow(row, doc.format)));
+        rows.push(...decoded.map((row) => presentRow(row, doc.format, numbering)));
+      } else {
+        // 引擎 page 为 0 基起点；按服务端单次页上限分批（上限口径与 rows 一致）。
+        for (let start = docStart; start < docEnd; start += MAX_PAGE_ROWS) {
+          const batchRows = Math.min(MAX_PAGE_ROWS, docEnd - start);
+          const decoded = await this.engine
+            .call<Array<Record<string, unknown>>>('page', { slot: doc.slot, start, count: batchRows })
+            .catch((error: unknown) => {
+              throw normalizeEngineError(error);
+            });
+          rows.push(...decoded.map((row) => presentRow(row, doc.format, numbering)));
+        }
       }
     }
     return {
@@ -1545,7 +1670,14 @@ export class DocumentManager {
         .catch((error: unknown) => {
           throw normalizeEngineError(error);
         });
-      return presentCrashes(raw, args.kind, args.limit, hitCount, Date.now() - started);
+      return presentCrashes(
+        raw,
+        args.kind,
+        args.limit,
+        hitCount,
+        Date.now() - started,
+        (docRow) => toDisplayLine(doc.lineNumbering, docRow),
+      );
     } finally {
       await this.engine.call('freeQuery', { querySlot }).catch(() => undefined);
     }
@@ -1577,7 +1709,8 @@ export function descriptorColumns(descriptor: Record<string, unknown>): Array<Re
 }
 
 /**
- * 引擎行记录 → 对外行记录（design D12）：行号 1 基；按源格式给形状。
+ * 引擎行记录 → 对外行记录（design D12）：行号按对外行号口径换算（文本源 0 基物理
+ * 行号，无物理行源 0 基文档行号）；按源格式给形状。
  *
  * - logcat：保持既有形状（line / level / pid / tid / tag / text + 崩溃字段）。
  * - DLT：列池十二列语义——省略 pid / tid / tag，平铺八个 DLT 字段
@@ -1587,10 +1720,14 @@ export function descriptorColumns(descriptor: Record<string, unknown>): Array<Re
 export function presentRow(
   row: Record<string, unknown>,
   format: string,
+  numbering: LineNumbering = DOCUMENT_NUMBERING,
 ): Record<string, unknown> {
   const isDlt = format.toLowerCase() === 'dlt';
   const presented: Record<string, unknown> = {
-    line: typeof row['engineRow'] === 'number' ? row['engineRow'] + 1 : null,
+    line:
+      typeof row['engineRow'] === 'number'
+        ? toDisplayLine(numbering, row['engineRow'])
+        : null,
     level: row['level'],
   };
   if (isDlt) {
@@ -1622,6 +1759,38 @@ export function presentRow(
     presented['pkg'] = row['pkg'];
   }
   return presented;
+}
+
+/**
+ * 两侧各一次分页查询的命中中选距锚点最近者：按对外行号差比较，等距取较小行号。
+ * 返回选中的文档行号；两侧皆空为 null。
+ */
+function nearestByDisplayLine(
+  numbering: LineNumbering,
+  anchorLine: number,
+  pages: Array<Array<Record<string, unknown>>>,
+): number | null {
+  let bestDoc: number | null = null;
+  let bestLine = 0;
+  let bestDistance = 0;
+  for (const page of pages) {
+    for (const row of page) {
+      const docRow = row['engineRow'];
+      if (typeof docRow !== 'number') continue;
+      const line = toDisplayLine(numbering, docRow);
+      const distance = Math.abs(line - anchorLine);
+      if (
+        bestDoc === null ||
+        distance < bestDistance ||
+        (distance === bestDistance && line < bestLine)
+      ) {
+        bestDoc = docRow;
+        bestLine = line;
+        bestDistance = distance;
+      }
+    }
+  }
+  return bestDoc;
 }
 
 /** node:fs 的 Stats 类型最小面（避免整个类型的结构化克隆问题）。 */

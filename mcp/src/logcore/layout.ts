@@ -22,7 +22,7 @@ const FLAG_TM = 0x08;
 
 /** 解码出的单行记录：引擎列字段 + 该行原始文本。 */
 export interface DecodedRow {
-  /** 文档行号（引擎 0 基原值；对外 1 基换算由调用方收口）。 */
+  /** 文档行号（引擎 0 基原值；对外行号换算由文档管理层收口）。 */
   engineRow: number;
   level: number;
   pid: number;

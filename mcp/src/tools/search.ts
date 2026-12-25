@@ -8,8 +8,8 @@ import type { ToolContext } from '../tool-context.js';
 
 export const searchOutputSchema = z.object({
   count: z.number().int().nonnegative(),
-  /** 定位行号（1 基）；仅 resolve 模式提供，无定位结果时为 null。 */
-  row: z.union([z.null(), z.number().int().positive()]).optional(),
+  /** 定位行号（0 基对外行号）；仅 resolve 模式提供，无定位结果时为 null。 */
+  row: z.union([z.null(), z.number().int().nonnegative()]).optional(),
   scannedRows: z.number().int().nonnegative(),
   elapsedMs: z.number().nonnegative(),
 });
@@ -43,11 +43,12 @@ export const searchInputSchema = z
       '匹配条件：按列分键的对象，形状与引擎过滤 JSON 一致（如 {"msg":{"values":["ANR"],"mode":"substring"}}），原样透传引擎；至少需含一个有效条件（任一列条件非空、timeRange 至少一端非空或 markedOnly 为 true），空条件被拒绝',
     ),
     /**
-     * 定位锚点行号（1 基整数，仅 resolve 模式使用）：返回结果集中距该行最近的
-     * 结果行（距离平局取行号较小者；锚点小于首结果或缺省时取首个，大于末结果
-     * 时取末个）。整数锚点不因取值（含负数与越界）被拒绝；非整数拒绝。
+     * 定位锚点行号（0 基对外行号整数，仅 resolve 模式使用）：返回结果集中距该行
+     * 最近的结果行，距离按对外行号差计算（平局取行号较小者；锚点小于首结果或
+     * 缺省时取首个，大于末结果时取末个）。整数锚点不因取值（含负数与越界）
+     * 被拒绝；非整数拒绝。
      */
-    anchor: z.number().int().optional().describe('定位锚点行号（1 基整数，仅 resolve 模式使用）'),
+    anchor: z.number().int().optional().describe('定位锚点行号（0 基整数，仅 resolve 模式使用；距离按对外行号差计算）'),
   })
   .strict();
 
@@ -107,8 +108,11 @@ export const searchToolDescription =
   'selects every row, while a "timeRange" with at least one non-empty endpoint is a valid ' +
   'condition on its own. Invalid regexes are ' +
   'rejected by the engine and surfaced as errors. Modes: "count" (default shape) returns ' +
-  'the total hit count — no row text; "resolve" returns "row" (1-based line number of ' +
-  'the hit nearest to "anchor" — ties resolve to the smaller line number; below the ' +
+  'the total hit count — no row text; "resolve" returns "row" (0-based physical line ' +
+  'number for text sources — the editor line number minus one — and 0-based document row ' +
+  'number for sources without physical lines) of the hit nearest to "anchor" — distance is ' +
+  'measured on external line numbers, ' +
+  'so skipped blank/banner lines count; ties resolve to the smaller line number; below the ' +
   'first hit or without "anchor" the first hit is returned, beyond the last hit the ' +
   'last one; empty result sets return "row": null) plus "count", still without row ' +
   'text. Use "resolve" to locate where a hit set resumes around an anchor, then page ' +

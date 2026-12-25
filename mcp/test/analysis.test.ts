@@ -341,11 +341,11 @@ describe('崩溃清单与分组计数（引擎端到端）', () => {
 
       const items = content['crashes'] as Array<Record<string, unknown>>;
       assert.equal(items.length, 2);
-      assert.equal(items[0]?.['line'], 2, 'Java 崩溃头在第 2 行（1 基）');
+      assert.equal(items[0]?.['line'], 1, 'Java 崩溃头在物理第 2 行 → 对外行号 1（0 基）');
       assert.equal(items[0]?.['crash'], 'java');
       assert.equal(items[0]?.['pkg'], 'com.example.app');
       assert.equal(items[0]?.['exception'], 'java.lang.RuntimeException');
-      assert.equal(items[1]?.['line'], 6, 'ANR 崩溃头在第 6 行（1 基）');
+      assert.equal(items[1]?.['line'], 5, 'ANR 崩溃头在物理第 6 行 → 对外行号 5（0 基）');
       assert.equal(items[1]?.['crash'], 'anr');
       assert.equal(items[1]?.['pkg'], 'com.example.anr');
       assert.ok(!('exception' in (items[1] ?? {})), '缺失异常类型不应以空值占位');

@@ -44,6 +44,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     EngineCapabilities? _capabilities;
     string? _descriptorEncoding;
     string? _descriptorChannel;
+    /// <summary>当前文档的对外行号口径（# 列、详情标题与上下文行号按它换算）。</summary>
+    LogcoreLineNumbering _lineNumbering = LogcoreLineNumbering.Document;
     bool _proxyLoad;
     CaptureController? _capture;
     LivePageProvider? _liveProvider;
@@ -148,6 +150,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         get => _provider;
         private set { _provider = value; Raise(); }
+    }
+
+    /// <summary>
+    /// 当前文档的对外行号口径（descriptor.lineNumbering）：文本源为 0 基物理行号，
+    /// 无物理行源与未打开文档为 0 基文档行号（换算恒等）。
+    /// </summary>
+    public LogcoreLineNumbering LineNumbering
+    {
+        get => _lineNumbering;
+        private set { _lineNumbering = value; Raise(); }
     }
 
     /// <summary>文档记录行数（状态栏「共 N 行」；装载完成文案同源）。</summary>
@@ -523,6 +535,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public bool OpenWithEncodingEnabled => OpenEnabled && Capabilities.EncodingOverride == CapabilitySupport.Supported;
 
     /// <summary>
+    /// 「完整记录」窗口标题（spec 查看完整记录）：行号与 `#` 列同口径（文本源为 0 基物理行号）。
+    /// </summary>
+    public string DetailTitleFor(LogcorePageRow record) =>
+        string.Format(_loc["Detail.Title"], LineNumbering.ToDisplay(record.Ord));
+
+    /// <summary>
     /// 详情窗口上下文读取器（spec 记录上下文窗口）：仅文档已装载且不在采集 / 装载中、
     /// 引擎明确支持上下文窗口时可用；否则返回 null，窗口显示本地化不可用说明。
     /// </summary>
@@ -533,7 +551,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             return null;
         }
         var source = _source;
-        return source is null ? null : new RecordContextReader(source);
+        return source is null ? null : new RecordContextReader(source, LineNumbering);
     }
 
     /// <summary>进程级能力探测：dll 缺失或探测异常按未知降级，不阻断（design D1）。</summary>
@@ -1107,6 +1125,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 _descriptorEncoding = outcome.Descriptor.Encoding;
                 SetChannel(outcome.Descriptor.Channel);
                 ApplyColumnSet(outcome.Descriptor);
+                LineNumbering = outcome.Descriptor.LineNumbering;
                 _decodeWarnings = outcome.Descriptor.Warnings;
                 TotalRows = rows;
                 if (rows > 0)
@@ -2309,6 +2328,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _captureFilePath = outcome.CapturePath;
         _openedFilePath = null;
         _captureDeviceLost = false;
+        // 提升后成为文件源：行号口径改取提升后文档（采集文件中无空行 / 横幅行时数值不变）
+        ApplyPromotedLineNumbering(source);
         _liveProvider?.UpdateTotalRows(outcome.Rows);
         TotalRows = outcome.Rows;
         ViewRowCount = outcome.Rows;
@@ -2318,6 +2339,23 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _capture = null;
         SetCaptureState(CaptureState.Promoted);
         SetStatus("Status.CapturePromoted", SelectedDevice?.Display ?? "", outcome.Rows);
+    }
+
+    /// <summary>
+    /// 提升为文件源后的行号口径（design §2.7）：取提升后文档描述；描述不可读时保守回退
+    /// 文档行号，不影响已提升内容的可用性。
+    /// </summary>
+    void ApplyPromotedLineNumbering(LogcoreSource source)
+    {
+        try
+        {
+            LineNumbering = source.GetDescriptor().LineNumbering;
+        }
+        catch (Exception e)
+        {
+            StartupLog.Write("WARN", $"提升后行号口径读取失败，按文档行号呈现：{e.Message}");
+            LineNumbering = LogcoreLineNumbering.Document;
+        }
     }
 
     void FinishStopEmpty(CaptureController controller)
@@ -2878,6 +2916,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     /// <summary>状态栏编码段测试接缝：直设回执线格式值与装载完成态（design D7）。</summary>
     internal void SetDescriptorEncodingForTest(string? wire) => _descriptorEncoding = wire;
 
+    /// <summary>测试 seam：直接落定行号口径（模拟提升为文件源后的描述读取结果）。</summary>
+    internal void SetLineNumberingForTest(LogcoreLineNumbering numbering) => LineNumbering = numbering;
+
     internal void SetDescriptorChannelForTest(string? channel) => SetChannel(channel);
 
     /// <summary>测试 seam：设置状态栏消息键（模拟采集启动 / 刷新设定的消息，静默回落恢复断言）。</summary>
@@ -2937,6 +2978,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _openedFilePath = null;
         _openedEntry = null;
         _descriptorEncoding = null;
+        // 未打开文档：行号口径回到文档行号（换算恒等）
+        LineNumbering = LogcoreLineNumbering.Document;
         SetChannel(null);
         _proxyLoad = false;
         _liveProvider = null;

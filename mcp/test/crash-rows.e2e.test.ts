@@ -43,10 +43,10 @@ const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e r
 
 // ── 夹具 ──
 
-/** 崩溃头所在行号（1 基）：引擎把崩溃类别挂在崩溃头行上。 */
-const CRASH_HEAD_LINE = 2;
-/** 普通行号（1 基）：断言其不携带任何崩溃字段。 */
-const PLAIN_LINE = 1;
+/** 崩溃头所在行号（0 基对外行号）：引擎把崩溃类别挂在崩溃头行上。 */
+const CRASH_HEAD_LINE = 1;
+/** 普通行号（0 基对外行号）：断言其不携带任何崩溃字段。 */
+const PLAIN_LINE = 0;
 
 const FIXTURE_LINES = [
   '12-01 09:00:00.001  1201  1201 I ExampleApp: onCreate savedInstanceState=null',

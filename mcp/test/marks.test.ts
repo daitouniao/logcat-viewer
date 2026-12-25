@@ -50,8 +50,13 @@ const dllGate = DLL_PATH === null ? { skip: 'logcore.dll not found; engine e2e r
 // ── 夹具 ──
 
 const FIXTURE_ROW_COUNT = 40;
-/** 命中 "ANR" 的行号（1 基）。 */
+/** 命中 "ANR" 的行号（1 基序号，夹具生成用）。 */
 const ANR_LINES = [5, 12, 19, 26, 33, 37];
+/** 同一批命中的对外行号（0 基物理行号 = 序号 − 1）。 */
+const ANR_LINE_NUMBERS = ANR_LINES.map((seq) => seq - 1);
+/** 导航夹具预置标记行（1 基序号）与对应的对外行号。 */
+const MARKED_LINES = [3, 8, 21, 37];
+const MARKED_LINE_NUMBERS = MARKED_LINES.map((seq) => seq - 1);
 
 function logLine(n: number): string {
   const seq = n;
@@ -165,17 +170,16 @@ describe('marks tool contract', () => {
     }
   });
 
-  it('mark / unmark 缺 row、row 为 0、负数或非整数返回 TOOL_FAILED（先于引擎触碰）', async () => {
+  it('mark / unmark 缺 row、row 为负数或非整数返回 TOOL_FAILED（先于引擎触碰）', async () => {
     const server = startServer({});
     try {
       await initialize(server, 1);
       const missing = await callTool(server, 2, 'marks', { action: 'mark' });
       assertFailure(missing, 'TOOL_FAILED');
-      const zero = await callTool(server, 3, 'marks', { action: 'mark', row: 0 });
-      assertFailure(zero, 'TOOL_FAILED');
-      const negative = await callTool(server, 4, 'marks', { action: 'unmark', row: -3 });
+      // 0 已合法（0 基对外行号），负数仍被拒绝
+      const negative = await callTool(server, 3, 'marks', { action: 'unmark', row: -3 });
       assertFailure(negative, 'TOOL_FAILED');
-      const fractional = await callTool(server, 5, 'marks', { action: 'mark', row: 2.5 });
+      const fractional = await callTool(server, 4, 'marks', { action: 'mark', row: 2.5 });
       assertFailure(fractional, 'TOOL_FAILED');
     } finally {
       server.kill();
@@ -402,17 +406,20 @@ describe('marks write e2e', () => {
       assert.equal(openedDoc?.markedCount, 0, '无侧车时打开标记数为 0');
 
       const beforeStat = statSync(writePath);
-      const marked = assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 10 }));
+      const marked = assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 9 }));
       assert.equal(marked.markedCount, 1, '标记后当前标记总数为 1');
       assert.equal(marked.row, null, '写入动作不携带导航行号');
-      const again = assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 10 }));
+      const again = assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 9 }));
       assert.equal(again.markedCount, 1, '重复标记幂等，标记总数不变');
 
       const afterStat = statSync(writePath);
       assert.equal(afterStat.size, beforeStat.size, '标记写入不改动日志文件大小');
       assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, '标记写入不改动日志文件修改时间');
 
-      const invalidRow = assertFailure(await callTool(server, 5, 'marks', { action: 'mark', row: 0 }), 'TOOL_FAILED');
+      const invalidRow = assertFailure(
+        await callTool(server, 5, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT }),
+        'TOOL_FAILED',
+      );
       assert.match(invalidRow.message, /row/i, '行号非法的错误描述须指明出错的行号字段');
       const outOfRange = assertFailure(
         await callTool(server, 6, 'marks', { action: 'mark', row: FIXTURE_ROW_COUNT + 1 }),
@@ -423,15 +430,15 @@ describe('marks write e2e', () => {
 
       // 会话内标记对查询即时可见。
       const rows = assertSuccess(await callTool(server, 7, 'rows', { filter: { markedOnly: true } }));
-      assert.deepEqual((rows.rows as Array<{ line: number }>).map((r) => r.line), [10]);
+      assert.deepEqual((rows.rows as Array<{ line: number }>).map((r) => r.line), [9]);
       const counted = assertSuccess(
         await callTool(server, 8, 'search', { mode: 'count', query: { markedOnly: true } }),
       );
       assert.equal(counted.count, 1);
 
-      const unmarked = assertSuccess(await callTool(server, 9, 'marks', { action: 'unmark', row: 10 }));
+      const unmarked = assertSuccess(await callTool(server, 9, 'marks', { action: 'unmark', row: 9 }));
       assert.equal(unmarked.markedCount, 0, '取消标记后总数归零');
-      const unmarkAgain = assertSuccess(await callTool(server, 10, 'marks', { action: 'unmark', row: 10 }));
+      const unmarkAgain = assertSuccess(await callTool(server, 10, 'marks', { action: 'unmark', row: 9 }));
       assert.equal(unmarkAgain.markedCount, 0, '取消未标记行幂等');
 
       const cleared = assertSuccess(await callTool(server, 11, 'marks', { action: 'clear' }));
@@ -470,52 +477,52 @@ describe('marks batch e2e', () => {
       assertSuccess(await callTool(server, 2, 'list', { path: path_ }));
 
       const batch = assertSuccess(
-        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
+        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 4, to: 7 } }),
       );
       assert.equal(batch.written, 4, '区间含两端端点，written 为实际变更行数');
       assert.equal(batch.markedCount, 4);
 
       const again = assertSuccess(
-        await callTool(server, 4, 'marks', { action: 'mark', range: { from: 5, to: 8 } }),
+        await callTool(server, 4, 'marks', { action: 'mark', range: { from: 4, to: 7 } }),
       );
       assert.equal(again.written, 0, '重复批量标记幂等，变更行数为 0');
       assert.equal(again.markedCount, 4, '重复批量标记幂等，总数不变');
 
-      const single = assertSuccess(await callTool(server, 5, 'marks', { action: 'mark', row: 20 }));
+      const single = assertSuccess(await callTool(server, 5, 'marks', { action: 'mark', row: 19 }));
       assert.equal(single.written, 1, '单行写入 written 为 1');
       assert.equal(single.markedCount, 5);
 
       const singleAgain = assertSuccess(
-        await callTool(server, 51, 'marks', { action: 'mark', row: 20 }),
+        await callTool(server, 51, 'marks', { action: 'mark', row: 19 }),
       );
       assert.equal(singleAgain.written, 0, '重复标记已标记行，变更行数为 0');
       assert.equal(singleAgain.markedCount, 5, '重复标记已标记行，总数不变');
 
       const partialRange = assertSuccess(
-        await callTool(server, 52, 'marks', { action: 'mark', range: { from: 7, to: 10 } }),
+        await callTool(server, 52, 'marks', { action: 'mark', range: { from: 6, to: 9 } }),
       );
       assert.equal(partialRange.written, 2, '区间内部分行已标记时只计新增');
       assert.equal(partialRange.markedCount, 7);
 
       const partialUnmark = assertSuccess(
-        await callTool(server, 53, 'marks', { action: 'unmark', range: { from: 9, to: 10 } }),
+        await callTool(server, 53, 'marks', { action: 'unmark', range: { from: 8, to: 9 } }),
       );
       assert.equal(partialUnmark.written, 2, '区间内部分行未标记时只计移除');
       assert.equal(partialUnmark.markedCount, 5);
 
       const reversed = assertFailure(
-        await callTool(server, 6, 'marks', { action: 'mark', range: { from: 8, to: 5 } }),
+        await callTool(server, 6, 'marks', { action: 'mark', range: { from: 7, to: 4 } }),
         'TOOL_FAILED',
       );
       assert.match(reversed.message, /range/i);
       const outOfDoc = assertFailure(
-        await callTool(server, 7, 'marks', { action: 'unmark', range: { from: 1, to: FIXTURE_ROW_COUNT + 1 } }),
+        await callTool(server, 7, 'marks', { action: 'unmark', range: { from: 0, to: FIXTURE_ROW_COUNT } }),
         'TOOL_FAILED',
       );
-      assert.match(outOfDoc.message, /row count|range/i);
+      assert.match(outOfDoc.message, /last line|row count|range/i);
 
       const list = assertSuccess(await callTool(server, 8, 'marks', { action: 'listMarks' }));
-      assert.deepEqual(list.rows, [5, 6, 7, 8, 20], '清单按行号升序返回');
+      assert.deepEqual(list.rows, [4, 5, 6, 7, 19], '清单按行号升序返回');
     } finally {
       server.kill();
     }
@@ -550,7 +557,7 @@ describe('marks batch e2e', () => {
       assert.equal(again.markedCount, ANR_LINES.length, '标记总数不变');
 
       const unmarkOne = assertSuccess(
-        await callTool(server, 41, 'marks', { action: 'unmark', row: ANR_LINES[0] }),
+        await callTool(server, 41, 'marks', { action: 'unmark', row: ANR_LINE_NUMBERS[0] }),
       );
       assert.equal(unmarkOne.written, 1, '取消单行标记 written 为 1');
       const partial = assertSuccess(
@@ -563,7 +570,7 @@ describe('marks batch e2e', () => {
       assert.equal(partial.markedCount, ANR_LINES.length);
 
       const list = assertSuccess(await callTool(server, 5, 'marks', { action: 'listMarks' }));
-      assert.deepEqual(list.rows, ANR_LINES, '清单与条件命中集一致（升序）');
+      assert.deepEqual(list.rows, ANR_LINE_NUMBERS, '清单与条件命中集一致（升序）');
       const meta = assertSuccess(await callTool(server, 6, 'list', {}));
       const metaDoc = (meta.docs as Array<{ docId: string; markedCount: number }>)[0];
       assert.equal(metaDoc?.markedCount, list.markedCount, '清单与元信息总数一致');
@@ -601,7 +608,7 @@ describe('marks batch e2e', () => {
       assertSuccess(await callTool(server, 2, 'list', { path: capPath }));
 
       const rejected = assertFailure(
-        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 1, to: CAP_ROW_COUNT } }),
+        await callTool(server, 3, 'marks', { action: 'mark', range: { from: 0, to: CAP_ROW_COUNT - 1 } }),
         'TOOL_FAILED',
       );
       assert.match(rejected.message, /limit/, '超限拒绝须提示上限');
@@ -616,7 +623,7 @@ describe('marks batch e2e', () => {
 });
 
 describe('marks navigation e2e', () => {
-  const RESTORED = [3, 8, 21, 37];
+  const RESTORED = MARKED_LINE_NUMBERS;
 
   it('导航语义：缺省锚点、严格排他、负锚点与越界锚点', dllGate, async () => {
     const server = startServer({
@@ -628,34 +635,34 @@ describe('marks navigation e2e', () => {
       await callTool(server, 2, 'list', { path: navPath });
 
       const first = assertSuccess(await callTool(server, 3, 'marks', { action: 'next' }));
-      assert.equal(first.row, 3, '缺省锚点向前导航取首个标记行');
+      assert.equal(first.row, 2, '缺省锚点向前导航取首个标记行');
       const last = assertSuccess(await callTool(server, 4, 'marks', { action: 'prev' }));
-      assert.equal(last.row, 37, '缺省锚点向后导航取末个标记行');
+      assert.equal(last.row, 36, '缺省锚点向后导航取末个标记行');
 
-      const step = assertSuccess(await callTool(server, 5, 'marks', { action: 'next', anchor: 3 }));
-      assert.equal(step.row, 8, '严格排他：锚点行本身不返回');
-      const back = assertSuccess(await callTool(server, 6, 'marks', { action: 'prev', anchor: 8 }));
-      assert.equal(back.row, 3, '向后导航取小于锚点的最大标记行');
+      const step = assertSuccess(await callTool(server, 5, 'marks', { action: 'next', anchor: 2 }));
+      assert.equal(step.row, 7, '严格排他：锚点行本身不返回');
+      const back = assertSuccess(await callTool(server, 6, 'marks', { action: 'prev', anchor: 7 }));
+      assert.equal(back.row, 2, '向后导航取小于锚点的最大标记行');
 
-      const missNext = assertSuccess(await callTool(server, 7, 'marks', { action: 'next', anchor: 37 }));
+      const missNext = assertSuccess(await callTool(server, 7, 'marks', { action: 'next', anchor: 36 }));
       assert.equal(missNext.row, null, '末标记行之后向前导航返回无结果');
-      const missPrev = assertSuccess(await callTool(server, 8, 'marks', { action: 'prev', anchor: 3 }));
+      const missPrev = assertSuccess(await callTool(server, 8, 'marks', { action: 'prev', anchor: 2 }));
       assert.equal(missPrev.row, null, '首标记行之前向后导航返回无结果');
 
       const negAnchor = assertSuccess(await callTool(server, 9, 'marks', { action: 'next', anchor: -5 }));
-      assert.equal(negAnchor.row, 3, '负数整数锚点不被拒绝，按语义取首个');
+      assert.equal(negAnchor.row, 2, '负数整数锚点不被拒绝，按语义取首个');
       const beyond = assertSuccess(await callTool(server, 10, 'marks', { action: 'next', anchor: 100 }));
       assert.equal(beyond.row, null, '越界锚点按语义返回无结果');
       const beyondPrev = assertSuccess(await callTool(server, 11, 'marks', { action: 'prev', anchor: 100 }));
-      assert.equal(beyondPrev.row, 37, '越界锚点向后导航取末个标记行');
+      assert.equal(beyondPrev.row, 36, '越界锚点向后导航取末个标记行');
 
       assertFailure(await callTool(server, 12, 'marks', { action: 'next', anchor: 1.5 }), 'TOOL_FAILED');
 
       // 导航基于当前标记集：会话内新标记立即参与导航。
-      const marked = assertSuccess(await callTool(server, 13, 'marks', { action: 'mark', row: 10 }));
+      const marked = assertSuccess(await callTool(server, 13, 'marks', { action: 'mark', row: 9 }));
       assert.equal(marked.markedCount, RESTORED.length + 1, '写入结果返回当前标记总数');
-      const across = assertSuccess(await callTool(server, 14, 'marks', { action: 'next', anchor: 8 }));
-      assert.equal(across.row, 10, '导航反映会话内标记变更');
+      const across = assertSuccess(await callTool(server, 14, 'marks', { action: 'next', anchor: 7 }));
+      assert.equal(across.row, 9, '导航反映会话内标记变更');
       const counted = assertSuccess(
         await callTool(server, 15, 'search', { mode: 'count', query: { markedOnly: true } }),
       );
@@ -683,34 +690,34 @@ describe('search resolve e2e', () => {
       const query = { msg: { values: ['ANR'], mode: 'substring' } };
 
       const first = assertSuccess(await callTool(server, 3, 'search', { mode: 'resolve', query }));
-      assert.equal(first.row, ANR_LINES[0], '缺省锚点返回首个结果行');
-      assert.equal(first.count, ANR_LINES.length, 'resolve 结果携带命中总数');
+      assert.equal(first.row, ANR_LINE_NUMBERS[0], '缺省锚点返回首个结果行');
+      assert.equal(first.count, ANR_LINE_NUMBERS.length, 'resolve 结果携带命中总数');
       assert.ok(!('rows' in first), '定位不返回行文本');
 
       const nearest = assertSuccess(
-        await callTool(server, 4, 'search', { mode: 'resolve', query, anchor: 9 }),
+        await callTool(server, 4, 'search', { mode: 'resolve', query, anchor: 8 }),
       );
-      assert.equal(nearest.row, 12, '锚点居间取距离最近者（9 距 12 为 3，距 5 为 4）');
+      assert.equal(nearest.row, 11, '锚点居间取距离最近者（8 距 11 为 3，距 4 为 4）');
 
       const backward = assertSuccess(
-        await callTool(server, 5, 'search', { mode: 'resolve', query, anchor: 6 }),
+        await callTool(server, 5, 'search', { mode: 'resolve', query, anchor: 5 }),
       );
-      assert.equal(backward.row, 5, '锚点居间取距离最近者（6 距 5 为 1，距 12 为 6）');
+      assert.equal(backward.row, 4, '锚点居间取距离最近者（5 距 4 为 1，距 11 为 6）');
 
       const tie = assertSuccess(
-        await callTool(server, 6, 'search', { mode: 'resolve', query, anchor: 35 }),
+        await callTool(server, 6, 'search', { mode: 'resolve', query, anchor: 34 }),
       );
-      assert.equal(tie.row, 33, '距离平局取行号较小者（35 距 33 与 37 均为 2）');
+      assert.equal(tie.row, 32, '距离平局取行号较小者（34 距 32 与 36 均为 2）');
 
       const clampLast = assertSuccess(
         await callTool(server, 7, 'search', { mode: 'resolve', query, anchor: FIXTURE_ROW_COUNT + 10 }),
       );
-      assert.equal(clampLast.row, ANR_LINES[ANR_LINES.length - 1], '锚点大于末结果行取末个');
+      assert.equal(clampLast.row, ANR_LINE_NUMBERS[ANR_LINE_NUMBERS.length - 1], '锚点大于末结果行取末个');
 
       const clampFirst = assertSuccess(
         await callTool(server, 8, 'search', { mode: 'resolve', query, anchor: -5 }),
       );
-      assert.equal(clampFirst.row, ANR_LINES[0], '负数整数锚点不被拒绝，取首个结果行');
+      assert.equal(clampFirst.row, ANR_LINE_NUMBERS[0], '负数整数锚点不被拒绝，取首个结果行');
 
       const empty = assertSuccess(
         await callTool(server, 9, 'search', {
@@ -735,8 +742,8 @@ describe('marks persistence e2e', () => {
     try {
       await initialize(server, 1);
       await callTool(server, 2, 'list', { path: rebuildPath });
-      assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 3 }));
-      assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 8 }));
+      assertSuccess(await callTool(server, 3, 'marks', { action: 'mark', row: 2 }));
+      assertSuccess(await callTool(server, 4, 'marks', { action: 'mark', row: 7 }));
 
       // 落盘为异步尽力而为：轮询等待侧车出现两条目（design Risks 时序口径）。
       const sidecar = sidecarPathFor(rebuildPath, path.join(writeCacheRoot, 'cache'));
@@ -763,7 +770,7 @@ describe('marks persistence e2e', () => {
       );
       assert.equal(counted.count, 2, '重建后标记集以侧车恢复结果为准');
       const nav = assertSuccess(await callTool(server, 7, 'marks', { action: 'next' }));
-      assert.equal(nav.row, 3, '重建后导航基于恢复的标记集');
+      assert.equal(nav.row, 2, '重建后导航基于恢复的标记集');
     } finally {
       server.kill();
     }

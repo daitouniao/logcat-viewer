@@ -128,9 +128,10 @@ export const rgsearchToolDescription =
   'This tool can also be served as the only data tool of a search-only server instance (the ' +
   'log tools are then not registered at all); its arguments, results and errors are identical ' +
   'in either instance. Hit text is the RAW ' +
-  'line content with 1-based PHYSICAL line numbers: lines are never re-mapped to parsed ' +
-  'document rows, no log parsing or folding is applied, and physical line numbers have no ' +
-  'mapping to document row numbers. Regular expressions use Rust regex syntax; a ' +
+  'line content with 0-based PHYSICAL line numbers: lines are never re-mapped to parsed ' +
+  'document rows, no log parsing or folding is applied, and these numbers are the same ' +
+  '0-based numbering the log tools use (identical to the editor line number minus one). ' +
+  'Regular expressions use Rust regex syntax; a ' +
   'syntactically invalid pattern is rejected with TOOL_FAILED and the error message ' +
   'reports the offending pattern, its byte offset and line/column, and the engine ' +
   'diagnostic with a caret pointing at the offending character. Directory ' +
@@ -237,8 +238,32 @@ export function createRgsearchTool(engine: LogcoreEngine): {
       if (args['hidden'] !== undefined) request['hidden'] = args['hidden'];
       if (args['noIgnore'] !== undefined) request['noIgnore'] = args['noIgnore'];
 
-      const raw = await engine.rawSearch(JSON.stringify(request));
-      return raw as RgsearchOutput;
+      const raw = (await engine.rawSearch(JSON.stringify(request))) as RgsearchOutput;
+      return shiftLinesToZeroBased(raw);
     },
+  };
+}
+
+/**
+ * 引擎 raw-search 的行号为 1 基物理行号；对外统一为 0 基物理行号（与 rows /
+ * context / marks 同口径，恒与编辑器行号差 1）。命中行与上下文行同口径；
+ * "count" / "files" 形态不含行号，原样返回。
+ */
+function shiftLinesToZeroBased(result: RgsearchOutput): RgsearchOutput {
+  if (result.hits === undefined) return result;
+  return {
+    ...result,
+    hits: result.hits.map((hit) => ({
+      ...hit,
+      line: Math.max(0, hit.line - 1),
+      ...(hit.context !== undefined
+        ? {
+            context: hit.context.map((contextLine) => ({
+              ...contextLine,
+              line: Math.max(0, contextLine.line - 1),
+            })),
+          }
+        : {}),
+    })),
   };
 }

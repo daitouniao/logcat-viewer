@@ -81,7 +81,7 @@ const WINDOW_ROWS = [
   dltRow(3, 0, 0, null),
 ];
 
-async function makeManager(engine: FakeEngine, rowCount = 3): Promise<DocumentManager> {
+async function makeManager(engine: FakeEngine, rowCount = 4): Promise<DocumentManager> {
   // 每次 plan 递增分配 slot（多档并存的夹具前提）。
   let nextSlot = 1;
   engine.on('plan', () => ({ slot: nextSlot++, planJson: {} }));

@@ -34,7 +34,7 @@ describe('rows：DLT 行时间戳', () => {
   it('时间戳在位时下发 秒.微秒 字符串', () => {
     const row = presentRow(DLT_ROW, 'Dlt');
     assert.equal(row['timestamp'], '1311688847.476917');
-    assert.equal(row['line'], 7);
+    assert.equal(row['line'], 6, '无物理行源取 0 基文档行号');
     rowSchema.parse({ ...row, marked: false });
   });
 

@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey)](#requirements)
 [![CI](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml)
-[![Tests: 3,868 passing](https://img.shields.io/badge/tests-3%2C868%20passing-green)](docs/TESTING.md)
+[![Tests: 3,935 passing](https://img.shields.io/badge/tests-3%2C935%20passing-green)](docs/TESTING.md)
 [![Coverage: core 94.66%](https://img.shields.io/badge/coverage-core%2094.66%25%20lines-blue)](docs/TESTING.md)
 [![Coverage: legacy C# 94.26%](https://img.shields.io/badge/coverage-legacy%20C%23%2094.26%25%20lines-blue)](docs/TESTING.md)
 
@@ -235,13 +235,13 @@ Artifact layout, smoke checklists and the pitfall table live in [docs/BUILDING.m
 
 ## Tests and coverage
 
-Four suites, each run on its own; **counts are never added across suites** — the 3,868 total is only a convenience sum.
+Four suites, each run on its own; **counts are never added across suites** — the 3,935 total is only a convenience sum.
 
 | Suite | Command | Cases |
 | --- | --- | --- |
-| Rust engine | `cargo test --workspace -- --test-threads=1` | 1,247 pass (plus 2 `#[ignore]`d) |
-| next client | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,125 |
-| MCP server | `npm --prefix mcp test` | 541 (main run) + 1 (discovery-fallback pin) |
+| Rust engine | `cargo test --workspace -- --test-threads=1` | 1,283 pass (plus 2 `#[ignore]`d) |
+| next client | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,138 |
+| MCP server | `npm --prefix mcp test` | 560 |
 | Legacy C# | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release` | 954 |
 
 - **Prerequisites**: the C# engine integration tests (next and legacy) need a real `logcore.dll` — run `cargo build` first; the MCP engine e2e tests need it too, and `LOGCAT_LOGCORE_DLL` pointing at the DLL means zero skips
@@ -271,7 +271,7 @@ logcat-next/            Desktop client (primary)
   logcat-next.slnx      Standalone solution (Next.App + Next.Interop + Next.Tests)
   Next.App/             Avalonia app: Views / ViewModels / Services / Storage / Localization
   Next.Interop/         Engine bindings (P/Invoke + JSON contracts, page decoding, export jobs, marks)
-  Next.Tests/           xUnit suite (1,125 cases)
+  Next.Tests/           xUnit suite (1,138 cases)
 mcp/                    MCP server (primary, Node + TypeScript)
   src/                  The shell itself; all FFI is confined to src/logcore/
     tools/              12 tools: info / list / search / rows / context / export / marks / crashes / summarize / close / rgsearch / dirscan

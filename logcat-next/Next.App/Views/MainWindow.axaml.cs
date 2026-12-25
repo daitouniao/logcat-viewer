@@ -1867,7 +1867,8 @@ public partial class MainWindow : Window
                 return;
             }
             Func<IReadOnlyList<LogcorePageRow>, string> compose = rows =>
-                TableCopyBuilder.Build(rows, CopyDataColumns(), ColumnLayout.IsDltFormat(_vm.SourceFormat));
+                TableCopyBuilder.Build(
+                    rows, CopyDataColumns(), ColumnLayout.IsDltFormat(_vm.SourceFormat), _vm.LineNumbering);
             var result = await ClipboardCopy.CopyAsync(_selection, provider, new ClipboardSink(clipboard), compose);
             switch (result.Outcome)
             {
@@ -2096,7 +2097,8 @@ public partial class MainWindow : Window
     /// </summary>
     async Task OpenRecordDetailAsync(LogcorePageRow record)
     {
-        var title = string.Format(LocalizationService.Instance["Detail.Title"], record.Ord);
+        // 标题行号与 `#` 列同口径（对外行号），上下文锚点仍按文档行号取数
+        var title = _vm.DetailTitleFor(record);
         var crash = record.CrashKind is { } kind
             ? new CrashDetailInfo(kind, record.ExceptionType, record.Package)
             : null;

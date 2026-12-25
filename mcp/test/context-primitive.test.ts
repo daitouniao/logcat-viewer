@@ -58,7 +58,7 @@ function pageRow(line: number): Record<string, unknown> {
 
 const WINDOW_ROWS = [pageRow(1), pageRow(2), pageRow(3)];
 
-async function makeManager(engine: FakeEngine, rowCount = 3): Promise<DocumentManager> {
+async function makeManager(engine: FakeEngine, rowCount = 4): Promise<DocumentManager> {
   // 每次 plan 递增分配 slot（多档并存的夹具前提）。
   let nextSlot = 1;
   engine.on('plan', () => ({ slot: nextSlot++, planJson: {} }));
@@ -83,16 +83,17 @@ describe('context window primitive gate', () => {
     const manager = await makeManager(engine);
     engine.on('contextWindowCapability', () => 'supported');
     engine.on('context', (args) => {
-      assert.equal(args['anchor'], 1, '1 基锚点 2 转为引擎 0 基 1');
-      assert.equal(args['before'], 1);
-      assert.equal(args['after'], 1);
+      assert.equal(args['anchor'], 1, '0 基锚点 2 的窗口起点为文档行 1');
+      assert.equal(args['before'], 0, '窗口起止已由服务端按对外行号区间算定');
+      assert.equal(args['after'], 2, 'docStart=1、docEnd=4 → 窗口内 3 条记录');
       return WINDOW_ROWS;
     });
 
     const result = await manager.window({ anchor: 2, before: 1, after: 1 });
     assert.deepEqual(
       result.rows.map((row) => row['line']),
-      [1, 2, 3],
+      [0, 1, 2],
+      '行号为引擎 0 基原值（文档行号口径）',
     );
     assert.equal(result.windowStart, 1);
     assert.equal(result.windowEnd, 3);
@@ -113,7 +114,7 @@ describe('context window primitive gate', () => {
       const result = await manager.window({ anchor: 2, before: 1, after: 1 });
       assert.deepEqual(
         result.rows.map((row) => row['line']),
-        [1, 2, 3],
+        [0, 1, 2],
         `能力 ${capability} 时走分批兜底`,
       );
       assert.equal(

@@ -11,11 +11,11 @@ export const DEFAULT_CONTEXT_ROWS = 50;
 
 export const contextOutputSchema = z.object({
   rows: z.array(contextRowSchema),
-  /** 回显请求的锚点行号。 */
-  anchor: z.number().int().positive(),
-  /** 实际返回的窗口起止行号（边界收缩后的真值）。 */
-  windowStart: z.number().int().positive(),
-  windowEnd: z.number().int().positive(),
+  /** 回显请求的锚点行号（0 基对外行号）。 */
+  anchor: z.number().int().nonnegative(),
+  /** 实际返回的窗口起止行号（0 基对外行号，边界收缩后的真值）。 */
+  windowStart: z.number().int().nonnegative(),
+  windowEnd: z.number().int().nonnegative(),
   returned: z.number().int().nonnegative(),
   elapsedMs: z.number().nonnegative(),
 });
@@ -26,12 +26,12 @@ export const contextInputSchema = z
   .object({
     /** 文档标识；缺省作用于活跃文档（会话内最近打开的文档；与 rows / search 一致）。 */
     doc: z.string().optional().describe('文档标识；缺省作用于活跃文档（会话内最近打开的文档）'),
-    /** 锚点行号（1 基，必填，必须不大于文档总行数）。 */
+    /** 锚点行号（0 基对外行号，必填，必须不大于末条行号）。 */
     anchor: z
       .number()
       .int()
-      .positive()
-      .describe('锚点行号（1 基，必填，必须不大于文档总行数），窗口以此行为中心'),
+      .nonnegative()
+      .describe('锚点行号（0 基；文本源为物理行号，与编辑器行号恒差 1；必填，必须不大于末条行号），窗口以此行为中心'),
     /** 前窗行数；缺省 50，上限 2000，0 为该侧不取行，负数非法。 */
     before: z
       .number()
@@ -59,8 +59,10 @@ export const contextToolDescription =
   '(the one opened most recently in this session; several documents can stay resident and ' +
   'are listed by "list"), and an identifier that matches no resident document (closed, ' +
   'evicted, or never opened) fails with TOOL_DOC_NOT_FOUND. ' +
-  '"anchor" is the required 1-based line number at the center of the window (must not exceed ' +
-  'the total row count). "before"/"after" set how many rows to include on each side of the ' +
+  '"anchor" is the required 0-based line number at the center of the window (it must not ' +
+  'exceed the last line; for text sources it is the 0-based physical line number, i.e. the ' +
+  'editor line number minus one, so an anchor may fall on a blank line and yield an empty ' +
+  'window or one whose visible rows start later). "before"/"after" set how many rows to include on each side of the ' +
   'anchor: both default to 50, are capped at 2000 each, accept 0 to skip that side entirely; ' +
   'negative values are rejected. The window is clipped to the document bounds automatically — ' +
   'near the first or last row the returned range shrinks instead of erroring. Returns rows in ' +
