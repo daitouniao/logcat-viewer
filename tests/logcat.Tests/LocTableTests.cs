@@ -1030,10 +1030,10 @@ public class LocTableTests
         return list;
     }
 
-    /// <summary>遍历参与本地化的源文件：排除测试工程、构建产物、字符串表自身。</summary>
+    /// <summary>遍历参与本地化的源文件：排除 .git、测试工程、构建产物、字符串表自身。</summary>
     static IEnumerable<string> EnumerateSourceFiles(string repoRoot)
     {
-        foreach (var file in Directory.EnumerateFiles(repoRoot, "*.cs", SearchOption.AllDirectories))
+        foreach (var file in EnumerateCsFiles(repoRoot))
         {
             var rel = Path.GetRelativePath(repoRoot, file).Replace('\\', '/');
             if (rel.StartsWith("tests/") || rel.StartsWith("obj/") || rel.StartsWith("bin/")
@@ -1042,6 +1042,21 @@ public class LocTableTests
                 || IsLocTablePath(rel))
                 continue;
             yield return file;
+        }
+    }
+
+    /// <summary>按目录递归收集 .cs，不进入 .git 等无需扫描的目录（避免被其 ACL 阻断整次遍历）。</summary>
+    static IEnumerable<string> EnumerateCsFiles(string dir)
+    {
+        foreach (var file in Directory.EnumerateFiles(dir, "*.cs", SearchOption.TopDirectoryOnly))
+            yield return file;
+        foreach (var sub in Directory.EnumerateDirectories(dir))
+        {
+            var name = Path.GetFileName(sub);
+            if (name is ".git" or "tests" or "obj" or "bin" or "publish" or ".tmp-test")
+                continue;
+            foreach (var file in EnumerateCsFiles(sub))
+                yield return file;
         }
     }
 

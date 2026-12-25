@@ -227,7 +227,12 @@ public sealed class JsonNextSettingsStore : INextSettingsStore
 
     readonly string _path;
 
-    public JsonNextSettingsStore(string path) => _path = path;
+    /// <summary>构造即初始化（design D1）：清理历史中断残骸后再进入读写；失败静默不阻断。</summary>
+    public JsonNextSettingsStore(string path)
+    {
+        _path = path;
+        AtomicWriteResidue.Cleanup(path);
+    }
 
     public NextSettings? Load()
     {

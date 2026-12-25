@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey)](#requirements)
 [![CI](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml/badge.svg)](https://github.com/daitouniao/logcat-viewer/actions/workflows/ci.yml)
-[![Tests: 3,935 passing](https://img.shields.io/badge/tests-3%2C935%20passing-green)](docs/TESTING.md)
+[![Tests: 3,944 passing](https://img.shields.io/badge/tests-3%2C944%20passing-green)](docs/TESTING.md)
 [![Coverage: core 94.66%](https://img.shields.io/badge/coverage-core%2094.66%25%20lines-blue)](docs/TESTING.md)
 [![Coverage: legacy C# 94.26%](https://img.shields.io/badge/coverage-legacy%20C%23%2094.26%25%20lines-blue)](docs/TESTING.md)
 
@@ -240,7 +240,7 @@ Four suites, each run on its own; **counts are never added across suites** — t
 | Suite | Command | Cases |
 | --- | --- | --- |
 | Rust engine | `cargo test --workspace -- --test-threads=1` | 1,283 pass (plus 2 `#[ignore]`d) |
-| next client | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,138 |
+| next client | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,147 |
 | MCP server | `npm --prefix mcp test` | 560 |
 | Legacy C# | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release` | 954 |
 

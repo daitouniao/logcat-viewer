@@ -10,7 +10,7 @@
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **954** | 普通终端 954/954；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
 | rust | `cargo test --workspace -- --test-threads=1` | **core 1205 + cabi 78 = 1283 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
-| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1138** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
+| next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1147** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
 | mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **560** | 引擎 e2e 启用时零跳过；无 dll 口径下 abi-info 与 dll 门控用例按既有规则跳过（条数未单独记录）。并跑用例多时用 `node --test --test-concurrency=6`（默认并发下单个服务端握手 5 秒超时易被机器负载挤红，属运行器排队而非用例失败） |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：

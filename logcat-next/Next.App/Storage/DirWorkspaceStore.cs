@@ -50,7 +50,15 @@ public sealed class DirWorkspaceStore
         _default ??= new DirWorkspaceStore(
             AppStorage.Roots.SessionOnly ? null : Path.Combine(AppStorage.Roots.Root!, "dir-workspace.json"));
 
-    public DirWorkspaceStore(string? path = null) => _path = path;
+    /// <summary>构造即初始化（storage-tmp-residue-cleanup design D1）：清理历史中断残骸；仅会话内（path 为空）无落盘目标，跳过。</summary>
+    public DirWorkspaceStore(string? path = null)
+    {
+        _path = path;
+        if (path is not null)
+        {
+            AtomicWriteResidue.Cleanup(path);
+        }
+    }
 
     /// <summary>从磁盘加载；文件损坏或不存在时返回空实例（损坏重建）。</summary>
     public static DirWorkspaceStore LoadFrom(string path)
