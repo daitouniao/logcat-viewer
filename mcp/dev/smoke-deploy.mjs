@@ -139,6 +139,39 @@ async function checkContextCapDisclosure(rgsearchTool) {
   }
 }
 
+/** 行内容排除的披露、实搜与错误归属断言（两个实例面都要跑，change rgsearch-exclude-pattern）。 */
+async function checkExcludeCapability(rgsearchTool) {
+  check(
+    'rgsearch 描述披露 excludePattern 剔除语义',
+    /excludePattern/.test(rgsearchTool?.description ?? '') &&
+      /drops hits, so they count nowhere in any of the three shapes/.test(
+        rgsearchTool?.description ?? '',
+      ),
+  );
+  const excluded = await send('tools/call', {
+    name: 'rgsearch',
+    arguments: { path: fixturePath, pattern: 'routine', excludePattern: 'Beta' },
+  });
+  const hits = excluded.result?.structuredContent?.hits ?? [];
+  check(
+    '排除正则真实生效：被剔除的行不返回',
+    excluded.result?.isError !== true &&
+      hits.length === 1 &&
+      /Alpha/.test(String(hits[0]?.text ?? '')),
+    JSON.stringify(excluded.result?.structuredContent ?? {}),
+  );
+  const rejected = await send('tools/call', {
+    name: 'rgsearch',
+    arguments: { path: fixturePath, pattern: 'routine', excludePattern: '[unclosed' },
+  });
+  const message = String(rejected.result?.structuredContent?.error?.message ?? '');
+  check(
+    '非法排除正则的错误指明 excludePattern 字段',
+    rejected.result?.isError === true && /Invalid regex \(excludePattern\)/.test(message),
+    message,
+  );
+}
+
 try {
   const handshake = await send('initialize', {
     protocolVersion: '2025-06-18',
@@ -187,6 +220,9 @@ try {
       JSON.stringify(info.result?.structuredContent?.cache ?? {}),
     );
     await checkContextCapDisclosure(
+      (listed.result?.tools ?? []).find((tool) => tool.name === 'rgsearch'),
+    );
+    await checkExcludeCapability(
       (listed.result?.tools ?? []).find((tool) => tool.name === 'rgsearch'),
     );
   } else {
@@ -289,6 +325,7 @@ try {
       /no "context" parameter/.test(rgsearchTool?.description ?? ''),
   );
   await checkContextCapDisclosure(rgsearchTool);
+  await checkExcludeCapability(rgsearchTool);
   check(
     'close 描述披露按标识关闭与活跃文档口径',
     /optional "doc"/.test(closeTool?.description ?? '') &&

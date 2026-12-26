@@ -53,6 +53,12 @@ export const rgsearchInputSchema = z
     pattern: z.string().min(1).describe(
       'Rust regex syntax. An invalid pattern is rejected with TOOL_FAILED; the error gives the offending pattern, its byte offset, line/column and the engine diagnostic with a caret',
     ),
+    /** 命中内容排除正则（可选；命中行/块被其匹配即剔除，引擎正则语法）。 */
+    excludePattern: z
+      .string().min(1).optional()
+      .describe(
+        'Optional Rust regex: a hit whose line text matches it is DROPPED - it applies to all three modes (a "count" total and "files"/"filesMatched" are then post-exclusion), takes no "offset" slot and no "maxHits" room, and a file whose every hit is dropped is not a matched file. Shares the "case" switch with "pattern"; in "multiline" mode the whole matched block is tested, so a match anywhere inside it drops the hit. An invalid exclusion pattern fails with TOOL_FAILED naming this field',
+      ),
     /** 结果形态三态：content（缺省）/ count / files。 */
     mode: z
       .union([z.literal('content'), z.literal('count'), z.literal('files')])
@@ -136,7 +142,7 @@ export const rgsearchToolDescription =
   'stable.\n\n' +
   'Shapes: "content" (default) hit details, "count" exact total hits plus matched files (full ' +
   'scan, ignores maxHits), "files" per-file counts — see each parameter for mode, case and the ' +
-  'other rules.\n\n' +
+  'other rules. "excludePattern" drops hits, so they count nowhere in any of the three shapes.\n\n' +
   'Caps: "maxHits" defaults to 100, engine hard cap 1000 — beyond it the engine rejects the ' +
   'call (value-domain validation is the engine\'s authority; the server validates argument ' +
   'shape only); reaching the cap sets "truncated": true with hits returned equal the cap, ' +
@@ -210,6 +216,7 @@ export function createRgsearchTool(engine: LogcoreEngine): {
         request['glob'] = args['glob'];
       }
       if (args['mode'] !== undefined) request['mode'] = args['mode'];
+      if (args['excludePattern'] !== undefined) request['excludePattern'] = args['excludePattern'];
       if (args['offset'] !== undefined) request['offset'] = args['offset'];
       if (args['case'] !== undefined) request['case'] = args['case'];
       if (args['before'] !== undefined) request['before'] = args['before'];

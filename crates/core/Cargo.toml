@@ -20,6 +20,7 @@ flate2 = "1"
 # docs/BUILDING.md 构建前置），跟随上游变更；详见 change rg-kernel-search design D1/D2。
 # 遍历与 glob 过滤（rg -g 同源 Override）由 ignore crate 承担（上游已并入 grep-walker 能力）
 grep-regex = { path = "../../../ripgrep/crates/regex" }
+grep-matcher = { path = "../../../ripgrep/crates/matcher" }
 grep-searcher = { path = "../../../ripgrep/crates/searcher" }
 ignore = { path = "../../../ripgrep/crates/ignore" }
 regex = "1.13"

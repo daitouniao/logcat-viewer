@@ -203,8 +203,15 @@ export function mapEngineError(info: EngineErrorInfo | null): MappedEngineError 
       const line = typeof params.diagnosticLine === 'number' ? params.diagnosticLine : null;
       const column = typeof params.diagnosticColumn === 'number' ? params.diagnosticColumn : null;
       const valueIndex = typeof params.index === 'number' ? params.index : null;
+      // 归属字段（change rgsearch-exclude-pattern）：仅排除正则的错误携带 `field`
+      // （值 `excludePattern`），主正则错误不带该键、首行文案与既往逐字一致。
+      const field = typeof params.field === 'string' ? params.field : '';
       const lines: string[] = [];
-      lines.push(pattern === '' ? 'Invalid regex' : `Invalid regex: ${pattern}`);
+      if (field !== '') {
+        lines.push(`Invalid regex (${field}): ${pattern}`);
+      } else {
+        lines.push(pattern === '' ? 'Invalid regex' : `Invalid regex: ${pattern}`);
+      }
       if (valueIndex !== null) lines.push(`Value index: ${valueIndex}`);
       lines.push(`Reason: ${reason}`);
       if (offset !== null && line !== null && column !== null) {

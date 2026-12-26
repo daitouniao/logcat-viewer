@@ -321,6 +321,65 @@ describe('rgsearch 引擎端到端', () => {
     }
   });
 
+  it('excludePattern 剔除命中：三态统一为剔除后口径', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      // 夹具内 error 命中 3 行（a.log / b.txt / sub/c.log），其中 sub/c.log 含 panic。
+      const content = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        excludePattern: 'panic',
+        maxHits: 50,
+      });
+      assert.equal(content.isError, undefined);
+      const hits = (content.structuredContent as { hits: Array<{ path: string; text: string }> }).hits;
+      assert.equal(hits.length, 2, 'sub/c.log 的 panic 行被剔除');
+      assert.ok(hits.every((h) => !h.text.includes('panic')));
+
+      const counted = await callTool(server, 3, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        excludePattern: 'panic',
+        mode: 'count',
+      });
+      assert.equal(counted.isError, undefined);
+      const out = counted.structuredContent as {
+        count: number;
+        filesMatched: number;
+        truncated: boolean;
+      };
+      assert.equal(out.count, 2, 'count 总数为剔除后口径');
+      assert.equal(out.filesMatched, 2);
+      assert.equal(out.truncated, false);
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('非法排除正则：TOOL_FAILED 且错误指明 excludePattern 字段', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        excludePattern: '[unclosed',
+      });
+      assert.equal(result.isError, true);
+      const body = JSON.stringify(result.structuredContent);
+      assert.match(body, /TOOL_FAILED/);
+      const message = String(
+        (result.structuredContent as { error: { code: string; message: string } }).error.message,
+      );
+      assert.match(message, /Invalid regex \(excludePattern\)/, '须指明出错的是排除正则');
+      assert.match(message, /\[unclosed/, '须指出出错正则原文');
+      assert.match(message, /byte offset \d+/, '须给出字节偏移');
+    } finally {
+      server.kill();
+    }
+  });
+
   it('超时部分结果：时限触发返回部分命中并置 timedOut', { ...dllGate, timeout: 60000 }, async () => {
     const cfg = path.join(cfgDir, 'timeout.json');
     writeFileSync(cfg, JSON.stringify({ allowRoots: [tmpdir()], timeoutMs: 1 }), 'utf8');

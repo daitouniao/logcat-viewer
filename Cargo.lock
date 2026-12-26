@@ -466,6 +466,7 @@ dependencies = [
  "arc-swap",
  "encoding_rs",
  "flate2",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "ignore",

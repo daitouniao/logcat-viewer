@@ -24,6 +24,7 @@ fn params(path: &Path, pattern: &str) -> RawSearchParams {
     RawSearchParams {
         path: path.to_string_lossy().into_owned(),
         pattern: pattern.to_string(),
+        exclude_pattern: None,
         mode: None,
         offset: None,
         glob: None,
@@ -1170,5 +1171,216 @@ fn raw_search_no_timeout_flag_false() {
     let out = run(&params(&dir, "hit"));
     assert_eq!(out.hits.unwrap().len(), 20);
     assert!(!out.timed_out);
+    cleanup(&dir);
+}
+
+// ---------- rgsearch-exclude-pattern：命中内容排除 ----------
+
+#[test]
+fn raw_search_exclude_pattern_filters_lines() {
+    let dir = temp_dir("rawsearch-excl-basic");
+    fs::write(
+        dir.join("a.log"),
+        "ERROR healthcheck ok\nERROR disk full\nERROR heartbeat\n",
+    )
+    .unwrap();
+    let mut p = params(&dir, "ERROR");
+    p.exclude_pattern = Some("healthcheck|heartbeat".into());
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].line, 2);
+    assert_eq!(hits[0].text, "ERROR disk full");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_count_mode() {
+    // 计数形态为剔除后总数；全命中被剔除的文件不计入命中文件数。
+    let dir = temp_dir("rawsearch-excl-count");
+    fs::write(dir.join("a.log"), "ERROR healthcheck ok\nERROR disk full\n").unwrap();
+    fs::write(dir.join("b.log"), "ERROR healthcheck again\n").unwrap();
+    let mut p = params(&dir, "ERROR");
+    p.mode = Some("count".into());
+    p.exclude_pattern = Some("healthcheck".into());
+    let out = run(&p);
+    assert_eq!(out.count, Some(1));
+    assert_eq!(out.files_matched, Some(1));
+    assert!(out.hits.is_none());
+    assert!(!out.truncated);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_files_mode_skips_all_excluded() {
+    let dir = temp_dir("rawsearch-excl-files");
+    fs::write(dir.join("a.log"), "ERROR healthcheck\nERROR healthcheck\n").unwrap();
+    fs::write(dir.join("b.log"), "ERROR healthcheck\nERROR disk full\n").unwrap();
+    let mut p = params(&dir, "ERROR");
+    p.mode = Some("files".into());
+    p.exclude_pattern = Some("healthcheck".into());
+    let out = run(&p);
+    let files = out.files.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "b.log");
+    assert_eq!(files[0].count, 1);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_does_not_consume_offset_or_cap() {
+    let dir = temp_dir("rawsearch-excl-offset");
+    fs::write(
+        dir.join("a.log"),
+        "hit skip1\nhit keep1\nhit skip2\nhit keep2\nhit keep3\nhit keep4\n",
+    )
+    .unwrap();
+    let mut p = params(&dir, "hit");
+    p.exclude_pattern = Some("skip".into());
+    p.offset = Some(1);
+    p.max_hits = Some(2);
+    let out = run(&p);
+    // 剔除后序列 = keep1..keep4；跳过 1 项后取 2 项 → 物理行 4、5。
+    assert_eq!(hit_lines(&out), vec![4, 5]);
+    assert!(out.truncated);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_context_not_attached() {
+    // 被剔除命中的后置窗口不得挂给上一命中（复用分页跳过的 last_skipped 机制）。
+    let dir = temp_dir("rawsearch-excl-ctx");
+    fs::write(dir.join("a.log"), "hit keep\nhit skip\ntail1\ntail2\n").unwrap();
+    let mut p = params(&dir.join("a.log"), "hit");
+    p.after = Some(1);
+    p.exclude_pattern = Some("skip".into());
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].line, 1);
+    assert!(
+        hits[0].context.iter().all(|c| c.line != 3),
+        "被剔除命中的后置上下文行混入：{:?}",
+        hits[0].context
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_multiline_block() {
+    // 多行命中按完整块判定：块内任一位置匹配即剔除。
+    let dir = temp_dir("rawsearch-excl-ml");
+    fs::write(dir.join("a.log"), "start\nblock healthcheck\n").unwrap();
+    fs::write(dir.join("b.log"), "start\nblock clean\n").unwrap();
+    let mut p = params(&dir, "start\nblock");
+    p.multiline = true;
+    p.exclude_pattern = Some("healthcheck".into());
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "b.log");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_absent_unchanged() {
+    // 缺省不启用排除：不携带该参数时任一命中都不被剔除。
+    let dir = temp_dir("rawsearch-excl-off");
+    fs::write(dir.join("a.log"), "hit healthcheck\nhit keep\n").unwrap();
+    let out = run(&params(&dir, "hit"));
+    assert_eq!(hit_lines(&out), vec![1, 2]);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_case_shared() {
+    let dir = temp_dir("rawsearch-excl-case");
+    fs::write(dir.join("a.log"), "ERROR HealthCheck\nERROR disk\n").unwrap();
+    let mut insensitive = params(&dir, "ERROR");
+    insensitive.case = Some("insensitive".into());
+    insensitive.exclude_pattern = Some("healthcheck".into());
+    assert_eq!(hit_lines(&run(&insensitive)), vec![2]);
+
+    let mut sensitive = params(&dir, "ERROR");
+    sensitive.case = Some("sensitive".into());
+    sensitive.exclude_pattern = Some("healthcheck".into());
+    assert_eq!(hit_lines(&run(&sensitive)), vec![1, 2]);
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_gbk_transcoded() {
+    // 转码文件按解码后文本判定，命中仍保留来源编码标注。
+    let dir = temp_dir("rawsearch-excl-gbk");
+    let (enc, _, _) = encoding_rs::GBK.encode("错误: 心跳检查\n错误: 空指针异常\n");
+    fs::write(dir.join("gbk.log"), enc.as_ref()).unwrap();
+    let mut p = params(&dir.join("gbk.log"), "错误");
+    p.exclude_pattern = Some("心跳".into());
+    let out = run(&p);
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].text, "错误: 空指针异常");
+    assert_eq!(hits[0].encoding.as_deref(), Some("GBK"));
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_empty_rejected() {
+    let dir = temp_dir("rawsearch-excl-empty");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "x");
+    p.exclude_pattern = Some(String::new());
+    let err = super::raw_search(&p).unwrap_err();
+    assert_eq!(err.code, error::INVALID_ARG);
+    assert_eq!(
+        err.params.get("field").and_then(|v| v.as_str()),
+        Some("excludePattern")
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_primary_error_first() {
+    // 两个正则都非法时报主正则：不带归属键，诊断原文指向主正则。
+    let dir = temp_dir("rawsearch-excl-order");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "[unclosed");
+    p.exclude_pattern = Some("[also-bad".into());
+    let err = super::raw_search(&p).unwrap_err();
+    assert_eq!(err.code, error::REGEX_INVALID);
+    assert!(err.params.get("field").is_none(), "主正则错误不得带归属键");
+    assert_eq!(
+        err.params.get("diagnosticPattern").and_then(Value::as_str),
+        Some("[unclosed")
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_exclude_pattern_invalid_regex_field() {
+    // 排除正则非法：沿用同一诊断形态，归属键标明是 excludePattern。
+    let dir = temp_dir("rawsearch-excl-badre");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "x");
+    p.exclude_pattern = Some("[unclosed".into());
+    let err = super::raw_search(&p).unwrap_err();
+    assert_eq!(err.code, error::REGEX_INVALID);
+    assert_eq!(
+        err.params.get("field").and_then(|v| v.as_str()),
+        Some("excludePattern")
+    );
+    assert_eq!(err.params.get("reason").and_then(Value::as_str), Some("syntax"));
+    assert_eq!(
+        err.params.get("diagnosticPattern").and_then(Value::as_str),
+        Some("[unclosed")
+    );
+    assert!(
+        err.params
+            .get("diagnostic")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains('^'),
+        "应携带带指示符的诊断原文"
+    );
     cleanup(&dir);
 }

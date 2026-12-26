@@ -237,13 +237,13 @@ next 与 MCP 的完整产物结构、冒烟清单与踩坑表见 [docs/BUILDING.
 
 ## 测试与覆盖率
 
-四套件各跑各的，**用例数互不相加**；总数 3,944 只是四套件之和，便于一眼看规模。
+四套件各跑各的，**用例数互不相加**；总数 3,963 只是四套件之和，便于一眼看规模。
 
 | 套件 | 命令 | 用例数 |
 | --- | --- | --- |
-| Rust 引擎 | `cargo test --workspace -- --test-threads=1` | 1,283 过（另 2 条 `#[ignore]`） |
+| Rust 引擎 | `cargo test --workspace -- --test-threads=1` | 1,301 过（另 2 条 `#[ignore]`） |
 | next 客户端 | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,147 |
-| MCP 服务端 | `npm --prefix mcp test` | 559 |
+| MCP 服务端 | `npm --prefix mcp test` | 561 |
 | 旧版 C# | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release` | 954 |
 
 - **前置**：C# 侧（next / 旧版）的引擎集成用例要真实 `logcore.dll`，先 `cargo build`；MCP 的引擎 e2e 同样需要，`LOGCAT_LOGCORE_DLL` 指向 dll 即零跳过

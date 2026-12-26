@@ -167,12 +167,16 @@ const INTELLIGENCE_POINTS: Array<[string, RegExp]> = [
   ['正则语法错误专用形态', /Rust regex[\s\S]*byte offset[\s\S]*line\/column[\s\S]*caret/],
   ['offset 语义与仅 content 生效', /Skip the first N hits[\s\S]*"content" mode only/],
   ['glob 单条示例（排除在包含之后）', /\["\*\.txt", "!\.hidden\.txt"\]/],
+  ['排除三态统一（剔除后口径）', /applies to all three modes[\s\S]*post-exclusion/],
+  ['排除项不占 offset 与 maxHits', /takes no "offset" slot and no "maxHits" room/],
+  ['排除共用 case、多行按整块判定', /Shares the "case" switch[\s\S]*whole matched block is tested/],
+  ['非法排除正则归属字段', /invalid exclusion pattern[\s\S]*TOOL_FAILED[\s\S]*naming this field/],
 ];
 
-/** 描述体积上限（change rgsearch-description-compact D5：实测 + 余量；gbk 变更 +1 句披露后 3900）。 */
-const TOOL_DESC_LIMIT = 3900;
+/** 描述体积上限（change rgsearch-description-compact D5：实测 + 余量；excludePattern 披露后 4100 / 6900）。 */
+const TOOL_DESC_LIMIT = 4100;
 const PARAM_DESC_LIMIT = 800;
-const TOTAL_DESC_LIMIT = 6600;
+const TOTAL_DESC_LIMIT = 6900;
 
 describe('rgsearch 描述与标题断言', () => {
   const paramDescriptions = Object.entries(rgsearchInputSchema.shape).map(
@@ -223,6 +227,7 @@ describe('rgsearch 描述与标题断言', () => {
       'after',
       'before',
       'case',
+      'excludePattern',
       'glob',
       'hidden',
       'maxHits',

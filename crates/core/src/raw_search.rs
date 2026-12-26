@@ -5,7 +5,8 @@
 //! 「相对路径 + 1 基物理行号 + 原始行文本」映射；结果三态（content / count / files）、
 //! offset 分页、glob 过滤（rg `-g` 同源 Override）、大小写三模式、多行匹配、
 //! 上限截断与上下文行、超时部分结果（change rgsearch-robustness）、
-//! 非 BOM 非 UTF-8 文本的 GBK 探测转码。与已打开文档零耦合（无句柄、只读）。
+//! 非 BOM 非 UTF-8 文本的 GBK 探测转码、可选的命中内容排除正则
+//! （change rgsearch-exclude-pattern）。与已打开文档零耦合（无句柄、只读）。
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
 use ignore::overrides::OverrideBuilder;
@@ -58,6 +60,8 @@ pub struct RawSearchParams {
     pub path: String,
     /// Rust 正则语法（引擎正则语法口径）。
     pub pattern: String,
+    /// 命中内容排除正则（可选；命中行/块被其匹配即剔除，change rgsearch-exclude-pattern）。
+    pub exclude_pattern: Option<String>,
     /// 结果形态：content（缺省）/ count / files。
     pub mode: Option<String>,
     /// 分页跳过（全局命中序跨文件累计，仅明细形态生效）。
@@ -194,6 +198,18 @@ fn build_matcher(pattern: &str, case: CaseMode, multiline: bool) -> CoreResult<g
         let error = CoreError::new(error::REGEX_INVALID).with("reason", Value::from("syntax"));
         error::with_regex_diagnostic(error, pattern)
     })
+}
+
+/// 排除正则构造（change rgsearch-exclude-pattern）：与主正则同一构造器与开关，
+/// 因此接受集、大小写与多行口径完全一致（design D4）；失败时额外携带归属键
+/// `field`，供调用方区分是哪一个正则出错（主正则错误不带该键，既有键集与文案不变）。
+fn build_exclude_matcher(
+    pattern: &str,
+    case: CaseMode,
+    multiline: bool,
+) -> CoreResult<grep_regex::RegexMatcher> {
+    build_matcher(pattern, case, multiline)
+        .map_err(|e| e.with("field", Value::from("excludePattern")))
 }
 
 /// searcher 构造（design D6）：行号 + 二进制 quit + 多行直通；上下文仅明细形态携带。
@@ -382,10 +398,19 @@ struct SearchSink {
     timeout_ms: Option<u64>,
     /// 超时标志（时限触发后置位并停止扫描）。
     timed_out: bool,
+    /// 命中内容排除正则（None = 不启用；每次搜索编译一次，跨文件复用）。
+    exclude: Option<grep_regex::RegexMatcher>,
 }
 
 impl SearchSink {
-    fn new(mode: Mode, offset: u64, max_hits: u64, started_at: Instant, timeout_ms: Option<u64>) -> Self {
+    fn new(
+        mode: Mode,
+        offset: u64,
+        max_hits: u64,
+        started_at: Instant,
+        timeout_ms: Option<u64>,
+        exclude: Option<grep_regex::RegexMatcher>,
+    ) -> Self {
         Self {
             mode,
             offset,
@@ -405,6 +430,7 @@ impl SearchSink {
             started_at,
             timeout_ms,
             timed_out: false,
+            exclude,
         }
     }
 
@@ -472,6 +498,17 @@ impl Sink for SearchSink {
         self.check_timeout();
         if self.stop {
             return Ok(false);
+        }
+        // 内容排除（change rgsearch-exclude-pattern）：命中行/块被排除正则匹配时，
+        // 该命中与「不存在」等价——不推进全局序（不占 offset 序号与 maxHits 配额）、
+        // 不登记文件命中，并丢弃前置暂存、置 last_skipped 使其后置窗口不挂给上一命中。
+        if let Some(exclude) = &self.exclude {
+            // grep-matcher 的判定返回 Result；正则已在构造期校验，判定错误按「不排除」处理。
+            if matches!(exclude.is_match(mat.bytes()), Ok(true)) {
+                self.pending_before.clear();
+                self.last_skipped = true;
+                return Ok(true);
+            }
         }
         self.global_index += 1;
         match self.mode {
@@ -598,6 +635,12 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
         }
     }
     let timeout_ms = params.timeout_ms.map(|t| t as u64);
+    // 空排除正则等于「匹配一切」，会让所有命中消失——按形状错误拒绝，不当作「未启用」。
+    if let Some(exclude) = params.exclude_pattern.as_deref() {
+        if exclude.is_empty() {
+            return Err(invalid_arg("excludePattern", "must not be empty"));
+        }
+    }
 
     let root = PathBuf::from(&params.path);
     let meta = fs::metadata(&root).map_err(|e| {
@@ -608,8 +651,14 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
         }
     })?;
 
+    // 校验/编译顺序（design D6）：主正则在前、排除正则在后的固定次序，
+    // 两个都非法时调用方拿到的是主正则的错误。
     let matcher = build_matcher(&params.pattern, case, params.multiline)?;
-    let mut state = SearchSink::new(mode, offset, max_hits, start, timeout_ms);
+    let exclude = match params.exclude_pattern.as_deref() {
+        Some(pattern) => Some(build_exclude_matcher(pattern, case, params.multiline)?),
+        None => None,
+    };
+    let mut state = SearchSink::new(mode, offset, max_hits, start, timeout_ms, exclude);
 
     if meta.is_file() {
         // 单文件直搜：路径呈现为输入路径本身（spec「路径受理与递归遍历」）。
