@@ -23,4 +23,4 @@
 ## 4. 收口
 
 - [x] 4.1 按规范校验：`openspec validate storage-tmp-residue-cleanup` 通过
-- [ ] 4.2 ~~wt 合入目标分支 `master`~~ **不适用**：未使用 worktree（见 1.1），工作直接落在 master 工作树，无合入动作
+- [x] 4.2 ~~wt 合入目标分支 `master`~~ **不适用**：未使用 worktree（见 1.1），工作直接落在 master 工作树，无合入动作
