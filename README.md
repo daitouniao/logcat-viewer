@@ -241,7 +241,7 @@ Four suites, each run on its own; **counts are never added across suites** — t
 | --- | --- | --- |
 | Rust engine | `cargo test --workspace -- --test-threads=1` | 1,283 pass (plus 2 `#[ignore]`d) |
 | next client | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | 1,147 |
-| MCP server | `npm --prefix mcp test` | 560 |
+| MCP server | `npm --prefix mcp test` | 558 |
 | Legacy C# | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release` | 954 |
 
 - **Prerequisites**: the C# engine integration tests (next and legacy) need a real `logcore.dll` — run `cargo build` first; the MCP engine e2e tests need it too, and `LOGCAT_LOGCORE_DLL` pointing at the DLL means zero skips

@@ -524,7 +524,11 @@ describe('structured export orchestration contract', () => {
   it('引擎拒绝 field=columns：选项拒绝消息保留字段归属（D3）', async () => {
     const { manager } = await makeResident([], {
       queryExportWithOptions: () => {
-        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: columns');
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          'Invalid argument: columns (not a known column: bogus)',
+          'columns',
+        );
       },
     });
     await assert.rejects(
@@ -541,7 +545,11 @@ describe('structured export orchestration contract', () => {
   it('引擎拒绝 field=format：选项拒绝消息保留字段归属（D3）', async () => {
     const { manager } = await makeResident([], {
       queryExportWithOptions: () => {
-        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: format');
+        throw new ToolError(
+          ToolErrorCode.Failed,
+          'Invalid argument: format (unsupported format: Csv)',
+          'format',
+        );
       },
     });
     await assert.rejects(
@@ -558,7 +566,7 @@ describe('structured export orchestration contract', () => {
   it('新入口受理守卫 field=path：仍归目标路径拒绝口径（D3/D4）', async () => {
     const { manager } = await makeResident([], {
       queryExportWithOptions: () => {
-        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: path');
+        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: path (not writable)', 'path');
       },
     });
     await assert.rejects(
@@ -566,6 +574,41 @@ describe('structured export orchestration contract', () => {
       (error: unknown) => {
         assert.ok(error instanceof ToolError);
         assert.equal(error.code, ToolErrorCode.Failed);
+        assert.equal(error.message, `Export target rejected: ${TARGET} (field: path)`);
+        return true;
+      },
+    );
+  });
+
+  it('分流读结构化字段，不依赖描述文案前缀（D4）', async () => {
+    // 描述文案可自由演进：只要错误对象带字段归属，分流结果不变。
+    const { manager } = await makeResident([], {
+      queryExportWithOptions: () => {
+        throw new ToolError(ToolErrorCode.Failed, 'Columns were rejected by the engine', 'columns');
+      },
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, columns: ['bogus'] }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
+        assert.equal(error.message, `Export options rejected: ${TARGET} (field: columns)`);
+        return true;
+      },
+    );
+  });
+
+  it('无结构化字段归属时按目标路径拒绝兜底（不反解描述文本）', async () => {
+    // 描述里带「Invalid argument: format」但没有结构化字段时不再误判为选项拒绝：
+    // 这正是变更前从文案切片分流的隐患。
+    const { manager } = await makeResident([], {
+      queryExportWithOptions: () => {
+        throw new ToolError(ToolErrorCode.Failed, 'Invalid argument: format (legacy text only)');
+      },
+    });
+    await assert.rejects(
+      () => manager.export({ path: TARGET, overwrite: false, format: 'Csv' }),
+      (error: unknown) => {
+        assert.ok(error instanceof ToolError);
         assert.equal(error.message, `Export target rejected: ${TARGET} (field: path)`);
         return true;
       },

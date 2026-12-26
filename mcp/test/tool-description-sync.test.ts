@@ -22,7 +22,7 @@ import { exportInputSchema, exportToolDescription } from '../src/tools/export.js
 import { infoToolDescription } from '../src/tools/info.js';
 import { listOutputSchema, listToolDescription } from '../src/tools/list.js';
 import { marksInputSchema, marksToolDescription } from '../src/tools/marks.js';
-import { rgsearchToolDescription } from '../src/tools/rgsearch.js';
+import { rgsearchInputSchema, rgsearchToolDescription } from '../src/tools/rgsearch.js';
 import { rowSchema, rowsInputSchema, rowsToolDescription } from '../src/tools/rows.js';
 import { searchInputSchema, searchToolDescription } from '../src/tools/search.js';
 import { summarizeInputSchema, summarizeToolDescription } from '../src/tools/summarize.js';
@@ -282,5 +282,20 @@ describe('工具描述：rgsearch 上下文行（before/after）', () => {
   it('描述显式否掉 "context" 参数名（避免调用方猜键被 strict 校验拒绝）', () => {
     assert.match(rgsearchToolDescription, /no "context" parameter/);
     assert.match(rgsearchToolDescription, /read them back from each hit's "context" array/);
+  });
+
+  it('描述披露上下文硬帽 10 行且两侧独立计算（change invalid-arg-error-detail）', () => {
+    assert.match(rgsearchToolDescription, /capped at 10 lines independently/);
+    assert.match(rgsearchToolDescription, /not a line-number range/);
+  });
+
+  it('before / after 入参描述披露上限 10 与「上下文行数而非行号区间」', () => {
+    const before = rgsearchInputSchema.shape.before.description ?? '';
+    const after = rgsearchInputSchema.shape.after.description ?? '';
+    assert.match(before, /Capped at 10/, 'before 入参描述须写明上限 10');
+    assert.match(after, /cap of 10/, 'after 入参描述须写明上限 10');
+    assert.match(before, /not a line-number range/, 'before 是上下文行数而非行号区间');
+    assert.match(after, /not a line-number range/, 'after 是上下文行数而非行号区间');
+    assert.match(after, /independent cap of 10/, '两侧独立计算须可读');
   });
 });

@@ -39,6 +39,8 @@ export interface EngineFailure {
   kind: 'unavailable' | 'engine' | 'internal';
   code?: string;
   message: string;
+  /** 参数类拒绝的引擎归属字段（结构化，随失败跨 worker 边界）。 */
+  field?: string;
   engineCode?: number;
 }
 
@@ -48,7 +50,11 @@ function toToolError(failure: EngineFailure): ToolError {
     case 'unavailable':
       return new ToolError(ToolErrorCode.EngineUnavailable, failure.message);
     case 'engine':
-      return new ToolError((failure.code ?? ToolErrorCode.Failed) as ToolError['code'], failure.message);
+      return new ToolError(
+        (failure.code ?? ToolErrorCode.Failed) as ToolError['code'],
+        failure.message,
+        failure.field,
+      );
     default:
       return new ToolError(ToolErrorCode.Failed, `Engine worker failure: ${failure.message}`);
   }

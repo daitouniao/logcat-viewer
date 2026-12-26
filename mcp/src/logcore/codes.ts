@@ -48,13 +48,26 @@ export interface EngineErrorInfo {
 }
 
 /**
- * 参数类失败的描述形态：指明出错的字段名，不外露引擎原始错误码（design D3）。
+ * 参数类失败的描述形态：字段名 + 引擎给出的约束原因原文（design D2）。
  *
- * 引擎已把失败归因到具体字段，字段名即工具入参名；对外只给字段指向，
- * 与导出受理守卫既有的拒绝文案口径一致。引擎原始错误码在宿主内部另行承载。
+ * 引擎已把失败归因到具体字段，字段名即工具入参名；原因原文由引擎所有
+ * （含硬帽数值与比较口径），宿主不自造数值——原因缺失（不同代引擎产物）时
+ * 降级为仅字段名。引擎原始错误码在宿主内部另行承载，不进描述。
+ *
+ * 结构化字段（`field`）随映射结果一并返回：需要按字段分流的位置（如导出
+ * 受理守卫）读该字段，不再从描述文本反解。
  */
-export function invalidArgumentMessage(field: string): string {
-  return `Invalid argument: ${field}`;
+export function invalidArgumentMessage(field: string, reason?: string): string {
+  if (reason === undefined || reason === '') return `Invalid argument: ${field}`;
+  return `Invalid argument: ${field} (${reason})`;
+}
+
+/** 映射结果：对外错误码 + 描述 + 可选的结构化参数归属字段。 */
+export interface MappedEngineError {
+  code: ToolErrorCodeValue;
+  message: string;
+  /** 参数类拒绝的引擎归属字段（工具入参名）；非参数类失败缺省。 */
+  field?: string;
 }
 
 /**
@@ -102,10 +115,7 @@ export function renderOsError(value: unknown): string {
  *   「文件不可读」）；23 语义等同目标不存在，归 `TOOL_FILE_NOT_FOUND`；
  *   22/24 归 `TOOL_FAILED` 并携带 entry/kind 与原因。
  */
-export function mapEngineError(info: EngineErrorInfo | null): {
-  code: ToolErrorCodeValue;
-  message: string;
-} {
+export function mapEngineError(info: EngineErrorInfo | null): MappedEngineError {
   if (info === null) {
     return {
       code: ToolErrorCode.Failed,
@@ -238,8 +248,14 @@ export function mapEngineError(info: EngineErrorInfo | null): {
     default: {
       const field = typeof params.field === 'string' ? params.field : '';
       if (field !== '') {
-        // 参数类拒绝：透出字段归属，不外露引擎原始错误码（design D2/D3）。
-        return { code: ToolErrorCode.Failed, message: invalidArgumentMessage(field) };
+        // 参数类拒绝：字段归属 + 引擎原因原文，不外露引擎原始错误码
+        // （design D2；原因缺失时降级为仅字段名）。
+        const reason = typeof params.reason === 'string' ? params.reason : '';
+        return {
+          code: ToolErrorCode.Failed,
+          message: invalidArgumentMessage(field, reason),
+          field,
+        };
       }
       const reason =
         typeof params.reason === 'string' ? `: ${params.reason}` : ` (engine code ${info.code} ${codeName})`;

@@ -120,139 +120,82 @@ describe('rgsearch 输出模式', () => {
   });
 });
 
+/**
+ * 情报点清单断言（change rgsearch-description-compact）。
+ *
+ * 断言对象是「工具描述 + 全部参数描述」的拼接文本：同一条情报只需在任一处出现，
+ * 与「双层去重」的归属约定一致。清单来源 = 该 change design.md 的情报点表。
+ */
+const INTELLIGENCE_POINTS: Array<[string, RegExp]> = [
+  ['ripgrep 引擎与递归多文件搜索', /ripgrep engine \(grep-regex \/ grep-searcher\)/],
+  ['独立于驻留文档、无 doc 路由', /independent of any open document[\s\S]*no "doc" routing/],
+  ['可作为仅检索实例的唯一数据工具', /search-only server instance[\s\S]*log tools are then not registered/],
+  ['两实例参数/结果/错误一致', /arguments, results and errors are identical/],
+  ['原始行文本与 0 基物理行号', /RAW line content[\s\S]*0-based PHYSICAL line numbers/],
+  ['不经日志解析、不映射文档行', /never re-mapped to parsed[\s\S]*no log parsing/],
+  ['与日志工具同口径行号', /numbering the log tools use/],
+  ['三态模式语义', /"count" exact total hits[\s\S]*ignores maxHits[\s\S]*per-file (counts|hit counts)/],
+  ['case 三模式与缺省 sensitive', /"sensitive" \(default, rg default\)[\s\S]*"smart"/],
+  ['maxHits 缺省与硬帽、取值域职责', /defaults to 100[\s\S]*hard cap (is )?1000[\s\S]*validates argument shape only/],
+  ['上下文上限 10 与两侧独立', /capped at 10[\s\S]*independently/],
+  ['上下文是行数非行号区间', /not a line-number range/],
+  ['无 context 参数、从未命中回读', /no "context" parameter[\s\S]*read them back from each hit's "context" array/],
+  ['上下文不计 maxHits、count/files 忽略', /never counts toward "maxHits"[\s\S]*ignored in "count"\/"files" modes/],
+  ['上下文带自身行号与原文、边界收缩', /(own line number and raw text)[\s\S]*(file boundary|clamped)/],
+  ['glob 为 rg -g 语义、! 排除', /rg -g semantics[\s\S]*"!"|prefix "!"/],
+  ['白名单 glob 覆盖其他 ignore 逻辑', /overrides any other ignore logic[\s\S]*(hidden|noIgnore)/],
+  ['多模式命中后者优先、排除放后面', /LAST one wins[\s\S]*exclusion AFTER the inclusion/],
+  ['缺省排除不可解除与逃生口', /cannot be un-excluded by caller globs[\s\S]*pass the directory itself as "path"/],
+  ['显式单文件不受 glob 影响', /Ignored when "path" is a single file/],
+  ['ignore 规则与隐藏项缺省', /ignore rules \(\.gitignore \/ \.ignore \/ \.rgignore\)[\s\S]*hidden files are skipped by default/],
+  ['隐藏/无视 ignore 开关', /"noIgnore" \/ "hidden"/],
+  ['二进制静默跳过', /binary files \(NUL bytes\) are silently skipped/],
+  ['UTF-16 BOM 转码与 GBK 优先探测', /UTF-16 files are transcoded via BOM detection[\s\S]*GBK-first heuristic/],
+  ['编码标注与无损降级', /"encoding" label[\s\S]*lossy fallback[\s\S]*replacement characters/],
+  ['结果路径相对搜索根、/ 分隔', /relative to the search root[\s\S]*"\/" separators/],
+  ['超时默认值与软帽', /default 20000 ms, soft cap at checkpoint granularity/],
+  ['timedOut 与 truncated 独立、部分结果不精确', /"timedOut": true[\s\S]*independent of "truncated"[\s\S]*(not exact|are not exact)/],
+  ['截断标志与命中数等于帽、count 不截断', /"truncated": true[\s\S]*hits returned equal the cap[\s\S]*never truncated/],
+  ['路径错误码分类', /TOOL_FILE_NOT_FOUND[\s\S]*TOOL_FILE_UNREADABLE/],
+  ['允许根位置、禁用与拒绝回显', /allowRoots[\s\S]*search\.json[\s\S]*TOOL_PATH_FORBIDDEN[\s\S]*lists the current allow-roots/],
+  ['缺配置写默认、配置下次调用生效', /built-in defaults[\s\S]*take effect on the next call/],
+  ['确定性遍历序与分页稳定', /traversed in sorted order[\s\S]*paging is stable/],
+  ['multiline 报起始行与完整块', /start line and the full matched block/],
+  ['multiline 类比 rg --multiline', /like rg --multiline/],
+  ['大结果工作流 count→files→glob→offset', /LARGE RESULT WORKFLOW[\s\S]*"count" for the scale[\s\S]*"files" for which files[\s\S]*"glob"[\s\S]*"offset" \+ "maxHits"/],
+  ['正则语法错误专用形态', /Rust regex[\s\S]*byte offset[\s\S]*line\/column[\s\S]*caret/],
+  ['offset 语义与仅 content 生效', /Skip the first N hits[\s\S]*"content" mode only/],
+  ['glob 单条示例（排除在包含之后）', /\["\*\.txt", "!\.hidden\.txt"\]/],
+];
+
+/** 描述体积上限（change rgsearch-description-compact D5：实测 3602 / 2620 / 6222，余量约 5%）。 */
+const TOOL_DESC_LIMIT = 3800;
+const PARAM_DESC_LIMIT = 800;
+const TOTAL_DESC_LIMIT = 6600;
+
 describe('rgsearch 描述与标题断言', () => {
+  const paramDescriptions = Object.entries(rgsearchInputSchema.shape).map(
+    ([name, schema]) => [name, (schema as { description?: string }).description ?? ''] as const,
+  );
+  const allDescriptions = [rgsearchToolDescription, ...paramDescriptions.map(([, text]) => text)].join('\n');
+
   it('标题定位 ripgrep 引擎通用检索', () => {
     assert.match(rgsearchToolTitle, /ripgrep/i);
   });
 
-  it('描述声明引擎正则语法口径', () => {
-    assert.match(rgsearchToolDescription, /Rust regex syntax/);
-  });
-
-  it('描述声明 0 基物理行号与原始行文本、不经日志解析、不映射到文档行', () => {
-    assert.match(rgsearchToolDescription, /RAW line content/);
-    assert.match(rgsearchToolDescription, /0-based PHYSICAL line numbers/);
-    assert.match(rgsearchToolDescription, /never re-mapped to parsed/);
-    assert.match(rgsearchToolDescription, /no log parsing/);
-    assert.match(rgsearchToolDescription, /same .*numbering the log tools use/);
-  });
-
-  it('描述声明独立于驻留文档', () => {
-    assert.match(rgsearchToolDescription, /independent of any open document/);
-    assert.match(rgsearchToolDescription, /no "doc" routing/);
-  });
-
-  it('描述声明 rg 遍历口径：ignore/hidden 缺省、二进制跳过、编码转码', () => {
-    assert.match(rgsearchToolDescription, /ignore rules \(\.gitignore \/ \.ignore \/ \.rgignore\)/);
-    assert.match(rgsearchToolDescription, /hidden files are skipped by default/);
-    assert.match(rgsearchToolDescription, /binary files \(NUL bytes\) are silently skipped/);
-    assert.match(rgsearchToolDescription, /UTF-16 files are transcoded via BOM detection/);
-    assert.match(rgsearchToolDescription, /replacement characters/);
-  });
-
-  it('描述声明相对路径与分隔符口径', () => {
-    assert.match(rgsearchToolDescription, /relative to the search root/);
-    assert.match(rgsearchToolDescription, /"\/" separators/);
-  });
-
-  it('描述声明 case 三模式与缺省 sensitive', () => {
-    assert.match(rgsearchToolDescription, /"sensitive" \(default, rg default\)/);
-    assert.match(rgsearchToolDescription, /"smart"/);
-  });
-
-  it('描述声明 maxHits 缺省 100 与引擎硬帽取值域职责', () => {
-    assert.match(rgsearchToolDescription, /defaults to 100/);
-    assert.match(rgsearchToolDescription, /hard cap is 1000/);
-    assert.match(rgsearchToolDescription, /rejected by the engine/);
-    assert.match(rgsearchToolDescription, /validates argument shape only/);
-  });
-
-  it('描述声明三态语义与截断口径', () => {
-    assert.match(rgsearchToolDescription, /"count" returns the exact total hit count/);
-    assert.match(rgsearchToolDescription, /"files" returns a distribution/);
-    assert.match(rgsearchToolDescription, /never truncated/);
-    assert.match(rgsearchToolDescription, /hits returned equal the cap/);
-  });
-
-  it('描述声明大结果工作流：先 count 摸规模 → files 看分布 → glob 收窄 → offset 分页', () => {
-    assert.match(rgsearchToolDescription, /LARGE RESULT WORKFLOW/);
-    assert.match(rgsearchToolDescription, /mode "count" to learn the scale/);
-    assert.match(rgsearchToolDescription, /mode "files" to see which files/);
-    assert.match(rgsearchToolDescription, /narrow with "glob"/);
-    assert.match(rgsearchToolDescription, /page the details with "offset"/);
-  });
-
-  it('描述声明 glob 的 rg 原生口径与单文件豁免', () => {
-    assert.match(rgsearchToolDescription, /rg -g semantics/);
-    assert.match(rgsearchToolDescription, /"!" exclusion taking precedence/);
-    assert.match(rgsearchToolDescription, /default exclusions never apply to an explicit single-file path/);
-  });
-
-  it('描述声明白名单 glob 覆盖 ignore 逻辑与模式顺序靠后优先', () => {
-    assert.match(rgsearchToolDescription, /overrides any other ignore logic/);
-    assert.match(rgsearchToolDescription, /This always overrides any other ignore logic/);
-    assert.match(rgsearchToolDescription, /even when they are hidden or excluded by \.gitignore\/\.ignore/);
-    assert.match(rgsearchToolDescription, /"hidden"\/"noIgnore" switches do not apply to them/);
-    assert.match(rgsearchToolDescription, /when several patterns match one file the LAST one wins/);
-    assert.match(rgsearchToolDescription, /put the exclusion after the inclusion/);
-    assert.match(rgsearchToolDescription, /\["\*\.txt", "!\.hidden\.txt"\]/);
-  });
-
-  it('参数描述声明白名单 glob 覆盖口径与顺序语义', () => {
-    const globParam = rgsearchInputSchema.shape.glob;
-    assert.ok(globParam);
-    const described = globParam.description ?? '';
-    assert.match(described, /overrides any other ignore logic/);
-    assert.match(described, /the "hidden"\/"noIgnore" switches then have no effect on them/);
-    assert.match(described, /the LAST one wins/);
-    assert.match(described, /To narrow without widening, put the exclusion AFTER the inclusion/);
-  });
-
-  it('描述声明多行匹配与确定性遍历序', () => {
-    assert.match(rgsearchToolDescription, /like rg --multiline/);
-    assert.match(rgsearchToolDescription, /traversed in sorted order/);
-    assert.match(rgsearchToolDescription, /"offset" paging is stable/);
-  });
-
-  it('描述声明错误通道：路径错误与引擎权威', () => {
-    assert.match(rgsearchToolDescription, /TOOL_FILE_NOT_FOUND/);
-    assert.match(rgsearchToolDescription, /TOOL_FILE_UNREADABLE/);
-  });
-
-  it('描述声明允许根策略：白名单约束、未配置禁用、越界反馈与热加载', () => {
-    assert.match(rgsearchToolDescription, /ACCESS CONTROL/);
-    assert.match(rgsearchToolDescription, /allow-roots/);
-    assert.match(rgsearchToolDescription, /"allowRoots" in the search config file "search\.json" at the server deployment root/);
-    assert.match(rgsearchToolDescription, /entirely disabled and every call fails with TOOL_PATH_FORBIDDEN/);
-    assert.match(rgsearchToolDescription, /the error message explains how to configure it/);
-    assert.match(rgsearchToolDescription, /denied call lists the current allow-roots/);
-    assert.match(rgsearchToolDescription, /take effect on the next call \(no server restart needed\)/);
-    assert.match(
-      rgsearchToolDescription,
-      /When that file is missing the server writes it with built-in defaults/,
-      '描述点明缺失时自动生成配置（rgsearch-config-bootstrap）',
+  it('情报点全部覆盖（工具描述 + 参数描述合并检查）', () => {
+    const missing = INTELLIGENCE_POINTS.filter(([, pattern]) => !pattern.test(allDescriptions)).map(
+      ([label]) => label,
     );
+    assert.deepEqual(missing, [], `以下情报点未被任何描述覆盖：${missing.join('；')}`);
   });
 
-  it('描述声明超时部分结果：软上限、timedOut 与截断独立、部分计数不精确', () => {
-    assert.match(rgsearchToolDescription, /TIME BOUND/);
-    assert.match(rgsearchToolDescription, /default 20000 ms, soft cap at checkpoint granularity/);
-    assert.match(rgsearchToolDescription, /"timedOut": true/);
-    assert.match(rgsearchToolDescription, /independent of "truncated", which only reflects the maxHits cap/);
-    assert.match(rgsearchToolDescription, /partial counts and distributions in that case are not exact/);
-  });
-
-  it('描述声明缺省排除注入：不可解除与单文件豁免、逃生口', () => {
-    assert.match(rgsearchToolDescription, /merges its configured default exclusion globs/);
-    assert.match(rgsearchToolDescription, /cannot be un-excluded by caller globs/);
-    assert.match(rgsearchToolDescription, /pass the directory itself as "path"/);
-    assert.match(rgsearchToolDescription, /default exclusions never apply to an explicit single-file path/);
-  });
-
-  it('描述声明 GBK 优先编码探测与命中编码标注', () => {
-    assert.match(rgsearchToolDescription, /GBK-first heuristic/);
-    assert.match(rgsearchToolDescription, /detected-encoding hits carry an "encoding" label/);
-    assert.match(rgsearchToolDescription, /undetectable files keep the lossy fallback/);
+  it('三条硬约束留在工具描述内（只读工具描述也不丢）', () => {
+    assert.match(rgsearchToolDescription, /capped at 10 lines independently/);
+    assert.match(rgsearchToolDescription, /not a line-number range/);
+    assert.match(rgsearchToolDescription, /no "context" parameter/);
+    assert.match(rgsearchToolDescription, /defaults to 100/);
+    assert.match(rgsearchToolDescription, /hard cap 1000/);
   });
 
   it('path 入参描述声明允许根约束与禁用行为', () => {
@@ -260,5 +203,39 @@ describe('rgsearch 描述与标题断言', () => {
     assert.match(pathDesc, /allow-roots/);
     assert.match(pathDesc, /TOOL_PATH_FORBIDDEN/);
     assert.match(pathDesc, /lists the current allow-roots/);
+  });
+
+  it('描述体积在上限内（工具/单参数/合计）', () => {
+    assert.ok(
+      rgsearchToolDescription.length <= TOOL_DESC_LIMIT,
+      `工具描述 ${rgsearchToolDescription.length} 字符，超过上限 ${TOOL_DESC_LIMIT}`,
+    );
+    for (const [name, text] of paramDescriptions) {
+      assert.ok(text.length <= PARAM_DESC_LIMIT, `参数 ${name} 描述 ${text.length} 字符，超过上限 ${PARAM_DESC_LIMIT}`);
+    }
+    const total = rgsearchToolDescription.length + paramDescriptions.reduce((sum, [, t]) => sum + t.length, 0);
+    assert.ok(total <= TOTAL_DESC_LIMIT, `描述合计 ${total} 字符，超过上限 ${TOTAL_DESC_LIMIT}`);
+  });
+
+  it('参数面不因描述压缩而变（参数名、类型、必填性）', () => {
+    assert.deepEqual(Object.keys(rgsearchInputSchema.shape).sort(), [
+      'after',
+      'before',
+      'case',
+      'glob',
+      'hidden',
+      'maxHits',
+      'mode',
+      'multiline',
+      'noIgnore',
+      'offset',
+      'path',
+      'pattern',
+    ]);
+    assert.deepEqual(
+      rgsearchInputSchema.safeParse({ path: 'D:/logs', pattern: 'x' }).success,
+      true,
+      'path + pattern 仍是最小合法入参',
+    );
   });
 });

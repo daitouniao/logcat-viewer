@@ -14,7 +14,7 @@
 import koffi from 'koffi';
 
 import { ToolErrorCode } from '../contract.js';
-import { layoutVersionMismatchMessage, mapEngineError } from './codes.js';
+import { layoutVersionMismatchMessage, mapEngineError, type MappedEngineError } from './codes.js';
 import { resolveDllPath, type DllSource } from './discovery.js';
 import { decodePage, PageLayoutVersionError } from './layout.js';
 
@@ -25,12 +25,12 @@ export type SlotId = number;
 type LogcoreLib = ReturnType<typeof koffi.load>;
 type KoffiFn = ReturnType<LogcoreLib['func']>;
 
-/** 引擎操作失败：映射后的对外错误码与描述。 */
+/** 引擎操作失败：映射后的对外错误码与描述（含可选的结构化字段归属）。 */
 export class EngineOpError extends Error {
   readonly engineCode: number;
-  readonly mapped: { code: string; message: string };
+  readonly mapped: MappedEngineError;
 
-  constructor(engineCode: number, mapped: { code: string; message: string }) {
+  constructor(engineCode: number, mapped: MappedEngineError) {
     super(mapped.message);
     this.name = 'EngineOpError';
     this.engineCode = engineCode;
@@ -250,7 +250,7 @@ export class LogcoreBinding {
   }
 
   /** 取走线程本地的最近失败并映射；引擎未记录时返回 null。 */
-  private takeError(): { engineCode: number; mapped: { code: string; message: string } } | null {
+  private takeError(): { engineCode: number; mapped: MappedEngineError } | null {
     const out = [null];
     const rc = this.fn('takeLastError')(out);
     if (rc !== 0) return null;

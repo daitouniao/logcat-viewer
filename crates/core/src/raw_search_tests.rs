@@ -687,14 +687,46 @@ fn raw_search_context_not_counted() {
 }
 
 #[test]
-fn raw_search_context_invalid_rejected() {
-    let dir = temp_dir("rawsearch-ctxinv");
+fn raw_search_context_before_invalid_rejected() {
+    // 越界拒绝归属到具体一侧：前置越界只报 before，不出现合并字段名。
+    let dir = temp_dir("rawsearch-ctxinv-b");
     fs::write(dir.join("a.log"), "x\n").unwrap();
     let mut p = params(&dir, "x");
     p.before = Some(11);
     let err = super::raw_search(&p).unwrap_err();
     assert_eq!(err.code, error::INVALID_ARG);
-    assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("before/after"));
+    assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("before"));
+    let reason = err.params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(reason.contains("10"), "原因须携带硬帽数值: {reason}");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_context_after_invalid_rejected() {
+    // 后置越界只报 after；两侧独立计算，前置合法不影响后置拒绝。
+    let dir = temp_dir("rawsearch-ctxinv-a");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "x");
+    p.before = Some(10);
+    p.after = Some(11);
+    let err = super::raw_search(&p).unwrap_err();
+    assert_eq!(err.code, error::INVALID_ARG);
+    assert_eq!(err.params.get("field").and_then(|v| v.as_str()), Some("after"));
+    let reason = err.params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(reason.contains("10"), "原因须携带硬帽数值: {reason}");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_context_at_cap_accepted() {
+    // 硬帽边界：前后各 10 行仍受理（拒绝是严格大于，不是大于等于）。
+    let dir = temp_dir("rawsearch-ctxcap");
+    fs::write(dir.join("a.log"), "x\n").unwrap();
+    let mut p = params(&dir, "x");
+    p.before = Some(10);
+    p.after = Some(10);
+    let out = super::raw_search(&p).unwrap();
+    assert_eq!(hit_lines(&out), vec![1]);
     cleanup(&dir);
 }
 

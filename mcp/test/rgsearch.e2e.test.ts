@@ -423,4 +423,60 @@ describe('rgsearch 引擎端到端', () => {
       server.kill();
     }
   });
+
+  it('前置上下文越界：错误指明 before 与上限 10，不出现合并字段名', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        before: 11,
+      });
+      assert.equal(result.isError, true);
+      const error = (result.structuredContent as { error: { code: string; message: string } }).error;
+      assert.equal(error.code, 'TOOL_FAILED');
+      assert.match(error.message, /Invalid argument: before/);
+      assert.match(error.message, /10/, '须披露上限数值');
+      assert.doesNotMatch(error.message, /before\/after/, '不得只给合并字段名');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('后置上下文越界：错误指明 after 与上限 10，不出现合并字段名', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        after: 11,
+      });
+      assert.equal(result.isError, true);
+      const error = (result.structuredContent as { error: { code: string; message: string } }).error;
+      assert.equal(error.code, 'TOOL_FAILED');
+      assert.match(error.message, /Invalid argument: after/);
+      assert.match(error.message, /10/, '须披露上限数值');
+      assert.doesNotMatch(error.message, /before\/after/, '不得只给合并字段名');
+    } finally {
+      server.kill();
+    }
+  });
+
+  it('上下文恰在上限（前 10 后 10）仍受理', { ...dllGate, timeout: 60000 }, async () => {
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', {
+        path: fixtureDir,
+        pattern: 'error',
+        before: 10,
+        after: 10,
+      });
+      assert.notEqual(result.isError, true);
+    } finally {
+      server.kill();
+    }
+  });
 });

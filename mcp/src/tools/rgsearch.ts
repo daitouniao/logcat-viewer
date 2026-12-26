@@ -47,37 +47,37 @@ export const rgsearchInputSchema = z
   .object({
     /** 起始路径：文件或目录（必须落在服务端允许根白名单内）。 */
     path: z.string().min(1).describe(
-      'File or directory path to search. The path must be inside one of the configured search allow-roots; when no allow-roots are configured the tool is entirely disabled and every call fails with TOOL_PATH_FORBIDDEN (the error message explains how to configure it). A denied call lists the current allow-roots so you can pick a valid path',
+      'File or directory to search; must be inside one of the configured search allow-roots. With no allow-roots configured every call fails with TOOL_PATH_FORBIDDEN and a denied call lists the current allow-roots',
     ),
     /** Rust 正则语法（引擎正则语法口径）。 */
     pattern: z.string().min(1).describe(
-      'Rust regex syntax pattern (the engine regex dialect). A syntactically invalid pattern is rejected with TOOL_FAILED; the error message reports the offending pattern, its byte offset and line/column, and the engine diagnostic with a caret pointing at the offending character',
+      'Rust regex syntax. An invalid pattern is rejected with TOOL_FAILED; the error gives the offending pattern, its byte offset, line/column and the engine diagnostic with a caret',
     ),
     /** 结果形态三态：content（缺省）/ count / files。 */
     mode: z
       .union([z.literal('content'), z.literal('count'), z.literal('files')])
       .optional()
       .describe(
-        'Result shape: "content" returns hit details (default), "count" returns the exact total hit count and matched-file count across all files (full scan, ignores maxHits), "files" returns a per-file hit-count distribution',
+        '"content" (default) hit details; "count" exact total hits plus matched files across all files (full scan, ignores maxHits); "files" per-file hit counts in traversal order',
       ),
     /** 分页跳过（全局命中序跨文件累计，仅明细形态生效）。 */
     offset: z
       .number().int().nonnegative().optional()
       .describe(
-        'Skip the first N hits of the deterministic global hit order (traversal order, ascending line within a file; multi-line matches count by their start line). Applies to "content" mode only. Use for paging through large result sets',
+        'Skip the first N hits of the deterministic global hit order (sorted traversal, ascending line within a file; a multi-line match counts by its start line). "content" mode only; use for paging',
       ),
     /** glob 模式列表（rg 原生口径：相对路径匹配，`!` 排除优先；缺省排除叠加注入）。 */
     glob: z
       .array(z.string().min(1)).optional()
       .describe(
-        'Glob patterns (rg -g semantics, matched against the path relative to the search root): a pattern like *.log narrows the search to log files; prefix ! to exclude, e.g. a pair of *.log plus !node_modules/**. A whitelist glob (one WITHOUT "!") overrides any other ignore logic (ripgrep wording: "This always overrides any other ignore logic"): files it matches are searched even when they are hidden or excluded by .gitignore/.ignore, and the "hidden"/"noIgnore" switches then have no effect on them. When several patterns match the same file the LAST one wins: ["!a.txt", "*.txt"] still searches a.txt, while ["*.txt", "!a.txt"] excludes it. To narrow without widening, put the exclusion AFTER the inclusion, e.g. ["*.txt", "!.hidden.txt"]. The server additionally merges its configured default exclusion globs (common build-artifact directories) into directory searches and those cannot be un-excluded - to search inside an excluded directory, pass the directory itself as "path". Ignored when "path" is a single file (explicit files are always searched, matching rg behavior)',
+        'Glob patterns (rg -g semantics, matched against the path relative to the search root): *.log narrows the search; prefix "!" to exclude. A whitelist glob (one WITHOUT "!") overrides any other ignore logic: matched files are searched even when hidden or excluded by .gitignore/.ignore, and the "hidden"/"noIgnore" switches then have no effect on them. When several patterns match one file the LAST one wins, so to narrow without widening put the exclusion AFTER the inclusion, e.g. ["*.txt", "!.hidden.txt"]. The server merges its configured default exclusion globs into directory searches and they cannot be un-excluded by caller globs - to search inside an excluded directory, pass the directory itself as "path". Ignored when "path" is a single file',
       ),
     /** 大小写三模式：sensitive（缺省）/ insensitive / smart。 */
     case: z
       .union([z.literal('sensitive'), z.literal('insensitive'), z.literal('smart')])
       .optional()
       .describe(
-        'Case mode: "sensitive" (default, rg default), "insensitive", or "smart" (case-insensitive when the pattern is all lowercase, case-sensitive when it contains uppercase)',
+        '"sensitive" (default, rg default), "insensitive", or "smart" (insensitive when the pattern is all lowercase, sensitive when it contains uppercase)',
       ),
     /**
      * 结果上限：content 限命中条数、files 限文件数、count 不适用；
@@ -86,35 +86,37 @@ export const rgsearchInputSchema = z
     maxHits: z
       .number().int().positive().optional()
       .describe(
-        'Cap on returned hits in "content" mode or listed files in "files" mode (the count in "count" mode is never capped). Defaults to 100; the engine hard cap is 1000 and exceeding it is rejected by the engine as an error (truncation sets "truncated": true)',
+        'Cap on hits in "content" mode or listed files in "files" mode (the "count" total is never capped). Defaults to 100; engine hard cap 1000 and beyond it the engine rejects the call; truncation sets "truncated": true',
       ),
     /** 前置上下文行数（缺省 0；仅明细形态生效，其余形态忽略）。 */
     before: z
       .number().int().nonnegative().optional()
       .describe(
-        'Context lines before each hit (each with its own line number and raw text; window clamped to the file boundary, never counts toward maxHits). Defaults to 0; ignored in "count"/"files" modes',
+        'Context LINES before each hit - a count, not a line-number range. Capped at 10 (larger values are rejected by the engine); the cap applies to "before" and "after" independently. Defaults to 0; ignored in "count"/"files" modes',
       ),
     /** 后置上下文行数（缺省 0；仅明细形态生效，其余形态忽略）。 */
     after: z
       .number().int().nonnegative().optional()
-      .describe('Context lines after each hit (same semantics as "before"). Defaults to 0; ignored in "count"/"files" modes'),
+      .describe(
+        'Context LINES after each hit - not a line-number range. Same semantics as "before", same independent cap of 10. Defaults to 0; ignored in "count"/"files" modes',
+      ),
     /** 多行匹配（缺省否）。 */
     multiline: z
       .boolean().optional()
       .describe(
-        'Allow the pattern to match across line boundaries (default false); a multi-line hit reports its start line and the full matched line block as text, as rg --multiline prints',
+        'Allow matches across line boundaries (default false); a multi-line hit reports its start line and the full matched block as text, as rg --multiline prints',
       ),
     /** 搜索隐藏文件与隐藏目录（缺省跳过）。 */
     hidden: z
       .boolean().optional()
       .describe(
-        'Also search hidden files and directories (dot-prefixed). Defaults to false (skipped, rg default); irrelevant when "path" is a single file',
+        'Also search hidden files and directories (default false, rg default); irrelevant when "path" is a single file',
       ),
     /** 无视 ignore 规则（缺省尊重）。 */
     noIgnore: z
       .boolean().optional()
       .describe(
-        'Ignore .gitignore / .ignore / .rgignore rules (rg --no-ignore). Defaults to false (rules are respected); irrelevant when "path" is a single file',
+        'Ignore .gitignore / .ignore / .rgignore rules (rg --no-ignore); defaults to false. Irrelevant when "path" is a single file',
       ),
   })
   .strict();
@@ -123,75 +125,51 @@ export const rgsearchToolTitle = 'Search files and directories with the ripgrep 
 
 export const rgsearchToolDescription =
   'Search files or directory trees with the ripgrep engine (grep-regex / grep-searcher): ' +
-  'recursive multi-file line search that is completely independent of any open document — ' +
-  '"path" may be any file or directory inside the configured allow-roots and no "doc" routing is involved. ' +
-  'This tool can also be served as the only data tool of a search-only server instance (the ' +
-  'log tools are then not registered at all); its arguments, results and errors are identical ' +
-  'in either instance. Hit text is the RAW ' +
-  'line content with 0-based PHYSICAL line numbers: lines are never re-mapped to parsed ' +
-  'document rows, no log parsing or folding is applied, and these numbers are the same ' +
-  '0-based numbering the log tools use (identical to the editor line number minus one). ' +
-  'Regular expressions use Rust regex syntax; a ' +
-  'syntactically invalid pattern is rejected with TOOL_FAILED and the error message ' +
-  'reports the offending pattern, its byte offset and line/column, and the engine ' +
-  'diagnostic with a caret pointing at the offending character. Directory ' +
-  'searches follow rg traversal semantics: ignore rules (.gitignore / .ignore / .rgignore) ' +
-  'are respected and hidden files are skipped by default (toggle with "noIgnore" / ' +
-  '"hidden"); binary files (NUL bytes) are silently skipped; UTF-16 files are transcoded ' +
-  'via BOM detection, non-BOM non-UTF-8 text files are probed with a GBK-first heuristic and ' +
-  'detected-encoding hits carry an "encoding" label, while undetectable files keep the ' +
-  'lossy fallback (undecodable bytes rendered as replacement characters); file ' +
-  'paths in results are shown relative to the search root with "/" separators. Result ' +
-  'shapes ("mode"): "content" (default) returns hits with path, line, text and optional ' +
-  'context; "count" returns the exact total hit count plus the number of matched files ' +
-  '(full scan, output stays tiny); "files" returns a distribution of hit counts per file ' +
-  '(in traversal order). Case modes: "sensitive" (default, rg default), "insensitive", or ' +
-  '"smart" (insensitive when the pattern is all lowercase, sensitive when it contains ' +
-  'uppercase). Caps: "maxHits" defaults to 100 and caps hits in "content" mode or listed ' +
-  'files in "files" mode; the engine hard cap is 1000 and exceeding it is rejected by the ' +
-  'engine (value-domain validation is the engine\'s authority — the server validates ' +
-  'argument shape only). Context lines: "before" and "after" (integers, default 0) add that ' +
-  'many surrounding lines to each hit in "content" mode; every context line carries its own ' +
-  'line number and raw text, it never counts toward "maxHits", and the window is clamped at ' +
-  'the file boundary; both are ignored in "count"/"files" modes. They are the only context ' +
-  'arguments — there is no "context" parameter, unknown arguments are rejected outright, so ' +
-  'request surrounding lines with "before"/"after" and read them back from each hit\'s ' +
-  '"context" array. Globs follow rg -g semantics matched against the path relative ' +
-  'to the search root with "!" exclusion taking precedence; a whitelist glob (one without ' +
-  '"!") overrides any other ignore logic (ripgrep wording: "This always overrides any ' +
-  'other ignore logic"), so files it matches are searched even when they are hidden or ' +
-  'excluded by .gitignore/.ignore - the "hidden"/"noIgnore" switches do not apply to them; ' +
-  'when several patterns match one file the LAST one wins, so to narrow without widening ' +
-  'put the exclusion after the inclusion, e.g. ["*.txt", "!.hidden.txt"]; the server merges its ' +
-  'configured default exclusion globs (common build-artifact directories: node_modules, ' +
-  'target, dist, build, bin, obj, .git, ...) into every directory search and they cannot ' +
-  'be un-excluded by caller globs — to search inside an excluded directory, pass the ' +
-  'directory itself as "path" (default exclusions never apply to an explicit single-file ' +
-  'path, matching rg behavior); ' +
-  '"multiline" allows cross-line matches reported as the full matched line block like rg ' +
-  '--multiline. TIME BOUND: every search is bounded by a server-configured time limit ' +
-  '(default 20000 ms, soft cap at checkpoint granularity); when the limit triggers the ' +
-  'scan stops and the call returns the hits collected so far with "timedOut": true — ' +
-  'independent of "truncated", which only reflects the maxHits cap; partial counts and ' +
-  'distributions in that case are not exact. LARGE RESULT WORKFLOW: when you expect many hits, first call with ' +
-  'mode "count" to learn the scale, then mode "files" to see which files hold the hits, ' +
-  'narrow with "glob" (e.g. one noisy file), and finally page the details with "offset" + ' +
-  '"maxHits" instead of pulling everything into context. ACCESS CONTROL: every search ' +
-  'path must be inside one of the configured allow-roots ("allowRoots" in the search ' +
-  'config file "search.json" at the server deployment root, next to the dist directory); ' +
-  'when no allow-roots are configured the tool is entirely disabled and every call fails ' +
-  'with TOOL_PATH_FORBIDDEN — the error message explains how to configure it, and a ' +
-  'denied call lists the current allow-roots so you can pick a valid path. When that file ' +
-  'is missing the server writes it with built-in defaults (empty allow-roots, so the tool ' +
-  'stays disabled until an allow-root is filled in). Configuration ' +
-  'changes take effect on the next call (no server restart needed). Truncation: when the cap is ' +
-  'reached the scan stops and "truncated" is true (hits returned equal the cap); in ' +
-  '"count" mode the total is never truncated. Errors: a missing path fails with ' +
-  'TOOL_FILE_NOT_FOUND, unreadable paths with TOOL_FILE_UNREADABLE, invalid regexes or ' +
-  'values beyond engine caps are rejected by the engine and surfaced as errors — the ' +
-  'server validates argument shape only. Deterministic ordering: files are traversed in ' +
-  'sorted order and hits ascend by line within a file, so "offset" paging is stable ' +
-  'across calls.';
+  'recursive multi-file line search, independent of any open document — "path" is any file or ' +
+  'directory inside the configured allow-roots, with no "doc" routing. It can also be the only ' +
+  'data tool of a search-only server instance (the log tools are then not registered at all); ' +
+  'its arguments, results and errors are identical in either instance.\n\n' +
+  'Hits: the RAW line content with 0-based PHYSICAL line numbers, never re-mapped to parsed ' +
+  'document rows (no log parsing or folding) — the same 0-based numbering the log tools use ' +
+  '(editor line number minus one). Paths are relative to the search root with "/" separators; ' +
+  'files are traversed in sorted order and hits ascend by line, so "offset" paging is ' +
+  'stable.\n\n' +
+  'Shapes: "content" (default) hit details, "count" exact total hits plus matched files (full ' +
+  'scan, ignores maxHits), "files" per-file counts — see each parameter for mode, case and the ' +
+  'other rules.\n\n' +
+  'Caps: "maxHits" defaults to 100, engine hard cap 1000 — beyond it the engine rejects the ' +
+  'call (value-domain validation is the engine\'s authority; the server validates argument ' +
+  'shape only); reaching the cap sets "truncated": true with hits returned equal the cap, ' +
+  'while "count" totals are never truncated.\n\n' +
+  'Context lines: "before" and "after" (integers, default 0) add that many surrounding lines to ' +
+  'each hit in "content" mode — they are COUNTS of lines per hit, not a line-number range. ' +
+  'Each side is capped at 10 lines independently (above 10 is rejected by the engine), every ' +
+  'line carries its own line number and raw text, it never counts toward "maxHits", and the ' +
+  'window is clamped at the file boundary; both are ignored in "count"/"files" modes. There is ' +
+  'no "context" parameter — unknown arguments are rejected outright, so pass "before"/"after" ' +
+  'and read them back from each hit\'s "context" array.\n\n' +
+  'Traversal (directories): ignore rules (.gitignore / .ignore / .rgignore) are respected, ' +
+  'hidden files are skipped by default (toggle with "noIgnore" / "hidden"), binary files (NUL ' +
+  'bytes) are silently skipped; UTF-16 files are transcoded via BOM detection, non-BOM ' +
+  'non-UTF-8 files are probed with a GBK-first heuristic and detected hits carry an "encoding" ' +
+  'label, undetectable files keep the lossy fallback (replacement characters). Glob rules: ' +
+  'see "glob"; "multiline" reports cross-line matches as the full ' +
+  'matched block like rg --multiline.\n\n' +
+  'TIME BOUND: every search has a server-configured limit (default 20000 ms, soft cap at ' +
+  'checkpoint granularity); on trigger the scan stops and returns the hits collected so far ' +
+  'with "timedOut": true — independent of "truncated", which only reflects the maxHits cap; ' +
+  'partial counts and distributions are then not exact.\n\n' +
+  'LARGE RESULT WORKFLOW: check mode "count" for the scale, then "files" for which files ' +
+  'hold the hits, narrow with "glob", and page with "offset" + "maxHits".\n\n' +
+  'ACCESS CONTROL: every search path must be inside the configured allow-roots ("allowRoots" ' +
+  'in "search.json" at the server deployment root); with none ' +
+  'configured the tool is entirely disabled and every call fails with TOOL_PATH_FORBIDDEN — ' +
+  'the error explains how to configure it and a denied call lists the current allow-roots; a ' +
+  'missing file is written with built-in defaults (empty allow-roots) and changes take effect ' +
+  'on the next call (no server restart needed).\n\n' +
+  'Errors: a missing path fails with TOOL_FILE_NOT_FOUND, unreadable paths with ' +
+  'TOOL_FILE_UNREADABLE; invalid regexes and out-of-cap values are rejected by the engine and ' +
+  'surfaced as errors (the server validates argument shape only).';
 
 export function createRgsearchTool(engine: LogcoreEngine): {
   name: string;

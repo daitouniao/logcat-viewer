@@ -196,14 +196,16 @@ function withOpenPath(error: unknown, path: string): ToolError {
 /**
  * 打开阶段的引擎错误描述（可单测的纯函数，design D1/D7）。
  *
- * 引擎已把失败归因到具体字段时，描述按参数类形态指明该字段（不外露引擎码）；
- * 否则沿用既有文案，保留「打开失败需重开文档」的提示。
+ * 引擎已把失败归因到具体字段时，描述按参数类形态指明该字段与引擎原因原文
+ * （含约束数值），不外露引擎码；否则沿用既有文案，保留「打开失败需重开文档」
+ * 的提示。
  */
 export function openEngineErrorMessage(code: number, params: unknown): string {
   const p = (params ?? {}) as Record<string, unknown>;
   const field = typeof p['field'] === 'string' ? p['field'] : '';
   if (field !== '') {
-    return invalidArgumentMessage(field);
+    const reason = typeof p['reason'] === 'string' ? p['reason'] : '';
+    return invalidArgumentMessage(field, reason);
   }
   return `Logcore failed during load (engine code ${code}); reopen the document`;
 }
@@ -1486,11 +1488,10 @@ export class DocumentManager {
       } catch (error) {
         if (error instanceof ToolError && error.code === ToolErrorCode.Failed) {
           // 引擎受理守卫与选项校验一律 InvalidArg(field=…)（design D3/D4）：
-          // 按字段归属分流——format/columns 归选项拒绝（保留字段归属，D3），
-          // 其余归既有目标路径拒绝口径并回显路径。
-          const field = error.message.startsWith('Invalid argument: ')
-            ? error.message.slice('Invalid argument: '.length)
-            : '';
+          // 按结构化字段归属分流——format/columns 归选项拒绝（保留字段归属，
+          // D3），其余归既有目标路径拒绝口径并回显路径。字段取自错误对象的
+          // `field` 属性，不反解描述文本（文案可自由演进，D4）。
+          const field = error.field ?? '';
           if (field === 'format' || field === 'columns') {
             throw new ToolError(
               ToolErrorCode.Failed,

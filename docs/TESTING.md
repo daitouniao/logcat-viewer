@@ -9,9 +9,9 @@
 | 面 | 命令 | 用例数 | 前置与备注 |
 | -- | ---- | ------ | ---------- |
 | cs | `dotnet test tests/logcat.Tests/logcat.Tests.csproj -c Release`（en-US，见 §3.4） | **954** | 普通终端 954/954；AI 沙箱内失败条数随会话策略浮动（9~10 条），全部为目录删除 / spool / 维护清理伪失败类（§3.5/§3.7），判定按类不看总数 |
-| rust | `cargo test --workspace -- --test-threads=1` | **core 1205 + cabi 78 = 1283 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
+| rust | `cargo test --workspace -- --test-threads=1` | **core 1207 + cabi 78 = 1285 过**（另 2 条 `#[ignore]` 不计） | **必须串行**（§6）；C# IT 需先 `cargo build` 产 debug dll；构建前置同级 ripgrep clone（`docs/BUILDING.md`，change rg-kernel-search） |
 | next | `dotnet test logcat-next/Next.Tests/Next.Tests.csproj -c Release` | **1147** | 前置同上（装载层探测 debug dll，独立 worktree 可用 `LOGCORE_DLL` 指主仓 debug dll）；沙箱内须把 TMP/TEMP 指到仓库内目录，否则 testhost 写 `%TEMP%` 被拒会出现伪失败 |
-| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **560** | 引擎 e2e 启用时零跳过；无 dll 口径下 abi-info 与 dll 门控用例按既有规则跳过（条数未单独记录）。并跑用例多时用 `node --test --test-concurrency=6`（默认并发下单个服务端握手 5 秒超时易被机器负载挤红，属运行器排队而非用例失败） |
+| mcp | `npm --prefix mcp test`（`LOGCAT_LOGCORE_DLL` 指 debug dll） | **558** | 引擎 e2e 启用时零跳过；无 dll 口径下 abi-info 与 dll 门控用例按既有规则跳过（条数未单独记录）。并跑用例多时用 `node --test --test-concurrency=6`（默认并发下单个服务端握手 5 秒超时易被机器负载挤红，属运行器排队而非用例失败） |
 
 覆盖率（独立采样口径，随用例增长不自动刷新）：
 
@@ -416,7 +416,7 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 
 - **必须串行**（`--test-threads=1`）：代理实例注册表与 `shutdown` 是进程全局状态，
   默认并行会出现互踩的伪失败。报告时写明「串行口径 N 条」。
-- **当前基线**：core **1205** + cabi **78** = **1283 过 / 2 ignored**（2026-12-25 实测；
+- **当前基线**：core **1207** + cabi **78** = **1285 过 / 2 ignored**（2026-12-26 实测；
   ignored 用例为双进程活性验证与真实样本探针，`--ignored` 单跑）。
 - **前置**：C# IT 要求先 `cargo build`（产出 `logcore/target/debug/logcore.dll` 与
   `logcore-test-proxy.exe`，探测顺序见 [`BUILDING.md`](BUILDING.md)）。缺 dll 时 IT 以
@@ -441,7 +441,7 @@ console 命令行的 `--exclude` / `--exclude-byfile` 每个参数只吃**一个
 | `npm --prefix mcp run test:coverage` | 同上并输出 Node 内置覆盖率 |
 | `npm --prefix mcp run harness` | 手工验收台：网页把 stdio 服务端桥成 HTTP（需先 build） |
 
-- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：全量 **560/560 零跳过**（2026-12-25 实测）；
+- **当前基线**（引擎 e2e 启用，`LOGCAT_LOGCORE_DLL` 指 debug dll）：全量 **558/558 零跳过**（2026-12-26 实测）；
   发现链回退 run（清空变量走 devtree，CI 同款步骤）**1/1**——探针断言命中 devtree 后，
   只跑一条真实数据访问用例（`--test-name-pattern` 定点），其余业务断言由主 run 覆盖。
 - **并发与握手超时**：全量并跑用例较多时，单个服务端 5 秒握手超时会被机器负载挤红

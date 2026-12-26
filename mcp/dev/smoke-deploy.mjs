@@ -115,6 +115,30 @@ function check(label, condition, detail = '') {
   }
 }
 
+/** 上下文硬帽披露 + 越界文案断言（两个实例面都要跑，change invalid-arg-error-detail D8）。 */
+async function checkContextCapDisclosure(rgsearchTool) {
+  check(
+    'rgsearch 描述披露上下文硬帽 10 行（两侧独立、非行号区间）',
+    /capped at 10 lines independently/.test(rgsearchTool?.description ?? '') &&
+      /not a line-number range/.test(rgsearchTool?.description ?? ''),
+  );
+  for (const side of ['before', 'after']) {
+    const rejected = await send('tools/call', {
+      name: 'rgsearch',
+      arguments: { path: fixturePath, pattern: 'FATAL', [side]: 11 },
+    });
+    const message = String(rejected.result?.structuredContent?.error?.message ?? '');
+    check(
+      `rgsearch 上下文越界错误指明 ${side} 与上限 10`,
+      rejected.result?.isError === true &&
+        message.includes(`Invalid argument: ${side}`) &&
+        message.includes('10') &&
+        !message.includes('before/after'),
+      message,
+    );
+  }
+}
+
 try {
   const handshake = await send('initialize', {
     protocolVersion: '2025-06-18',
@@ -161,6 +185,9 @@ try {
       '仅检索实例自述缓存如实不可用',
       info.result?.isError !== true && info.result?.structuredContent?.cache?.available === false,
       JSON.stringify(info.result?.structuredContent?.cache ?? {}),
+    );
+    await checkContextCapDisclosure(
+      (listed.result?.tools ?? []).find((tool) => tool.name === 'rgsearch'),
     );
   } else {
     const crashesTool = (listed.result?.tools ?? []).find((tool) => tool.name === 'crashes');
@@ -261,6 +288,7 @@ try {
     /Context lines: "before" and "after"/.test(rgsearchTool?.description ?? '') &&
       /no "context" parameter/.test(rgsearchTool?.description ?? ''),
   );
+  await checkContextCapDisclosure(rgsearchTool);
   check(
     'close 描述披露按标识关闭与活跃文档口径',
     /optional "doc"/.test(closeTool?.description ?? '') &&

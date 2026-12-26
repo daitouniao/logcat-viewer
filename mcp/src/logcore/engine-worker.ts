@@ -179,6 +179,7 @@ function fail(error: unknown): ResponseError {
       kind: 'engine',
       code: error.mapped.code,
       message: error.mapped.message,
+      ...(error.mapped.field !== undefined ? { field: error.mapped.field } : {}),
       engineCode: error.engineCode,
     };
   }

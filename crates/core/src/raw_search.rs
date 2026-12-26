@@ -517,11 +517,19 @@ pub fn raw_search(params: &RawSearchParams) -> CoreResult<RawSearchOutput> {
             &format!("must not exceed {MAX_OFFSET_CAP}"),
         ));
     }
+    // 上下文硬帽按侧别独立校验：拒绝归属到具体字段（`before` / `after`），
+    // 调用方据此判断哪一侧越界（change invalid-arg-error-detail）。
     let before = params.before.unwrap_or(0);
-    let after = params.after.unwrap_or(0);
-    if before > MAX_CONTEXT_CAP || after > MAX_CONTEXT_CAP {
+    if before > MAX_CONTEXT_CAP {
         return Err(invalid_arg(
-            "before/after",
+            "before",
+            &format!("must not exceed {MAX_CONTEXT_CAP}"),
+        ));
+    }
+    let after = params.after.unwrap_or(0);
+    if after > MAX_CONTEXT_CAP {
+        return Err(invalid_arg(
+            "after",
             &format!("must not exceed {MAX_CONTEXT_CAP}"),
         ));
     }

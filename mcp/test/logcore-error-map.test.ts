@@ -171,6 +171,38 @@ describe('binding error map', () => {
     assert.doesNotMatch(mapped.message, /engine code/i, '不得泄漏引擎原始错误码');
   });
 
+  it('参数类拒绝带原因时，描述含字段名与引擎原因原文（含约束数值）', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.InvalidArg,
+      params: { field: 'before', reason: 'must not exceed 10' },
+    });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.equal(mapped.message, 'Invalid argument: before (must not exceed 10)');
+    assert.equal(mapped.field, 'before', '结构化字段须随映射结果返回');
+    assert.doesNotMatch(mapped.message, /InvalidArg|engine code/i);
+  });
+
+  it('参数类拒绝缺原因（不同代引擎）时降级为仅字段名，不编造数值', () => {
+    const mapped = mapEngineError({ code: EngineCode.InvalidArg, params: { field: 'after' } });
+    assert.equal(mapped.code, ToolErrorCode.Failed);
+    assert.equal(mapped.message, 'Invalid argument: after');
+    assert.equal(mapped.field, 'after');
+    assert.doesNotMatch(mapped.message, /\d/, '不得自行编造约束数值');
+  });
+
+  it('参数类拒绝原因键为空串时同样降级为仅字段名', () => {
+    const mapped = mapEngineError({
+      code: EngineCode.InvalidArg,
+      params: { field: 'mode', reason: '' },
+    });
+    assert.equal(mapped.message, 'Invalid argument: mode');
+  });
+
+  it('非参数类失败不携带结构化字段', () => {
+    const mapped = mapEngineError({ code: EngineCode.NotFound, params: { path: 'C:\\logs\\a.log' } });
+    assert.equal(mapped.field, undefined);
+  });
+
   it('无字段归属的失败沿用既有兜底文案', () => {
     const mapped = mapEngineError({ code: EngineCode.InvalidArg, params: {} });
     assert.equal(mapped.code, ToolErrorCode.Failed);
@@ -235,5 +267,13 @@ describe('open engine error message', () => {
   it('打开阶段无字段归属：沿用既有文案与重开提示', () => {
     const message = openEngineErrorMessage(EngineCode.InvalidArg, {});
     assert.equal(message, 'Logcore failed during load (engine code 6); reopen the document');
+  });
+
+  it('打开阶段字段归属带原因时同样给出原因原文', () => {
+    const message = openEngineErrorMessage(EngineCode.InvalidArg, {
+      field: 'options.encoding',
+      reason: 'unknown encoding name',
+    });
+    assert.equal(message, 'Invalid argument: options.encoding (unknown encoding name)');
   });
 });
