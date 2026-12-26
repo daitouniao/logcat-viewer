@@ -29,9 +29,6 @@ pub const MAX_HITS_CAP: u64 = 1000;
 pub const MAX_CONTEXT_CAP: usize = 10;
 /// offset 宽松上限（防误传超大值引发长时间空扫描，design D7）。
 pub const MAX_OFFSET_CAP: u64 = 1_000_000;
-/// 编码探测读取的文件头部字节数（design D2：头部启发式，控制探测开销）。
-const ENCODING_PROBE_BYTES: usize = 64 * 1024;
-
 /// 结果形态三态（spec「结果形态三态」）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -218,60 +215,122 @@ fn build_searcher(mode: Mode, before: usize, after: usize, multiline: bool) -> S
 /// UTF-8 → 否；头部可被 GBK 严格解码（无错误）且含 CJK 字符 → 是。头部边界
 /// 截断多字节序列按解码失败处理回落原始口径，不影响正确性。
 ///
-/// 探测命中的文件由调用方整读后以 GBK 解码为 UTF-8 再行搜索（grep-searcher
-/// 原生转码不支持 GBK），解码遇错（超出头部的非 GBK 序列）时回落原始字节
-/// lossy 口径且不携带编码标注。
+/// 编码判定窗口：从**首个非 ASCII 字节**起算，取至多该长度的字节做 GBK 严格解码判定。
+/// 纯 ASCII 前缀不参与判定——长 ASCII 日志头不得把整文件判否（change rgsearch-gbk-large-file D1）。
+const ENCODING_JUDGE_BYTES: usize = 64 * 1024;
+
+/// 探测扫描的块粒度（顺序读，内存 O(块)）。
+const ENCODING_SCAN_CHUNK: usize = 64 * 1024;
+
+/// 探测/转码共用的文件体积上限：超过即不探测、不转码（原始字节口径，不标注）。
+/// 单一数避免「探测允许、转码拒绝」的自相矛盾（design D2）。
 const ENCODING_PROBE_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// 判定窗口内允许的替换字符上限：`≤` 该值视为「个别非法字节」，不否决 GBK 判定。
+/// 取小值既容忍日志里的零星坏字节，也能把「非 GBK 编码」按大量替换字符排除。
+const GBK_PROBE_MAX_REPLACEMENTS: usize = 2;
+
+/// 判定窗口内的字符是否属于 GBK 常见中文区（CJK 统一表意 / CJK 标点 / 全角形式）。
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)      // CJK 统一表意
+        || ('\u{3000}'..='\u{303F}').contains(&c) // CJK 标点
+        || ('\u{FF00}'..='\u{FFEF}').contains(&c) // 全角形式
+}
+
 fn probe_is_gbk(path: &Path) -> bool {
+    probe_is_gbk_with_limit(path, ENCODING_PROBE_FILE_LIMIT)
+}
+
+/// GBK 探测（design D1）：顺序扫描越过纯 ASCII 前缀，到首个非 ASCII 字节再判定。
+///
+/// 判否条件：文件超过上限、含 BOM、任一处含 NUL、全程无 ASCII 之外的字节、
+/// 非 ASCII 处为合法 UTF-8（真 UTF-8 护栏）、或判定窗口无法 GBK 严格解码 / 不含 CJK。
+fn probe_is_gbk_with_limit(path: &Path, file_limit: u64) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if meta.len() > ENCODING_PROBE_FILE_LIMIT {
+    let len = meta.len();
+    if len > file_limit {
         return false;
     }
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut head = [0u8; ENCODING_PROBE_BYTES];
-    let mut filled = 0usize;
-    while filled < head.len() {
-        match file.read(&mut head[filled..]) {
+    let mut chunk = vec![0u8; ENCODING_SCAN_CHUNK];
+    let mut judge: Vec<u8> = Vec::new();
+    let mut consumed: u64 = 0;
+    let mut first_chunk = true;
+    loop {
+        let n = match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => n,
             Err(_) => return false,
+        };
+        let piece = &chunk[..n];
+        if first_chunk {
+            first_chunk = false;
+            if piece.starts_with(&[0xEF, 0xBB, 0xBF])
+                || piece.starts_with(&[0xFF, 0xFE])
+                || piece.starts_with(&[0xFE, 0xFF])
+            {
+                return false;
+            }
+        }
+        if piece.contains(&0) {
+            return false;
+        }
+        if judge.is_empty() {
+            if let Some(pos) = piece.iter().position(|b| *b >= 0x80) {
+                judge.extend_from_slice(&piece[pos..]);
+            }
+        } else {
+            judge.extend_from_slice(piece);
+        }
+        consumed += n as u64;
+        if judge.len() >= ENCODING_JUDGE_BYTES || consumed >= len {
+            break;
         }
     }
-    let head = &head[..filled];
-    if head.starts_with(&[0xEF, 0xBB, 0xBF])
-        || head.starts_with(&[0xFF, 0xFE])
-        || head.starts_with(&[0xFE, 0xFF])
-        || head.contains(&0)
-    {
+    if judge.is_empty() {
+        // 全程纯 ASCII（或空文件）：两种编码下字节等价，维持原始口径即可。
         return false;
     }
-    if std::str::from_utf8(head).is_ok() {
+    let at_eof = consumed >= len;
+    let window = if judge.len() > ENCODING_JUDGE_BYTES {
+        &judge[..ENCODING_JUDGE_BYTES]
+    } else {
+        &judge[..]
+    };
+    // 真 UTF-8 护栏：窗口为合法 UTF-8 即判否；窗口恰截断在多字节字符中间同样视为 UTF-8。
+    match std::str::from_utf8(window) {
+        Ok(_) => return false,
+        Err(e) if e.error_len().is_none() && !at_eof => return false,
+        Err(_) => {}
+    }
+    // 判定窗口可能截断在 GBK 双字节中间，也可能含个别非法字节：按宽松解码统计
+    // 替换字符，个位数替换视为「个别非法字节」不否决判定（design D3）；替换字符
+    // 过多说明不是 GBK，判否。
+    let (text, _, _) = encoding_rs::GBK.decode(window);
+    let replaced = text.chars().filter(|c| *c == '\u{FFFD}').count();
+    if replaced > GBK_PROBE_MAX_REPLACEMENTS {
         return false;
     }
-    let (text, _, had_errors) = encoding_rs::GBK.decode(head);
-    if had_errors {
-        return false;
-    }
-    text.chars().any(|c| {
-        ('\u{4E00}'..='\u{9FFF}').contains(&c)      // CJK 统一表意
-            || ('\u{3000}'..='\u{303F}').contains(&c) // CJK 标点
-            || ('\u{FF00}'..='\u{FFEF}').contains(&c) // 全角形式
-    })
+    text.chars().any(is_cjk)
 }
 
 /// GBK 探测命中文件的搜索输入：整读 + GBK 解码为 UTF-8（行结构不变，GBK 尾
-/// 字节域不含 0x0A/0x0D，无虚假换行）。解码遇错回落 None（调用方按原始字节
-/// lossy 口径搜索，不带编码标注）。
+/// 字节域不含 0x0A/0x0D，无虚假换行）。
+///
+/// 个别非法字节不再导致整文件放弃（design D3）：解码结果照常返回（非法字节呈
+/// U+FFFD），调用方仍按来源编码标注参与搜索——单个坏字节不得让整文件退回无标注
+/// 的 lossy 口径。文件超过上限或读取失败时返回 None（调用方走原始字节口径）。
 fn gbk_transcoded(path: &Path) -> Option<Vec<u8>> {
-    let raw = fs::read(path).ok()?;
-    let (text, _, had_errors) = encoding_rs::GBK.decode(&raw);
-    if had_errors {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > ENCODING_PROBE_FILE_LIMIT {
         return None;
     }
+    let raw = fs::read(path).ok()?;
+    let (text, _, _) = encoding_rs::GBK.decode(&raw);
     Some(text.into_owned().into_bytes())
 }
 

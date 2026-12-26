@@ -985,6 +985,79 @@ fn raw_search_gbk_invalid_sequence_stays_lossy() {
 }
 
 #[test]
+fn raw_search_gbk_ascii_prefix_hit() {
+    // 长 ASCII 日志头（越过判定窗口）不得把 GBK 正文判否（change rgsearch-gbk-large-file 根因 A）。
+    let dir = temp_dir("rawsearch-gbkprefix");
+    let mut bytes: Vec<u8> = Vec::new();
+    while bytes.len() < 70_000 {
+        bytes.extend_from_slice(b"2026-12-26 10:00:00 INFO boot stage ready\n");
+    }
+    let (cn, _, _) = encoding_rs::GBK.encode("错误: 空指针异常\n");
+    bytes.extend_from_slice(cn.as_ref());
+    fs::write(dir.join("a.log"), &bytes).unwrap();
+    let out = run(&params(&dir, "空指针"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].encoding.as_deref(), Some("GBK"));
+    assert_eq!(hits[0].text, "错误: 空指针异常");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_gbk_bad_tail_byte_keeps_transcode() {
+    // 探测判是后，个别非法字节不得让整文件退回无标注 lossy（根因 B）。
+    let dir = temp_dir("rawsearch-gbktail");
+    let (cn, _, _) = encoding_rs::GBK.encode("错误: 空指针异常\n第二行中文\n");
+    let mut bytes = cn.into_owned();
+    bytes.push(0xFF);
+    bytes.extend_from_slice(b"\nplain\n");
+    fs::write(dir.join("a.log"), &bytes).unwrap();
+    let out = run(&params(&dir, "空指针"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].encoding.as_deref(), Some("GBK"));
+    assert_eq!(hits[0].text, "错误: 空指针异常");
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_gbk_beyond_judge_window_hit() {
+    // 干净 GBK 跨过 64 KB 判定窗口仍命中并标注（体积不是根因）。
+    let dir = temp_dir("rawsearch-gbkbig");
+    let line = "系统启动完成 中文日志填充行\n";
+    let (enc, _, _) = encoding_rs::GBK.encode(line);
+    let mut bytes: Vec<u8> = Vec::new();
+    while bytes.len() < 70_000 {
+        bytes.extend_from_slice(enc.as_ref());
+    }
+    let (needle, _, _) = encoding_rs::GBK.encode("目标关键字\n");
+    bytes.extend_from_slice(needle.as_ref());
+    fs::write(dir.join("a.log"), &bytes).unwrap();
+    let out = run(&params(&dir, "目标关键字"));
+    let hits = out.hits.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].encoding.as_deref(), Some("GBK"));
+    cleanup(&dir);
+}
+
+#[test]
+fn raw_search_probe_file_limit_degrades() {
+    // 上限参数化：越过上限即判否（超限降级分支，不必造 256 MB 文件）。
+    let dir = temp_dir("rawsearch-limit");
+    let (cn, _, _) = encoding_rs::GBK.encode("错误: 空指针异常\n");
+    fs::write(dir.join("a.log"), cn.as_ref()).unwrap();
+    assert!(
+        !super::probe_is_gbk_with_limit(&dir.join("a.log"), 4),
+        "超过上限须判否（降级为原始口径）"
+    );
+    assert!(
+        super::probe_is_gbk_with_limit(&dir.join("a.log"), 1024),
+        "上限内仍应判是"
+    );
+    cleanup(&dir);
+}
+
+#[test]
 fn raw_search_utf8_files_untagged() {
     // 合法 UTF-8 / BOM 文件照常命中且不带编码标注（既有口径不变）。
     let dir = temp_dir("rawsearch-utf8untag");

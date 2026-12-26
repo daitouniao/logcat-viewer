@@ -479,4 +479,29 @@ describe('rgsearch 引擎端到端', () => {
       server.kill();
     }
   });
+
+  it('ASCII 前缀 + GBK 正文：命中并标注来源编码', { ...dllGate, timeout: 60000 }, async () => {
+    // change rgsearch-gbk-large-file：长 ASCII 日志头不得把 GBK 正文判否。
+    const dir = mkdtempSync(path.join(tmpdir(), 'rgsearch-gbk-'));
+    // 隔离 git 根：TMP 指到仓库内时，仓库的 .gitignore（`*.log`）会误伤夹具。
+    mkdirSync(path.join(dir, '.git'));
+    const cn = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0xc8, 0xd5, 0xd6, 0xbe, 0xc4, 0xda, 0xc8, 0xdd]);
+    const head = Buffer.from('2026-12-26 10:00:00 INFO boot stage ready\n'.repeat(2500), 'ascii');
+    writeFileSync(path.join(dir, 'gbk.log'), Buffer.concat([head, cn, Buffer.from('\n')]));
+    const server = startRg();
+    try {
+      await initialize(server, 1);
+      const result = await callTool(server, 2, 'rgsearch', { path: dir, pattern: '中文' });
+      assert.notEqual(result.isError, true);
+      const hits = (result.structuredContent as { hits: Array<{ text: string; encoding?: string }> }).hits;
+      assert.equal(hits.length, 1);
+      const hit = hits[0];
+      assert.ok(hit);
+      assert.equal(hit.encoding, 'GBK');
+      assert.equal(hit.text, '中文日志内容');
+    } finally {
+      server.kill();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

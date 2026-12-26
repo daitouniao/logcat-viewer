@@ -152,6 +152,7 @@ const INTELLIGENCE_POINTS: Array<[string, RegExp]> = [
   ['二进制静默跳过', /binary files \(NUL bytes\) are silently skipped/],
   ['UTF-16 BOM 转码与 GBK 优先探测', /UTF-16 files are transcoded via BOM detection[\s\S]*GBK-first heuristic/],
   ['编码标注与无损降级', /"encoding" label[\s\S]*lossy fallback[\s\S]*replacement characters/],
+  ['GBK 探测体积上限披露', /256 MB size limit[\s\S]*without an encoding label/],
   ['结果路径相对搜索根、/ 分隔', /relative to the search root[\s\S]*"\/" separators/],
   ['超时默认值与软帽', /default 20000 ms, soft cap at checkpoint granularity/],
   ['timedOut 与 truncated 独立、部分结果不精确', /"timedOut": true[\s\S]*independent of "truncated"[\s\S]*(not exact|are not exact)/],
@@ -168,8 +169,8 @@ const INTELLIGENCE_POINTS: Array<[string, RegExp]> = [
   ['glob 单条示例（排除在包含之后）', /\["\*\.txt", "!\.hidden\.txt"\]/],
 ];
 
-/** 描述体积上限（change rgsearch-description-compact D5：实测 3602 / 2620 / 6222，余量约 5%）。 */
-const TOOL_DESC_LIMIT = 3800;
+/** 描述体积上限（change rgsearch-description-compact D5：实测 + 余量；gbk 变更 +1 句披露后 3900）。 */
+const TOOL_DESC_LIMIT = 3900;
 const PARAM_DESC_LIMIT = 800;
 const TOTAL_DESC_LIMIT = 6600;
 

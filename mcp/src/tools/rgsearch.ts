@@ -152,7 +152,9 @@ export const rgsearchToolDescription =
   'hidden files are skipped by default (toggle with "noIgnore" / "hidden"), binary files (NUL ' +
   'bytes) are silently skipped; UTF-16 files are transcoded via BOM detection, non-BOM ' +
   'non-UTF-8 files are probed with a GBK-first heuristic and detected hits carry an "encoding" ' +
-  'label, undetectable files keep the lossy fallback (replacement characters). Glob rules: ' +
+  'label, undetectable files keep the lossy fallback (replacement characters). GBK probing ' +
+  'has a 256 MB size limit: larger files are searched as raw bytes without an encoding label. ' +
+  'Glob rules: ' +
   'see "glob"; "multiline" reports cross-line matches as the full ' +
   'matched block like rg --multiline.\n\n' +
   'TIME BOUND: every search has a server-configured limit (default 20000 ms, soft cap at ' +
